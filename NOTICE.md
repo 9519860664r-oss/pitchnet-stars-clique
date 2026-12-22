@@ -37,3 +37,9 @@ term applies under section 7(b) of the GNU AGPLv3:
 The copyright notices and license terms of the upstream projects and of every
 third-party component listed in THIRD_PARTY_NOTICES.txt continue to apply in
 full.
+
+## Pretrained model weights
+
+The program's AGPLv3 license does not replace terms for third-party model weights.
+See [model provenance and terms](THIRD_PARTY_MODELS.md) for the model artifacts
+used in the 2026.12.22 build, their upstream notices and unresolved provenance.
