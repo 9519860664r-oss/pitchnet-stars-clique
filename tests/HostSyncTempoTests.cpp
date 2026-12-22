@@ -83,6 +83,64 @@ void recoversFLPlaylistPosition()
     CHECK(!controller.processBlock(nullptr, rate, &timeline));
 }
 
+void coldFLClockDoesNotRepositionAbsoluteTempoMappedAudio()
+{
+    using Pos = juce::AudioPlayHead::PositionInfo;
+    const auto position = [](double sec, double bpm, double ppq, double rate) {
+        Pos p;
+        p.setIsPlaying(true);
+        p.setTimeInSamples(std::llround(sec * rate));
+        p.setTimeInSeconds(sec);
+        p.setPpqPosition(ppq);
+        p.setBpm(bpm);
+        p.setTimeSignature(juce::AudioPlayHead::TimeSignature{4, 4});
+        return p;
+    };
+
+    for (double rate : {44100.0, 48000.0, 96000.0})
+    {
+        for (const auto tempos : {std::pair{120.0, 80.0}, std::pair{150.0, 100.0},
+                                  std::pair{145.0, 145.0}})
+        {
+            // The first 96 beats played at the initial tempo. At the change
+            // a newly opened insert has not observed that tempo history.
+            const auto [before, now] = tempos;
+            const double time = 96.0 * 60.0 / before;
+            auto first = position(time, now, 96.0, rate);
+            const auto absolute = *first.getTimeInSamples();
+            FLStudioTimeline cold;
+            cold.correct(first, rate, 512);
+            CHECK(*first.getTimeInSamples() == absolute);
+            auto next = position(time + 512.0 / rate, now,
+                                 96.0 + 512.0 / rate * now / 60.0, rate);
+            cold.correct(next, rate, 512);
+            CHECK(*next.getTimeInSamples() == absolute + 512);
+
+            FLStudioTimeline fromBeginning;
+            auto zero = position(0.0, before, 0.0, rate);
+            fromBeginning.correct(zero, rate, 512);
+            auto afterSeek = position(time, now, 96.0, rate);
+            fromBeginning.correct(afterSeek, rate, 512);
+            CHECK(*afterSeek.getTimeInSamples() == absolute);
+            CHECK(*afterSeek.getTimeInSeconds() == *first.getTimeInSeconds());
+        }
+
+        // Captured FL case: the raw sample clock restarted during the first
+        // eight silent bars; it is still within its first bar on observation.
+        FLStudioTimeline sleeping;
+        constexpr double bpm = 145.0, beats = 34.4375;
+        auto p = position((beats - 32.0) * 60.0 / bpm, bpm, beats, rate);
+        const auto raw = *p.getTimeInSamples();
+        const auto gap = std::llround(32.0 * 60.0 / bpm * rate);
+        sleeping.correct(p, rate, 512);
+        CHECK(*p.getTimeInSamples() == raw + gap);
+        // Keep the established offset beyond the startup bar.
+        p = position(8.0, bpm, 32.0 + 8.0 * bpm / 60.0, rate);
+        sleeping.correct(p, rate, 512);
+        CHECK(*p.getTimeInSamples() == std::llround(8.0 * rate) + gap);
+    }
+}
+
 void handlesFLTempoChangesAndPartialClocks()
 {
     constexpr auto rate = 48000.0;
@@ -260,6 +318,7 @@ int main()
     recoversFLPlaylistPosition();
     recoversFLTickWithoutChangingSeeks();
     handlesFLTempoChangesAndPartialClocks();
+    coldFLClockDoesNotRepositionAbsoluteTempoMappedAudio();
     coalescesRapidPlayAndStop();
     publishesCoherentSnapshots();
     HostSyncService sync;

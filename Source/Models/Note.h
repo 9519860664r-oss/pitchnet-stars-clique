@@ -144,8 +144,10 @@ public:
     // and the project file. Copies of the note share the immutable contour.
     struct SavedUnisonTarget
     {
-        float midi;
+        float midi, audibleMidi;
         std::vector<float> delta;
+        // Absent when there was no hand-drawn overlay on the older target.
+        std::vector<float> audibleDelta;
     };
     const auto& getSavedLegacyUnison() const { return savedLegacyUnison; }
     void setUnisonTarget(float midi, std::vector<float> delta, bool legacy = false)
@@ -155,11 +157,60 @@ public:
         legacyUnisonTarget = legacy;
         savedLegacyUnison.reset();
     }
+    void rememberLegacyUnison()
+    {
+        if (legacyUnisonTarget && !savedLegacyUnison)
+            savedLegacyUnison = std::make_shared<const SavedUnisonTarget>(
+                SavedUnisonTarget{unisonTargetMidi, midiNote, unisonTargetDelta,
+                                  bakedDeltaPitch != unisonTargetDelta ? bakedDeltaPitch : std::vector<float>{}});
+    }
+    void restoreLegacyUnison()
+    {
+        const auto saved = savedLegacyUnison;
+        if (!saved) return;
+        const auto sameEdit = [](float original, float current, bool contour) {
+            // Older archives store the automatic target at four decimal places
+            // and the actual baked contour in full precision. The follower
+            // intentionally carries only contour edits larger than 1e-4;
+            // those rounding crumbs will have vanished during a preview.
+            return std::abs(current - original) <= 1.0e-5f ||
+                   (contour && std::abs(original) <= 1.0e-4f && std::abs(current) <= 1.0e-5f);
+        };
+        const auto restore = [&](float savedBase, float savedValue, float base, float value, bool contour) {
+            return sameEdit(savedValue - savedBase, value - base, contour)
+                ? savedValue : savedBase + (value - base);
+        };
+        midiNote = restore(saved->midi, saved->audibleMidi, unisonTargetMidi, midiNote, false);
+        const auto &oldAudible = saved->audibleDelta.empty() ? saved->delta : saved->audibleDelta;
+        // A hand-drawn contour may have a different sample count from the
+        // automatic target. Compare their local layers on a common duration,
+        // and retain the edited resolution rather than discarding the gesture.
+        const auto sample = [](const std::vector<float>& v, size_t i, size_t count) {
+            if (v.empty()) return 0.0f;
+            if (v.size() == count) return v[i];
+            const double at = double(i) * double(v.size() - 1) / double(std::max<size_t>(1, count - 1));
+            const auto left = std::min(v.size() - 1, size_t(at));
+            const auto right = std::min(left + 1, v.size() - 1);
+            return v[left] + float(at - left) * (v[right] - v[left]);
+        };
+        if (!bakedDeltaPitch.empty()) {
+            const size_t count = bakedDeltaPitch.size();
+            bool sameLayer = count == unisonTargetDelta.size();
+            auto restored = bakedDeltaPitch;
+            for (size_t i = 0; i < count; ++i) {
+                const float oldBase = sample(saved->delta, i, count);
+                const float oldValue = sample(oldAudible, i, count);
+                const float base = sample(unisonTargetDelta, i, count);
+                const float value = bakedDeltaPitch[i];
+                sameLayer = sameLayer && sameEdit(oldValue - oldBase, value - base, true);
+                restored[i] = restore(oldBase, oldValue, base, value, true);
+            }
+            bakedDeltaPitch = sameLayer ? oldAudible : std::move(restored);
+        }
+        setUnisonTarget(saved->midi, saved->delta, true);
+    }
     void followUnisonTarget(float midi, std::vector<float> delta)
     {
-        if (legacyUnisonTarget)
-            savedLegacyUnison = std::make_shared<const SavedUnisonTarget>(
-                SavedUnisonTarget{unisonTargetMidi, std::move(unisonTargetDelta)});
         unisonTargetMidi = midi;
         unisonTargetDelta = std::move(delta);
         legacyUnisonTarget = false;

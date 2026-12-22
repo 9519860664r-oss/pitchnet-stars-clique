@@ -63,6 +63,28 @@ static void drawingKeepsCapturePosition() {
     CHECK(NoteTimeMap::toOutput(drawn, note, 50) == drawn);
 }
 
+// Undo keeps an independent manual baseline; redo follows a rebound
+// automatic target only when the saved baseline matched the saved pitch.
+static void drawingRebasesOnlyThePitchLinkedBaseline() {
+    Project project;
+    auto& audio = project.getAudioData();
+    audio.melSpectrogram.assign(10, std::vector<float>(1, 0.0f));
+    audio.f0.assign(10, 440.0f);
+    audio.voicedMask.assign(10, true);
+    project.addNote(Note(0, 10, 60.0f));
+    auto& note = project.getNotes()[0];
+    note.setUnisonTarget(60.0f, {});
+    note.setLastNonMacroMidiNote(58.0f);
+    const auto params = TransformParams::fromNote(note);
+    PitchDrawingAction action(&project, {{&note, params, {}, 58.0f}},
+                              {{&note, params, std::vector<float>(10, 0.25f), 60.0f}});
+    note.setUnisonTarget(60.5f, {});
+    action.redo();
+    CHECK(note.getMidiNote() == 60.5f && note.getLastNonMacroMidiNote() == 60.5f);
+    action.undo();
+    CHECK(note.getMidiNote() == 60.5f && note.getLastNonMacroMidiNote() == 58.0f);
+}
+
 static void drawingHistoryAfterSplit() {
     Project project;
     auto& audio = project.getAudioData();
@@ -152,6 +174,7 @@ static void exactPitchRestore() {
 int main() {
     exactPitchRestore();
     drawingKeepsCapturePosition();
+    drawingRebasesOnlyThePitchLinkedBaseline();
     drawingHistoryAfterSplit();
     Project project;
     Note original(0, 20, 69);

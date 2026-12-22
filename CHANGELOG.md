@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026.12.22-rc2
+
+Restores linked legacy doubles exactly after cancel/undo of a lead edit and prevents a cold FL transport clock from adding spurious bars. [Candidate notes and validation scope](docs/RELEASE-2026-12-22-rc2.md).
+
 ## 2026.12.22-rc1
 
 Public source checkpoint for deterministic local rendering, multi-track keyboard Undo and linked-track recovery. See [release notes](docs/RELEASE-2026-12-22-rc1.md). Full FL Studio host acceptance is pending.

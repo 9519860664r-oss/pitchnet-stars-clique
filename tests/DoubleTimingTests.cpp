@@ -286,10 +286,91 @@ void testCoordinator()
     CHECK(follow(old) && !saved.hasLegacyUnisonTarget());
     CHECK(std::abs(saved.getMidiNote() - 60.1f - residual) < 0.0002f);
 
+    // A preview can run several follower passes before Apply/Cancel. The
+    // exact archived performance (including local pitch and contour) must
+    // come back on Cancel and each Undo, without migrating separate phrases.
+    moveLead(60.0f);
+    CHECK(follow(old) && saved.hasLegacyUnisonTarget());
+    CHECK(saved.getMidiNote() == savedMidi && saved.getBakedDeltaPitch() == savedContour);
+    const float manualMidi = savedMidi + 0.12f;
+    auto manualContour = savedContour;
+    manualContour[51] += 0.129234f;
+    manualContour[43] += 0.000042f; // full-precision baked vs four-decimal archive target
+    saved.setMidiNote(manualMidi);
+    saved.setBakedDeltaPitch(manualContour);
+    auto otherPhrase = saved;
+    otherPhrase.setSrcStartFrame(230); otherPhrase.setSrcEndFrame(350);
+    otherPhrase.setStartFrame(230); otherPhrase.setEndFrame(350);
+    old.addNote(otherPhrase); // invalidates 'saved'
+    auto guidePhrase = lead.getNotes().front();
+    guidePhrase.setSrcStartFrame(230); guidePhrase.setSrcEndFrame(350);
+    guidePhrase.setStartFrame(230); guidePhrase.setEndFrame(350);
+    lead.addNote(guidePhrase);
+    for (Project* part : {&old, &lead}) {
+        auto& a = part->getAudioData();
+        a.voicedMask.resize(370, true);
+        a.melSpectrogram = fakeMel(370, 0);
+        PitchCurveProcessor::rebuildBaseFromNotes(*part);
+    }
+    auto& edited = old.getNotes()[0];
+    auto& untouched = old.getNotes()[1];
+    for (int cycle = 0; cycle < 2; ++cycle) {
+        moveLead(60.25f);
+        CHECK(follow(old) && !edited.hasLegacyUnisonTarget());
+        moveLead(60.5f);
+        CHECK(follow(old));
+        CHECK(untouched.hasLegacyUnisonTarget() && untouched.getMidiNote() == manualMidi);
+        CHECK(untouched.getBakedDeltaPitch() == manualContour);
+        moveLead(60.0f);
+        CHECK(follow(old) && edited.hasLegacyUnisonTarget());
+        CHECK(edited.getMidiNote() == manualMidi && edited.getBakedDeltaPitch() == manualContour);
+        CHECK(edited.getUnisonTargetMidi() == savedMidi && edited.getUnisonTargetDelta() == savedContour);
+        CHECK(!follow(old));
+    }
+    // Restore A while B still has a deliberate edit; the two note histories
+    // must not fight or revert one another, in either order.
+    moveLead(60.25f);
+    CHECK(follow(old));
+    lead.getNotes()[1].setMidiNote(60.5f);
+    PitchCurveProcessor::rebuildBaseFromNotes(lead);
+    CHECK(follow(old));
+    const float keptB = untouched.getMidiNote();
+    const auto keptCurveB = untouched.getBakedDeltaPitch();
+    moveLead(60.0f);
+    CHECK(follow(old) && edited.hasLegacyUnisonTarget() && !untouched.hasLegacyUnisonTarget());
+    CHECK(edited.getMidiNote() == manualMidi && edited.getBakedDeltaPitch() == manualContour);
+    CHECK(untouched.getMidiNote() == keptB && untouched.getBakedDeltaPitch() == keptCurveB);
+    lead.getNotes()[1].setMidiNote(60.0f);
+    PitchCurveProcessor::rebuildBaseFromNotes(lead);
+    CHECK(follow(old) && untouched.hasLegacyUnisonTarget());
+    CHECK(untouched.getMidiNote() == manualMidi && untouched.getBakedDeltaPitch() == manualContour);
+    // A manual edit made after the lead preview also survives that preview's cancellation.
+    moveLead(60.25f);
+    CHECK(follow(old));
+    edited.setMidiNote(edited.getMidiNote() - 0.24f);
+    auto drawnDuring = edited.getBakedDeltaPitch();
+    drawnDuring[68] += 0.34f;
+    edited.setBakedDeltaPitch(drawnDuring);
+    moveLead(60.0f);
+    CHECK(follow(old) && edited.hasLegacyUnisonTarget());
+    CHECK(std::abs(edited.getMidiNote() - (manualMidi - 0.24f)) < 0.00001f);
+    CHECK(std::abs(edited.getBakedDeltaPitch()[68] - manualContour[68] - 0.34f) < 0.00001f);
+
+    // A new local curve can use a different frame grid from the last target.
+    Note shape;
+    shape.setUnisonTarget(60.0f, {1.0f, 2.0f, 3.0f}, true);
+    shape.setBakedDeltaPitch({1.0f, 2.0f, 3.0f});
+    shape.rememberLegacyUnison();
+    shape.followUnisonTarget(61.0f, {3.0f, 5.0f, 7.0f});
+    shape.setBakedDeltaPitch({3.0f, 4.25f, 5.0f, 6.0f, 7.0f});
+    shape.restoreLegacyUnison();
+    CHECK(shape.getUnisonTargetDelta() == std::vector<float>({1.0f, 2.0f, 3.0f}));
+    CHECK(shape.getBakedDeltaPitch() == std::vector<float>({1.0f, 1.75f, 2.0f, 2.5f, 3.0f}));
+
     // A deliberate Off still restores the non-following source, unlike the
     // temporary absence of the guide above.
     CHECK(UnisonCoordinator::applyToDouble(old, nullptr, false, 1.0f, false, 0.0f));
-    CHECK(!saved.hasUnisonSource());
+    CHECK(!edited.hasUnisonSource());
     for (float sign : {-1.0f, 1.0f}) {
         auto handTrack = voice(60.04f), control = voice(60.04f);
         CHECK(follow(handTrack) && follow(control));

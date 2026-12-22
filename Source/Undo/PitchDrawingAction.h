@@ -75,8 +75,12 @@ private:
                 continue;
 
             state.params.applyToNote(*note);
-            if (state.lastNonMacroMidiNote != state.params.midiNote)
-                note->setLastNonMacroMidiNote(state.lastNonMacroMidiNote);
+            // A draw can make its explicit manual baseline equal to the
+            // saved pitch even when the captured transform's baseline differed.
+            // Restore it for both cases; if it follows the pitch, use the
+            // rebased value on a currently linked double.
+            note->setLastNonMacroMidiNote(state.lastNonMacroMidiNote == state.params.midiNote
+                                              ? note->getMidiNote() : state.lastNonMacroMidiNote);
             if (!state.automatic.empty() && note->hasUnisonTarget() &&
                 state.automatic != note->getUnisonTargetDelta())
             {

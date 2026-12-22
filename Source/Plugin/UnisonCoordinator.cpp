@@ -117,8 +117,9 @@ std::vector<float> baseCurveFor(const std::vector<NoteType *> &notes, const std:
     vibrato, jitter and transitions and takes the lead's note centres and
     drift, compared at the moments both sing the same sound. */
 bool applyUnison(Project &project, const Project *lead, bool on, float strength,
-                 UnisonDetail::Alignment &alignment, bool dryRun, bool legacyProbe = false)
+                 UnisonDetail::Alignment &alignment, bool dryRun, std::vector<bool> *legacyMatches = nullptr)
 {
+  const bool legacyProbe = legacyMatches != nullptr;
   std::vector<Note *> notes;
   for (auto &note : project.getNotes())
     if (!note.isRest() && note.getEndFrame() > note.getStartFrame())
@@ -176,13 +177,27 @@ bool applyUnison(Project &project, const Project *lead, bool on, float strength,
     return finish();
   }
 
-  // Do not replace an already rendered, older session merely because the
-  // tolerance changed. A real lead, timing or strength edit will fail this
-  // comparison and switch the result to the natural response.
+  // Compare the old follower per note; a temporary edit in one phrase must
+  // not migrate the rest of a saved performance. A match can also bring a
+  // note back to its exact archived target when its lead edit is cancelled.
+  std::vector<bool> keepSaved;
   if (!legacyProbe && std::any_of(notes.begin(), notes.end(), [](const Note *note) {
-        return note->hasLegacyUnisonTarget() && !note->isDoubleLocked();
-      }) && !applyUnison(project, lead, on, strength, alignment, true, true))
-    return false;
+        return !note->isDoubleLocked() &&
+               (note->hasLegacyUnisonTarget() || note->getSavedLegacyUnison());
+      }))
+  {
+    keepSaved.resize(notes.size());
+    applyUnison(project, lead, on, strength, alignment, true, &keepSaved);
+    bool unchanged = true;
+    for (size_t i = 0; i < notes.size(); ++i)
+      if (!notes[i]->isDoubleLocked() && !(keepSaved[i] && notes[i]->hasLegacyUnisonTarget()))
+      {
+        unchanged = false;
+        break;
+      }
+    if (unchanged)
+      return false;
+  }
 
   // The double as sung: each note's own pitch and contour.
   std::vector<float> sourceMidi(notes.size());
@@ -348,6 +363,11 @@ bool applyUnison(Project &project, const Project *lead, bool on, float strength,
     auto *note = notes[i];
     if (note->isDoubleLocked() || (!matchedNotes[i] && !legacyProbe && !note->hasUnisonSource()))
       continue;
+    const auto &saved = note->getSavedLegacyUnison();
+    if (legacyProbe && !saved && !note->hasLegacyUnisonTarget())
+      continue;
+    if (!keepSaved.empty() && keepSaved[i] && !saved)
+      continue;
     const int frames = note->getEndFrame() - note->getStartFrame();
     std::vector<float> contour(static_cast<size_t>(frames), 0.0f);
     for (int k = 0; k < frames; ++k)
@@ -359,6 +379,27 @@ bool applyUnison(Project &project, const Project *lead, bool on, float strength,
                                           targetBase[static_cast<size_t>(t)];
     }
     contour = NoteTimeMap::storedContour(*note, std::move(contour));
+    if (legacyMatches)
+    {
+      const float reference = saved ? saved->midi : note->getUnisonTargetMidi();
+      const auto &referenceDelta = saved ? saved->delta : note->getUnisonTargetDelta();
+      (*legacyMatches)[i] = std::abs(targetMidi[i] - reference) <= 1.0e-4f &&
+          !DoubleTuning::unisonContourChanged(contour, referenceDelta, referenceDelta);
+      continue; // probe only, and visit every note
+    }
+    const bool restore = !keepSaved.empty() && keepSaved[i] && saved;
+    if (restore)
+    {
+      if (dryRun)
+        return true;
+      // Keep manual changes made before or during the lead edit. In the
+      // common case of no new manual edit, restore the original bits.
+      note->restoreLegacyUnison();
+      note->markDirty();
+      note->markSynthDirty();
+      touched(*note);
+      continue;
+    }
     const float editedMidi = note->withUnisonMidiEdit(targetMidi[i]);
     const bool moveMidi = std::abs(note->getMidiNote() - editedMidi) > 1.0e-4f;
     const auto &current = note->getBakedDeltaPitch();
@@ -373,6 +414,7 @@ bool applyUnison(Project &project, const Project *lead, bool on, float strength,
       note->setUnisonSourceMidi(sourceMidi[i]);
       note->setUnisonSourceDelta(sourceDelta[i], sourceBaked[i] != 0);
     }
+    note->rememberLegacyUnison();
     if (moveMidi)
       note->setMidiNoteFromPitchCorrection(editedMidi);
     if (moveContour)
@@ -385,7 +427,7 @@ bool applyUnison(Project &project, const Project *lead, bool on, float strength,
     // sub-threshold changes could accumulate as a fictitious manual edit.
     if (!moveContour && !previous.empty())
       contour = previous;
-    note->setUnisonTarget(!moveMidi && note->hasUnisonTarget() ? note->getUnisonTargetMidi() : targetMidi[i],
+    note->followUnisonTarget(!moveMidi && note->hasUnisonTarget() ? note->getUnisonTargetMidi() : targetMidi[i],
                           std::move(contour));
     note->markDirty();
     note->markSynthDirty();

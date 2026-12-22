@@ -84,7 +84,17 @@ public:
                     const auto missing = std::round(gap / bar) * bar;
                     // Accept only an unambiguous whole-bar displacement.
                     // Ignore ordinary clock quantisation and PDC differences.
-                    if (sampleClock && missing > 0 && missing < double(juce::int64(1) << 52) &&
+                    // A cold callback far along the song also has a whole-bar
+                    // discrepancy when earlier bars used another tempo.  The
+                    // instantaneous BPM is not a tempo map.  Acquire a *new*
+                    // missing-bar offset only on FL's near-origin restart
+                    // signature (within its first bar, including rounding);
+                    // after acquisition the same offset can persist far later.
+                    const bool nearRestart = double(*samples) <= bar + 2.0;
+                    const bool sameOffset = offset > 0 &&
+                        std::abs(missing - double(offset)) <= 2.0;
+                    if (sampleClock && (nearRestart || sameOffset) &&
+                        missing > 0 && missing < double(juce::int64(1) << 52) &&
                         std::abs(gap - missing) <= 2.0)
                         offset = std::llround(missing);
                     else if (std::abs(gap - double(offset)) > tolerance)
