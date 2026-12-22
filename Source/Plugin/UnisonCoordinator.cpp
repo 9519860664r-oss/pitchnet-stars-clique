@@ -15,7 +15,6 @@
 #include <cmath>
 
 #include <limits>
-#include <memory>
 
 namespace
 {
@@ -32,30 +31,33 @@ bool hasUnisonNotes(const Project *project)
   return false;
 }
 
+// Published projects keep the source fingerprints instead of the mel.
+// Use them for the timing probe as well as for pitch alignment.
+TimingAligner::Features sourceFeatures(const AudioData &audio)
+{
+  if (!audio.alignFeatures.empty())
+    return {static_cast<int>(audio.alignFeatures.size()) / TimingAligner::kDims, audio.alignFeatures};
+  return TimingAligner::fromMel(audio.melSpectrogram, audio.voicedMask);
+}
+
 /** A project's fingerprints along its output timeline: retimed notes read
-    their source frames through their time maps. From its stored features
-    (a published copy) or from its mel (a full project). */
+    their source frames through their time maps. */
 TimingAligner::Features outputFeatures(const Project &project)
 {
-  TimingAligner::Features features;
-  const auto &audio = project.getAudioData();
+  auto features = sourceFeatures(project.getAudioData());
   constexpr int dims = TimingAligner::kDims;
-  std::vector<float> source;
-  if (!audio.alignFeatures.empty())
-    source = audio.alignFeatures;
-  else if (!audio.melSpectrogram.empty())
-    source = TimingAligner::fromMel(audio.melSpectrogram, audio.voicedMask).data;
-  const int frames = static_cast<int>(source.size()) / dims;
+  const int frames = features.frames;
   if (frames <= 0)
     return features;
-  features.frames = frames;
-  features.data = source;
+  std::vector<float> source;
   for (const auto &note : project.getNotes())
   {
     if (note.isRest() || (note.getStartFrame() == note.getSrcStartFrame() &&
                           note.getEndFrame() == note.getSrcEndFrame() &&
                           note.getWarpAnchors().empty()))
       continue;
+    if (source.empty())
+      source = features.data;
     const auto knots = NoteTimeMap::knots(note);
     for (int t = std::max(0, note.getStartFrame()); t < std::min(frames, note.getEndFrame()); ++t)
     {
@@ -91,43 +93,21 @@ bool pitchedAt(const std::vector<NoteTimeMap::Knot> &knots, const NoteTimeMap::S
 
 /** The base curve rendering builds for notes at these pitches (the same
     segments PitchCurveProcessor makes from them). */
-std::vector<float> baseCurveFor(const std::vector<Note *> &notes, const std::vector<float> &midi,
-                                int totalFrames)
+template <typename NoteType>
+std::vector<float> baseCurveFor(const std::vector<NoteType *> &notes, const std::vector<float> &midi,
+                                int totalFrames, bool includeLocalEdits = false)
 {
   std::vector<BasePitchCurve::NoteSegment> segments;
   segments.reserve(notes.size());
   for (size_t i = 0; i < notes.size(); ++i)
     segments.push_back({notes[i]->getStartFrame(), notes[i]->getEndFrame(),
-                        midi[i] + notes[i]->getPitchOffset() -
-                            (notes[i]->getTiltLeft() + notes[i]->getTiltRight()) / 2.0f});
+                        includeLocalEdits ? midi[i] + notes[i]->getPitchOffset() -
+                            (notes[i]->getTiltLeft() + notes[i]->getTiltRight()) / 2.0f : midi[i]});
   std::sort(segments.begin(), segments.end(),
             [](const auto &a, const auto &b) { return a.startFrame < b.startFrame; });
   auto base = BasePitchCurve::generateForNotes(segments, totalFrames);
   base.resize(static_cast<size_t>(std::max(0, totalFrames)), 0.0f);
   return base;
-}
-
-/** A contour computed per output frame, stored the way rendering reads it:
-    over the note's source frames when its time map is uneven and the two
-    lengths are equal (otherwise it is taken as output frames). */
-std::vector<float> storedContour(const Note &note, std::vector<float> outputContour)
-{
-  const auto knots = NoteTimeMap::knots(note);
-  const int frames = note.getEndFrame() - note.getStartFrame();
-  if (!NoteTimeMap::isUneven(knots) || note.getSrcDurationFrames() != frames || frames <= 0)
-    return outputContour;
-  std::vector<float> source(static_cast<size_t>(frames));
-  for (int j = 0; j < frames; ++j)
-  {
-    const double out = NoteTimeMap::outputAt(knots, note.getSrcStartFrame() + j + 0.5) - 0.5 -
-                       note.getStartFrame();
-    const double pos = std::clamp(out, 0.0, static_cast<double>(frames - 1));
-    const auto left = static_cast<size_t>(std::floor(pos));
-    const auto right = std::min(left + 1, outputContour.size() - 1);
-    const auto t = static_cast<float>(pos - static_cast<double>(left));
-    source[static_cast<size_t>(j)] = outputContour[left] * (1.0f - t) + outputContour[right] * t;
-  }
-  return source;
 }
 
 /** Applies (or undoes) unison on `project`. Returns true when a note moved.
@@ -137,7 +117,7 @@ std::vector<float> storedContour(const Note &note, std::vector<float> outputCont
     vibrato, jitter and transitions and takes the lead's note centres and
     drift, compared at the moments both sing the same sound. */
 bool applyUnison(Project &project, const Project *lead, bool on, float strength,
-                 bool dryRun = false)
+                 UnisonDetail::Alignment &alignment, bool dryRun, bool legacyProbe = false)
 {
   std::vector<Note *> notes;
   for (auto &note : project.getNotes())
@@ -164,6 +144,8 @@ bool applyUnison(Project &project, const Project *lead, bool on, float strength,
   int totalFrames = audio.getNumFrames();
   if (totalFrames <= 0)
     totalFrames = static_cast<int>(audio.basePitch.size());
+  if (on && (lead == nullptr || totalFrames <= 0 || lead->getAudioData().basePitch.empty()))
+    return false;
   const bool active = on && lead != nullptr && !notes.empty() && totalFrames > 0 &&
                       !lead->getAudioData().basePitch.empty();
 
@@ -172,13 +154,18 @@ bool applyUnison(Project &project, const Project *lead, bool on, float strength,
     // Back to its own pitch and contour.
     for (auto *note : notes)
     {
-      if (!note->hasUnisonSource())
+      if (!note->hasUnisonSource() || note->isDoubleLocked())
         continue;
       if (dryRun)
         return true;
-      note->setMidiNoteFromPitchCorrection(note->getUnisonSourceMidi());
-      if (note->getUnisonSourceWasBaked())
-        note->setBakedDeltaPitch(note->getUnisonSourceDelta());
+      note->setMidiNoteFromPitchCorrection(note->withUnisonMidiEdit(note->getUnisonSourceMidi()));
+      auto restored = note->getUnisonSourceDelta();
+      if (restored.empty())
+        restored.resize(note->getBakedDeltaPitch().size());
+      const bool edited = DoubleTuning::carryContourEdits(restored, note->getBakedDeltaPitch(),
+                                                          note->getUnisonTargetDelta());
+      if (edited || note->getUnisonSourceWasBaked())
+        note->setBakedDeltaPitch(std::move(restored));
       else
         note->clearBakedDeltaPitch();
       note->clearUnisonSource();
@@ -189,6 +176,14 @@ bool applyUnison(Project &project, const Project *lead, bool on, float strength,
     return finish();
   }
 
+  // Do not replace an already rendered, older session merely because the
+  // tolerance changed. A real lead, timing or strength edit will fail this
+  // comparison and switch the result to the natural response.
+  if (!legacyProbe && std::any_of(notes.begin(), notes.end(), [](const Note *note) {
+        return note->hasLegacyUnisonTarget() && !note->isDoubleLocked();
+      }) && !applyUnison(project, lead, on, strength, alignment, true, true))
+    return false;
+
   // The double as sung: each note's own pitch and contour.
   std::vector<float> sourceMidi(notes.size());
   std::vector<std::vector<float>> sourceDelta(notes.size());
@@ -196,12 +191,14 @@ bool applyUnison(Project &project, const Project *lead, bool on, float strength,
   for (size_t i = 0; i < notes.size(); ++i)
   {
     const auto *note = notes[i];
-    const bool had = note->hasUnisonSource();
+    const bool had = note->hasUnisonSource() && !note->isDoubleLocked();
     sourceMidi[i] = had ? note->getUnisonSourceMidi() : note->getMidiNote();
     sourceDelta[i] = had ? note->getUnisonSourceDelta() : note->getActiveDeltaPitch();
     sourceBaked[i] = had ? note->getUnisonSourceWasBaked() : note->hasBakedDeltaPitch();
   }
-  const auto ownBase = baseCurveFor(notes, sourceMidi, totalFrames);
+  // The renderer applies the double's tilt and offset *after* following.
+  // Feeding those controls back into the comparison would cancel the edit.
+  const auto ownBase = baseCurveFor(notes, sourceMidi, totalFrames, legacyProbe);
   const float nan = std::nanf("");
   std::vector<float> ownPitch(static_cast<size_t>(totalFrames), nan);   // every note frame
   std::vector<float> ownPitched(static_cast<size_t>(totalFrames), nan); // pitched frames only
@@ -209,6 +206,8 @@ bool applyUnison(Project &project, const Project *lead, bool on, float strength,
   for (size_t i = 0; i < notes.size(); ++i)
   {
     const auto &note = *notes[i];
+    if (note.isDoubleLocked())
+      continue;
     const int frames = note.getEndFrame() - note.getStartFrame();
     const auto delta = sourceDelta[i].empty()
                            ? std::vector<float>(static_cast<size_t>(frames), 0.0f)
@@ -232,6 +231,8 @@ bool applyUnison(Project &project, const Project *lead, bool on, float strength,
   const int leadFrames =
       static_cast<int>(std::min(leadAudio.basePitch.size(), leadAudio.deltaPitch.size()));
   std::vector<float> leadDelta(static_cast<size_t>(leadFrames), nan);
+  std::vector<float> recordedDelta(legacyProbe ? 0 : static_cast<size_t>(leadFrames), nan);
+  std::vector<float> recordedBase;
   std::vector<int> leadNoteOf(static_cast<size_t>(leadFrames), -1);
   {
     std::vector<const Note *> leadNotes;
@@ -240,9 +241,20 @@ bool applyUnison(Project &project, const Project *lead, bool on, float strength,
         leadNotes.push_back(&note);
     std::sort(leadNotes.begin(), leadNotes.end(),
               [](const Note *a, const Note *b) { return a->getStartFrame() < b->getStartFrame(); });
+    if (!legacyProbe)
+    {
+      std::vector<float> recordedMidi;
+      recordedMidi.reserve(leadNotes.size());
+      for (const auto *note : leadNotes)
+        recordedMidi.push_back(note->getOriginalMidiNote());
+      recordedBase = baseCurveFor(leadNotes, recordedMidi, leadFrames);
+    }
     for (size_t i = 0; i < leadNotes.size(); ++i)
     {
       const auto &note = *leadNotes[i];
+      const auto original = !legacyProbe && note.hasOriginalDeltaPitch()
+          ? NoteTimeMap::toOutput(note.getOriginalDeltaPitch(), note, note.getDurationFrames())
+          : std::vector<float>{};
       const auto knots = NoteTimeMap::knots(note);
       const auto bounds = NoteTimeMap::sibilantBounds(note);
       for (int t = std::max(0, note.getStartFrame()); t < std::min(leadFrames, note.getEndFrame()); ++t)
@@ -251,11 +263,18 @@ bool applyUnison(Project &project, const Project *lead, bool on, float strength,
         const float base = leadAudio.basePitch[static_cast<size_t>(t)];
         const float delta = leadAudio.deltaPitch[static_cast<size_t>(t)];
         if (base > 0.0f && std::isfinite(delta) && pitchedAt(knots, bounds, leadAudio.voicedMask, t))
+        {
           leadDelta[static_cast<size_t>(t)] = delta;
+          if (!legacyProbe)
+            recordedDelta[static_cast<size_t>(t)] = original.empty()
+                ? delta : original[static_cast<size_t>(t - note.getStartFrame())];
+        }
       }
     }
   }
   const auto leadSlow = DoubleTuning::slowWithinNotes(leadDelta, leadNoteOf);
+  const auto recordedSlow = legacyProbe ? std::vector<float>{}
+                                       : DoubleTuning::slowWithinNotes(recordedDelta, leadNoteOf);
   std::vector<float> leadRef(static_cast<size_t>(leadFrames), nan);
   for (int t = 0; t < leadFrames; ++t)
     if (std::isfinite(leadDelta[static_cast<size_t>(t)]) && std::isfinite(leadSlow[static_cast<size_t>(t)]))
@@ -263,22 +282,17 @@ bool applyUnison(Project &project, const Project *lead, bool on, float strength,
 
   // Which lead moment each double frame sings (the same sound, found the
   // way Timing finds it); the same frame when either has no fingerprints.
-  std::vector<double> shift;
-  {
-    const auto dub = outputFeatures(project);
-    const auto guide = guideFeatures(*lead);
-    if (!dub.empty() && !guide.empty())
-    {
-      std::vector<std::pair<int, int>> spans;
-      for (const auto *note : notes)
-        spans.emplace_back(note->getStartFrame(), note->getEndFrame());
-      TimingAligner::Options options;
-      options.strength = 1.0;
-      options.toleranceFrames = 0;
-      shift = TimingAligner::offsets(dub, guide, TimingAligner::phrasesFrom(spans), options);
-    }
-  }
+  std::vector<std::pair<int, int>> spans;
+  spans.reserve(notes.size());
+  for (const auto *note : notes)
+    spans.emplace_back(note->getStartFrame(), note->getEndFrame());
+  TimingAligner::Options options;
+  options.strength = 1.0;
+  options.toleranceFrames = 0;
+  const auto &shift = alignment.offsets(outputFeatures(project), guideFeatures(*lead),
+                                         TimingAligner::phrasesFrom(std::move(spans)), options);
   std::vector<float> leadAt(static_cast<size_t>(totalFrames), nan);
+  std::vector<float> leadEdits(legacyProbe ? 0 : static_cast<size_t>(totalFrames), 0.0f);
   for (int t = 0; t < totalFrames; ++t)
   {
     if (noteOf[static_cast<size_t>(t)] < 0)
@@ -286,7 +300,12 @@ bool applyUnison(Project &project, const Project *lead, bool on, float strength,
     const double move = t < static_cast<int>(shift.size()) ? shift[static_cast<size_t>(t)] : 0.0;
     const int g = static_cast<int>(std::lround(t + move));
     if (g >= 0 && g < leadFrames)
+    {
       leadAt[static_cast<size_t>(t)] = leadRef[static_cast<size_t>(g)];
+      const auto frame = static_cast<size_t>(g);
+      if (!legacyProbe && std::isfinite(leadRef[frame]) && std::isfinite(recordedSlow[frame]))
+        leadEdits[static_cast<size_t>(t)] = leadRef[frame] - (recordedBase[frame] + recordedSlow[frame]);
+    }
   }
 
   // The double's slow part the same way: its note pitches plus the slow
@@ -301,7 +320,10 @@ bool applyUnison(Project &project, const Project *lead, bool on, float strength,
     if (std::isfinite(ownDelta[static_cast<size_t>(t)]) && std::isfinite(ownSlow[static_cast<size_t>(t)]))
       ownRef[static_cast<size_t>(t)] = ownBase[static_cast<size_t>(t)] + ownSlow[static_cast<size_t>(t)];
 
-  const auto offset = DoubleTuning::unisonOffsets(ownRef, leadAt, noteOf);
+  DoubleTuning::NaturalOptions response;
+  response.legacyResponse = legacyProbe;
+  std::vector<bool> matchedNotes(notes.size(), false);
+  const auto offset = DoubleTuning::unisonOffsets(ownRef, leadAt, noteOf, response, leadEdits, &matchedNotes);
   const float s = std::clamp(strength, 0.0f, 1.0f);
 
   // New note pitches (their centres moved by the offset), then contours
@@ -319,11 +341,13 @@ bool applyUnison(Project &project, const Project *lead, bool on, float strength,
     }
     targetMidi[i] = sourceMidi[i] + s * static_cast<float>(count > 0 ? sum / count : 0.0);
   }
-  const auto targetBase = baseCurveFor(notes, targetMidi, totalFrames);
+  const auto targetBase = baseCurveFor(notes, targetMidi, totalFrames, legacyProbe);
 
   for (size_t i = 0; i < notes.size(); ++i)
   {
     auto *note = notes[i];
+    if (note->isDoubleLocked() || (!matchedNotes[i] && !legacyProbe && !note->hasUnisonSource()))
+      continue;
     const int frames = note->getEndFrame() - note->getStartFrame();
     std::vector<float> contour(static_cast<size_t>(frames), 0.0f);
     for (int k = 0; k < frames; ++k)
@@ -334,13 +358,13 @@ bool applyUnison(Project &project, const Project *lead, bool on, float strength,
                                           s * offset[static_cast<size_t>(t)] -
                                           targetBase[static_cast<size_t>(t)];
     }
-    contour = storedContour(*note, std::move(contour));
-    const bool moveMidi = std::abs(note->getMidiNote() - targetMidi[i]) > 1.0e-4f;
+    contour = NoteTimeMap::storedContour(*note, std::move(contour));
+    const float editedMidi = note->withUnisonMidiEdit(targetMidi[i]);
+    const bool moveMidi = std::abs(note->getMidiNote() - editedMidi) > 1.0e-4f;
     const auto &current = note->getBakedDeltaPitch();
-    bool moveContour = current.size() != contour.size();
-    for (size_t k = 0; !moveContour && k < contour.size(); ++k)
-      moveContour = std::abs(current[k] - contour[k]) > 1.0e-4f;
-    if (note->hasUnisonSource() && !moveMidi && !moveContour)
+    const auto &previous = note->getUnisonTargetDelta();
+    const bool moveContour = DoubleTuning::unisonContourChanged(contour, current, previous);
+    if (note->hasUnisonTarget() && !moveMidi && !moveContour)
       continue;
     if (dryRun)
       return true;
@@ -350,9 +374,19 @@ bool applyUnison(Project &project, const Project *lead, bool on, float strength,
       note->setUnisonSourceDelta(sourceDelta[i], sourceBaked[i] != 0);
     }
     if (moveMidi)
-      note->setMidiNoteFromPitchCorrection(targetMidi[i]);
+      note->setMidiNoteFromPitchCorrection(editedMidi);
     if (moveContour)
-      note->setBakedDeltaPitch(std::move(contour));
+    {
+      auto edited = contour;
+      DoubleTuning::carryContourEdits(edited, current, previous);
+      note->setBakedDeltaPitch(std::move(edited));
+    }
+    // Keep the baseline for each unchanged component. Otherwise repeated
+    // sub-threshold changes could accumulate as a fictitious manual edit.
+    if (!moveContour && !previous.empty())
+      contour = previous;
+    note->setUnisonTarget(!moveMidi && note->hasUnisonTarget() ? note->getUnisonTargetMidi() : targetMidi[i],
+                          std::move(contour));
     note->markDirty();
     note->markSynthDirty();
     touched(*note);
@@ -379,7 +413,7 @@ struct NoteTiming
  * note back on its own timing. Returns true when a note moved.
  */
 bool applyTiming(Project &project, const Project *lead, bool on, float strength,
-                 bool dryRun = false)
+                 UnisonDetail::Alignment &alignment, bool dryRun)
 {
   std::vector<Note *> notes;
   for (auto &note : project.getNotes())
@@ -395,21 +429,24 @@ bool applyTiming(Project &project, const Project *lead, bool on, float strength,
   };
 
   const auto &audio = project.getAudioData();
+  // Missing fingerprints during load are not a Timing Off command either.
+  if (on && (lead == nullptr || lead->getAudioData().alignFeatures.empty() ||
+             (audio.melSpectrogram.empty() && audio.alignFeatures.empty())))
+    return false;
   const bool active = on && lead != nullptr && !lead->getAudioData().alignFeatures.empty() &&
-                      !audio.melSpectrogram.empty() && !notes.empty();
+                      (!audio.melSpectrogram.empty() || !audio.alignFeatures.empty()) && !notes.empty();
   std::vector<NoteTiming> targets;
   targets.reserve(notes.size());
   if (active)
   {
-    const auto dub = TimingAligner::fromMel(audio.melSpectrogram, audio.voicedMask);
-    const auto guide = guideFeatures(*lead);
     std::vector<std::pair<int, int>> spans;
+    spans.reserve(notes.size());
     for (const auto *note : notes)
       spans.emplace_back(note->getSrcStartFrame(), note->getSrcEndFrame());
     TimingAligner::Options options;
     options.strength = juce::jlimit(0.0f, 1.0f, strength);
-    const auto offsets =
-        TimingAligner::offsets(dub, guide, TimingAligner::phrasesFrom(spans), options);
+    const auto &offsets = alignment.offsets(sourceFeatures(audio), guideFeatures(*lead),
+                                             TimingAligner::phrasesFrom(std::move(spans)), options);
     auto offAt = [&](double src) {
       if (offsets.empty())
         return 0.0;
@@ -459,25 +496,69 @@ bool applyTiming(Project &project, const Project *lead, bool on, float strength,
     }
   }
 
+  // Follow the automatic shift, retaining independent edits to either edge
+  // and any hand-adjusted warp. Pinned notes bound the space available to
+  // their neighbours. Resolve conflicts before modifying any of the notes.
+  std::vector<NoteTiming> edited;
+  edited.reserve(notes.size());
+  auto fixed = [active](const Note &note) {
+    return note.isDoubleLocked() || (!active && !note.hasAlignSource());
+  };
+  for (size_t i = 0; i < notes.size(); ++i)
+  {
+    const auto &note = *notes[i];
+    if (fixed(note))
+    {
+      edited.push_back({note.getStartFrame(), note.getEndFrame(), note.getWarpAnchors()});
+      continue;
+    }
+    auto next = active ? targets[i] : ownOf(note);
+    next.start += note.getStartFrame() - (note.hasAlignTarget() ? note.getAlignTargetStart() : note.getSrcStartFrame());
+    next.end += note.getEndFrame() - (note.hasAlignTarget() ? note.getAlignTargetEnd() : note.getSrcEndFrame());
+    if (note.hasAlignTarget() ? note.getWarpAnchors() != note.getAlignTargetAnchors()
+                              : !note.getWarpAnchors().empty())
+      next.anchors = note.getWarpAnchors();
+    edited.push_back(std::move(next));
+  }
+  int limit = std::numeric_limits<int>::max();
+  for (size_t i = notes.size(); i-- > 0;)
+  {
+    auto &next = edited[i];
+    if (fixed(*notes[i]))
+      limit = next.start;
+    else if (limit != std::numeric_limits<int>::max())
+    {
+      next.end = std::min(next.end, limit);
+      next.start = std::min(next.start, next.end - 1);
+      --limit; // reserve at least one frame per note ahead of a pin
+    }
+  }
   int first = std::numeric_limits<int>::max(), last = -1;
+  int previousEnd = std::numeric_limits<int>::min();
   for (size_t i = 0; i < notes.size(); ++i)
   {
     auto *note = notes[i];
-    const NoteTiming current{note->getStartFrame(), note->getEndFrame(), note->getWarpAnchors()};
-    NoteTiming next;
-    if (active)
-      next = targets[i];
-    else if (note->hasAlignSource())
-      next = ownOf(*note);
-    else
+    auto &next = edited[i];
+    if (fixed(*note))
+    {
+      previousEnd = next.end;
       continue;
+    }
+    next.start = std::max(next.start, previousEnd);
+    next.end = std::max(next.end, next.start + 1);
+    previousEnd = next.end;
+    const NoteTiming current{note->getStartFrame(), note->getEndFrame(), note->getWarpAnchors()};
     const bool moves = !(next == current);
-    if (!moves && (active || !note->hasAlignSource()))
+    if (!moves && active)
       continue;
     if (dryRun)
       return true;
-    if (active && !note->hasAlignSource())
-      note->setAlignSource(current.start, current.end, current.anchors);
+    if (active)
+    {
+      if (!note->hasAlignSource())
+        note->setAlignSource(note->getSrcStartFrame(), note->getSrcEndFrame(), current.anchors);
+      note->setAlignTarget(targets[i].start, targets[i].end, std::move(targets[i].anchors));
+    }
     first = std::min({first, current.start, next.start});
     last = std::max({last, current.end, next.end});
     note->setStartFrame(next.start);
@@ -508,12 +589,19 @@ bool hasAlignedNotes(const Project *project)
 
 /** Timing first (the doubles' syllables to the lead's), then pitch. */
 bool applyDoubles(Project &project, const Project *lead, bool unisonOn, float unisonStrength,
-                  bool timingOn, float timingStrength, bool dryRun = false)
+                  bool timingOn, float timingStrength, UnisonDetail::FollowState &state,
+                  bool dryRun = false)
 {
-  const bool timed = applyTiming(project, lead, timingOn, timingStrength, dryRun);
+  // The host can restore a double before its guide. Missing analysis is
+  // not an Off gesture; keep the saved curves and warp anchors untouched.
+  if ((unisonOn || timingOn) && lead == nullptr)
+    return false;
+  const bool timed = (timingOn || hasAlignedNotes(&project)) &&
+                     applyTiming(project, lead, timingOn, timingStrength, state.timing, dryRun);
   if (dryRun && timed)
     return true;
-  const bool tuned = applyUnison(project, lead, unisonOn, unisonStrength, dryRun);
+  const bool tuned = (unisonOn || hasUnisonNotes(&project)) &&
+                     applyUnison(project, lead, unisonOn, unisonStrength, state.pitch, dryRun);
   return timed || tuned;
 }
 } // namespace
@@ -537,8 +625,9 @@ void UnisonCoordinator::release()
 bool UnisonCoordinator::applyToDouble(Project &project, const Project *lead, bool unisonOn,
                                       float unisonStrength, bool timingOn, float timingStrength)
 {
+  UnisonDetail::FollowState state;
   return applyDoubles(project, (unisonOn || timingOn) ? lead : nullptr, unisonOn, unisonStrength,
-                      timingOn, timingStrength);
+                      timingOn, timingStrength, state);
 }
 
 void UnisonCoordinator::poke()
@@ -550,6 +639,30 @@ void UnisonCoordinator::poke()
 // A lead edit reaches its doubles this long after the last change (a burst
 // of changes, such as a macro preview, is followed once it stops).
 constexpr int kFollowDelayMs = 90;
+
+bool UnisonCoordinator::deferRenderForDouble(std::uint64_t trackId)
+{
+  if (instance == nullptr)
+    return false;
+  const auto entries = InstanceRegistry::get().list();
+  const auto track = std::find_if(entries.begin(), entries.end(), [trackId](const auto &entry) {
+    return entry.id == trackId && entry.role == InstanceRegistry::Double &&
+           entry.groupId.isNotEmpty();
+  });
+  if (track == entries.end())
+    return false;
+  const bool followsLead = std::any_of(entries.begin(), entries.end(), [&](const auto &entry) {
+    return entry.role == InstanceRegistry::Lead && entry.groupId == track->groupId &&
+           (entry.unisonOn || entry.timingOn);
+  });
+  if (!followsLead)
+    return false;
+
+  instance->pendingRenders.insert(trackId);
+  if (!instance->passRunning && !instance->isTimerRunning())
+    instance->startTimer(kFollowDelayMs);
+  return true;
+}
 
 UnisonCoordinator::UnisonCoordinator()
 {
@@ -578,6 +691,13 @@ void UnisonCoordinator::timerCallback()
 void UnisonCoordinator::update()
 {
   const auto entries = InstanceRegistry::get().list();
+  // Drop the fingerprints when a processor is removed from the host.
+  for (auto it = applied.begin(); it != applied.end();)
+    if (std::none_of(entries.begin(), entries.end(),
+                     [&](const auto &entry) { return entry.id == it->first; }))
+      it = applied.erase(it);
+    else
+      ++it;
   std::map<juce::String, const InstanceRegistry::Entry *> leads;
   for (const auto &entry : entries)
     if (entry.role == InstanceRegistry::Lead && entry.groupId.isNotEmpty())
@@ -589,6 +709,7 @@ void UnisonCoordinator::update()
     return entry.notes != nullptr ? entry.notes.get() : entry.snapshot.get();
   };
 
+  bool needsRetry = false;
   for (const auto &entry : entries)
   {
     const InstanceRegistry::Entry *lead = nullptr;
@@ -596,6 +717,11 @@ void UnisonCoordinator::update()
       if (auto it = leads.find(entry.groupId); it != leads.end())
         lead = it->second;
     const Project *leadNotes = lead != nullptr ? notesOf(*lead) : nullptr;
+    // Assignment was restored, but the host may not have published the lead
+    // yet. Explicitly removing the assignment (role None) still restores.
+    if (entry.role == InstanceRegistry::Double && entry.groupId.isNotEmpty() &&
+        (lead == nullptr || leadNotes == nullptr))
+      continue;
     const bool on = lead != nullptr && lead->unisonOn && leadNotes != nullptr;
     const bool timingOn = lead != nullptr && lead->timingOn && leadNotes != nullptr;
 
@@ -607,50 +733,106 @@ void UnisonCoordinator::update()
       continue;
     }
 
-    const juce::String signature =
+    // Include staged double edits before flushing their render. Waiting for
+    // the audio revision would realign a retimed double only after it rendered.
+    const juce::String settings =
         (on || timingOn)
             ? juce::String(static_cast<juce::int64>(lead->id)) + ":" +
                   juce::String(static_cast<juce::int64>(lead->notesRevision)) + ":" +
                   (on ? juce::String(lead->unisonStrength, 4) : juce::String("-")) + ":" +
-                  (timingOn ? juce::String(lead->timingStrength, 4) : juce::String("-")) + ":" +
-                  juce::String(static_cast<juce::int64>(entry.revision))
-            : "off:" + juce::String(static_cast<juce::int64>(entry.revision));
-    if (applied[entry.id] == signature)
+                  (timingOn ? juce::String(lead->timingStrength, 4) : juce::String("-")) + ":"
+            : juce::String("off:");
+    const auto signature = settings + juce::String(static_cast<juce::int64>(entry.notesRevision));
+    auto &state = applied[entry.id];
+    if (state.signature == signature)
       continue;
-    applied[entry.id] = signature;
-
     auto *owner = static_cast<PitchNetAudioProcessor *>(entry.owner);
     if (owner == nullptr)
       continue;
+    // The lead publishes again on commit. Revisiting a busy double just to
+    // compare its notes would cancel the render that is producing its audio.
+    if (owner->isPluginRenderBusy()) {
+      needsRetry = true;
+      continue;
+    }
+    state.signature = signature;
+    if (!on)
+      state.pitch = {};
+    if (!timingOn)
+      state.timing = {};
     const float strength = on ? lead->unisonStrength : 0.0f;
     const float timingStrength = timingOn ? lead->timingStrength : 0.0f;
-    // One double per pass: the rest follow on the next timer tick, so a
-    // group of doubles never freezes the window in one go.
+    // Arm the next tick after the expensive work. Arming before it can
+    // leave the next timer already due and block user input for two tracks.
     passRunning = true;
-    startTimer(1);
     PerfTrace::Scope scope("unison apply #" + juce::String(static_cast<juce::int64>(entry.id)));
+    bool changed = false;
+    auto apply = [&](Project &project) {
+      changed = applyDoubles(project, (on || timingOn) ? leadNotes : nullptr, on, strength,
+                             timingOn, timingStrength, state);
+      return changed;
+    };
     if (auto *view = owner->getMainComponent())
     {
       // Its window is open: edit that window's project; it redraws and renders.
       if (auto *project = view->getProject())
-        if (applyDoubles(*project, (on || timingOn) ? leadNotes : nullptr, on, strength, timingOn,
-                         timingStrength))
+        if (apply(*project))
           view->notifyProjectEditedExternally(true);
     }
-    else if (const auto *headless = owner->getHeadlessProject())
+    else if (owner->getHeadlessProject() != nullptr)
     {
       // Window closed: edit the project it plays in place (its render
       // backend, kept current, so nothing is copied) and render it when a
       // note moved. One pass: aligning a whole song costs tens of ms.
-      juce::ignoreUnused(headless);
-      std::shared_ptr<const Project> leadHold =
-          (on || timingOn) ? (lead->notes != nullptr ? lead->notes : lead->snapshot) : nullptr;
-      owner->editAndRenderHeadless([leadHold, on, strength, timingOn, timingStrength](Project &project) {
-        return applyDoubles(project, leadHold.get(), on, strength, timingOn, timingStrength);
-      });
+      // A freshly loaded insert has no writable backend yet. Check the
+      // lightweight guide before copying all its audio for an unchanged group.
+      bool needsEdit = true;
+      if (owner->needsHeadlessBackend() && entry.notes) {
+        auto probe = entry.notes->makeLightCopy(false, false);
+        needsEdit = applyDoubles(*probe, (on || timingOn) ? leadNotes : nullptr,
+                                 on, strength, timingOn, timingStrength, state, true);
+      }
+      if (needsEdit && owner->needsHeadlessBackend() && owner->prepareHeadlessBackendAsync()) {
+        // Re-evaluate the latest lead and group once the writable copy exists.
+        applied.erase(entry.id);
+        startTimer(5);
+        return;
+      }
+      if (needsEdit)
+        owner->editAndRenderHeadless(apply);
     }
+    // Publishing our own edit stages the render synchronously. Only skip
+    // that single revision; a new edit or a committed render still gets
+    // checked against the latest lead.
+    if (changed && pendingRenders.count(entry.id) != 0)
+    {
+      for (const auto &staged : InstanceRegistry::get().list())
+        if (staged.id == entry.id && staged.revision == entry.revision &&
+            staged.notesRevision == entry.notesRevision + 1)
+          applied[entry.id].signature = settings + juce::String(static_cast<juce::int64>(staged.notesRevision));
+    }
+    startTimer(5);
+    return;
+  }
+  // Restoring a rendered undo can finish synchronously. Flushing every
+  // double here would keep the message thread busy for an entire group.
+  for (auto it = pendingRenders.begin(); it != pendingRenders.end();)
+  {
+    auto *owner = static_cast<PitchNetAudioProcessor *>(InstanceRegistry::get().ownerOf(*it));
+    if (owner && owner->isPluginRenderBusy())
+    {
+      ++it;
+      continue;
+    }
+    it = pendingRenders.erase(it);
+    if (!owner)
+      continue;
+    passRunning = true;
+    owner->flushDeferredPluginRender();
+    startTimer(5);
     return;
   }
   passRunning = false;
-  stopTimer(); // every double is up to date
+  if (needsRetry || !pendingRenders.empty())
+    startTimer(kFollowDelayMs);
 }

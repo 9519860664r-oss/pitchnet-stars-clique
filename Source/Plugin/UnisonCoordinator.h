@@ -2,9 +2,60 @@
 
 #include "../JuceHeader.h"
 #include "../Models/Project.h"
+#include "../Utils/TimingAligner.h"
 
 #include <cstdint>
 #include <map>
+#include <set>
+#include <utility>
+#include <vector>
+
+namespace UnisonDetail
+{
+// Drawing pitch changes neither track's acoustic fingerprints. Keep just the
+// last alignment, comparing the actual inputs so retiming, new recordings
+// and changes to the controls always take effect. Pitch itself is never cached.
+class Alignment
+{
+public:
+  const std::vector<double> &offsets(TimingAligner::Features dub, TimingAligner::Features guide,
+                                     std::vector<std::pair<int, int>> phrases,
+                                     const TimingAligner::Options &options)
+  {
+    if (dub.empty() || guide.empty())
+    {
+      *this = {};
+      return shifts;
+    }
+    if (dub.frames == lastDub.frames && guide.frames == lastGuide.frames &&
+        options.strength == lastOptions.strength &&
+        options.toleranceFrames == lastOptions.toleranceFrames &&
+        options.maxShiftFrames == lastOptions.maxShiftFrames &&
+        options.flexibility == lastOptions.flexibility &&
+        phrases == lastPhrases && dub.data == lastDub.data && guide.data == lastGuide.data)
+      return shifts;
+
+    shifts = TimingAligner::offsets(dub, guide, phrases, options);
+    lastDub = std::move(dub);
+    lastGuide = std::move(guide);
+    lastPhrases = std::move(phrases);
+    lastOptions = options;
+    return shifts;
+  }
+
+private:
+  TimingAligner::Features lastDub, lastGuide;
+  std::vector<std::pair<int, int>> lastPhrases;
+  TimingAligner::Options lastOptions;
+  std::vector<double> shifts;
+};
+
+struct FollowState
+{
+  juce::String signature;
+  Alignment timing, pitch;
+};
+} // namespace UnisonDetail
 
 /**
  * Doubles in unison: while a group's Unison switch is on, every double's
@@ -26,6 +77,9 @@ public:
   /** Look again now (after a switch, strength or group change). */
   static void poke();
 
+  /** Holds a double's staged edit until it has followed the latest lead. */
+  static bool deferRenderForDouble(std::uint64_t trackId);
+
   /** Timing, then Unison, on one double against its lead (laid out in the
       double's frames). True when a note moved. ARA hosts call this for each
       clip of a double, since their clips are not separate instances. */
@@ -39,6 +93,7 @@ private:
   void changeListenerCallback(juce::ChangeBroadcaster *) override;
   void update();
 
-  std::map<std::uint64_t, juce::String> applied; // per double: what was applied last
+  std::map<std::uint64_t, UnisonDetail::FollowState> applied;
+  std::set<std::uint64_t> pendingRenders;
   bool passRunning = false; // doubles still being brought up to date, one per tick
 };

@@ -1,46 +1,12 @@
 #include "PluginTransportController.h"
 
-PluginTransportController::PluginTransportController()
-{
-    // Set up internal callbacks from HostSyncService
-    hostSync.setTransportCallback([this](const HostSyncService::TransportState& state) {
-        // Notify play state change
-        if (state.isPlaying != previousPlayState)
-        {
-            previousPlayState = state.isPlaying;
-
-            auto cb = std::atomic_load(&playStateCallback);
-            if (cb && *cb)
-            {
-                bool playing = state.isPlaying;
-                juce::MessageManager::callAsync([cb, playing]() {
-                    if (*cb)
-                        (*cb)(playing);
-                });
-            }
-        }
-    });
-
-    hostSync.setPositionCallback([this](double timeInSeconds) {
-        auto cb = std::atomic_load(&positionCallback);
-        if (cb && *cb)
-        {
-            juce::MessageManager::callAsync([cb, timeInSeconds]() {
-                if (*cb)
-                    (*cb)(timeInSeconds);
-            });
-        }
-    });
-}
-
-PluginTransportController::~PluginTransportController()
-{
-    clearCallbacks();
-}
+PluginTransportController::PluginTransportController() = default;
+PluginTransportController::~PluginTransportController() = default;
 
 // ========== Audio Thread Methods ==========
 
-void PluginTransportController::processBlock(juce::AudioPlayHead* playHead, double sampleRate)
+juce::Optional<juce::AudioPlayHead::PositionInfo> PluginTransportController::processBlock(
+    juce::AudioPlayHead* playHead, double sampleRate, FLStudioTimeline* timeline, int blockSize)
 {
     // Update host capability flag
     if (playHead != nullptr)
@@ -49,14 +15,23 @@ void PluginTransportController::processBlock(juce::AudioPlayHead* playHead, doub
     // Process pending transport requests
     processPendingRequests(playHead);
 
-    // Update sync state from host
-    hostSync.updateFromPlayHead(playHead, sampleRate);
+    // Read exactly once. The editor, audio and capture use the same clock.
+    juce::Optional<juce::AudioPlayHead::PositionInfo> position;
+    if (playHead != nullptr)
+        position = playHead->getPosition();
+    if (!position && timeline)
+        timeline->breakContinuity();
+    if (position)
+    {
+        if (timeline)
+            timeline->correct(*position, sampleRate, blockSize);
+        hostSync.updateFromPositionInfo(*position, sampleRate);
+    }
 
     // If we have a pending seek and host is not playing, update internal cursor
     if (useInternalCursor.load(std::memory_order_relaxed))
     {
-        auto state = hostSync.getCurrentState();
-        if (!state.transport.isPlaying)
+        if (!hostSync.isHostPlaying())
         {
             // Use internal cursor position when host is stopped
             internalCursorPosition.store(requestedSeekPosition.load(std::memory_order_relaxed),
@@ -68,6 +43,7 @@ void PluginTransportController::processBlock(juce::AudioPlayHead* playHead, doub
             useInternalCursor.store(false, std::memory_order_relaxed);
         }
     }
+    return position;
 }
 
 void PluginTransportController::processPendingRequestsOnly(juce::AudioPlayHead* playHead)
@@ -115,15 +91,7 @@ void PluginTransportController::processPendingRequests(juce::AudioPlayHead* play
         internalCursorPosition.store(seekPos, std::memory_order_relaxed);
         useInternalCursor.store(true, std::memory_order_relaxed);
 
-        // Notify UI of the seek position
-        auto cb = std::atomic_load(&positionCallback);
-        if (cb && *cb)
-        {
-            juce::MessageManager::callAsync([cb, seekPos]() {
-                if (*cb)
-                    (*cb)(seekPos);
-            });
-        }
+        hostSync.notifySeekPosition(seekPos);
     }
 
     // Process play request
@@ -195,38 +163,26 @@ void PluginTransportController::togglePlayPause()
 
 void PluginTransportController::setPlayStateCallback(PlayStateCallback callback)
 {
-    std::atomic_store(&playStateCallback, std::make_shared<PlayStateCallback>(std::move(callback)));
-    hostSync.setTransportCallback([this](const HostSyncService::TransportState& state) {
-        if (state.isPlaying != previousPlayState)
-        {
-            previousPlayState = state.isPlaying;
+    if (!callback)
+    {
+        hostSync.setTransportCallback({});
+        return;
+    }
 
-            auto cb = std::atomic_load(&playStateCallback);
-            if (cb && *cb)
-            {
-                bool playing = state.isPlaying;
-                juce::MessageManager::callAsync([cb, playing]() {
-                    if (*cb)
-                        (*cb)(playing);
-                });
-            }
-        }
-    });
+    hostSync.setTransportCallback(
+        [callback = std::move(callback), previous = isHostPlaying()]
+        (const HostSyncService::TransportState& state) mutable
+        {
+            if (state.isPlaying == previous)
+                return;
+            previous = state.isPlaying;
+            callback(state.isPlaying);
+        });
 }
 
 void PluginTransportController::setPositionCallback(PositionCallback callback)
 {
-    std::atomic_store(&positionCallback, std::make_shared<PositionCallback>(std::move(callback)));
-    hostSync.setPositionCallback([this](double timeInSeconds) {
-        auto cb = std::atomic_load(&positionCallback);
-        if (cb && *cb)
-        {
-            juce::MessageManager::callAsync([cb, timeInSeconds]() {
-                if (*cb)
-                    (*cb)(timeInSeconds);
-            });
-        }
-    });
+    hostSync.setPositionCallback(std::move(callback));
 }
 
 void PluginTransportController::setTransportCallback(TransportCallback callback)
@@ -246,8 +202,6 @@ void PluginTransportController::setLoopCallback(LoopCallback callback)
 
 void PluginTransportController::clearCallbacks()
 {
-    std::atomic_store(&playStateCallback, std::shared_ptr<PlayStateCallback>());
-    std::atomic_store(&positionCallback, std::shared_ptr<PositionCallback>());
     hostSync.clearCallbacks();
 }
 

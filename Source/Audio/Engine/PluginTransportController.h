@@ -2,6 +2,7 @@
 
 #include "../../JuceHeader.h"
 #include "HostSyncService.h"
+#include "FLStudioTimeline.h"
 #include <atomic>
 #include <functional>
 
@@ -49,8 +50,13 @@ public:
      * Call this from processBlock() on the audio thread.
      * @param playHead The host's AudioPlayHead (may be nullptr)
      * @param sampleRate Current sample rate
+     * @param timeline Optional per-instance FL Studio VST3 clock correction
+     * @param blockSize Actual frames supplied by this callback, zero if unavailable
+     * @return The position published to host sync, shared with capture and playback.
      */
-    void processBlock(juce::AudioPlayHead* playHead, double sampleRate);
+    juce::Optional<juce::AudioPlayHead::PositionInfo> processBlock(
+        juce::AudioPlayHead* playHead, double sampleRate, FLStudioTimeline* timeline = nullptr,
+        int blockSize = 0);
 
     /**
      * Process pending host transport requests without publishing host sync
@@ -178,13 +184,6 @@ private:
     // Internal state for seek tracking
     std::atomic<double> internalCursorPosition{0.0};
     std::atomic<bool> useInternalCursor{false};
-
-    // Callbacks (stored with atomic operations for thread safety)
-    std::shared_ptr<PlayStateCallback> playStateCallback;
-    std::shared_ptr<PositionCallback> positionCallback;
-
-    // Previous state for change detection
-    bool previousPlayState = false;
 
     // Process pending requests on audio thread
     void processPendingRequests(juce::AudioPlayHead* playHead);

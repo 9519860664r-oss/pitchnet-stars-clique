@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace VisualWaveformEnvelope
@@ -69,6 +71,88 @@ inline void smoothAttackRelease(std::vector<float> &values)
   }
 }
 
+/** Running sums of squares per block of samples, built once per waveform:
+    any window's energy is then the blocks inside it plus the few samples at
+    its edges, so an envelope costs the same at any zoom. Kept per thread. */
+class BlockEnergy
+{
+public:
+  static constexpr int kBlock = 64;
+
+  static const BlockEnergy &forWaveform(const float *samples, int totalSamples)
+  {
+    auto &cache = entries();
+    const auto check = checksum(samples, totalSamples);
+    for (auto &entry : cache)
+      if (entry->samples == samples && entry->totalSamples == totalSamples &&
+          entry->sum == check)
+        return *entry;
+    auto entry = std::make_unique<BlockEnergy>();
+    entry->samples = samples;
+    entry->totalSamples = totalSamples;
+    entry->sum = check;
+    const int blocks = totalSamples / kBlock;
+    entry->prefix.assign(static_cast<size_t>(blocks) + 1, 0.0);
+    for (int b = 0; b < blocks; ++b)
+    {
+      double acc = 0.0;
+      const float *p = samples + static_cast<size_t>(b) * kBlock;
+      for (int i = 0; i < kBlock; ++i)
+        acc += static_cast<double>(p[i]) * p[i];
+      entry->prefix[static_cast<size_t>(b) + 1] = entry->prefix[static_cast<size_t>(b)] + acc;
+    }
+    if (cache.size() >= 48)
+      cache.erase(cache.begin());
+    cache.push_back(std::move(entry));
+    return *cache.back();
+  }
+
+  /** Sum of squares of samples [start, end). */
+  double sumSquares(int start, int end) const
+  {
+    if (end <= start)
+      return 0.0;
+    const int firstBlock = (start + kBlock - 1) / kBlock;
+    const int lastBlock = end / kBlock;
+    const int blocks = static_cast<int>(prefix.size()) - 1;
+    if (lastBlock <= firstBlock || lastBlock > blocks)
+      return direct(start, end);
+    return direct(start, firstBlock * kBlock) +
+           prefix[static_cast<size_t>(lastBlock)] - prefix[static_cast<size_t>(firstBlock)] +
+           direct(lastBlock * kBlock, end);
+  }
+
+private:
+  double direct(int start, int end) const
+  {
+    double acc = 0.0;
+    for (int i = start; i < end; ++i)
+      acc += static_cast<double>(samples[i]) * samples[i];
+    return acc;
+  }
+
+  // A sparse look at the audio, so a buffer rewritten in place is noticed.
+  static double checksum(const float *samples, int totalSamples)
+  {
+    double acc = 0.0;
+    const int step = std::max(1, totalSamples / 1024);
+    for (int i = 0; i < totalSamples; i += step)
+      acc += samples[i] * static_cast<double>((i / step) % 7 + 1);
+    return acc + samples[totalSamples - 1];
+  }
+
+  static std::vector<std::unique_ptr<BlockEnergy>> &entries()
+  {
+    thread_local std::vector<std::unique_ptr<BlockEnergy>> cache;
+    return cache;
+  }
+
+  const float *samples = nullptr;
+  int totalSamples = 0;
+  double sum = 0.0;
+  std::vector<double> prefix;
+};
+
 inline std::vector<float> build(const float *samples, int totalSamples,
                                 int startSample, int endSample, int pointCount,
                                 float displayWidthPixels, double sampleRate,
@@ -93,6 +177,32 @@ inline std::vector<float> build(const float *samples, int totalSamples,
                  ? std::max(sampleRate * 0.012, samplesPerPixel * 10.0)
                  : sampleRate * 0.012)));
   const int halfWindowSamples = windowSamples / 2;
+  const float denominator = static_cast<float>(std::max(1, pointCount - 1));
+
+  // Long spans with no per-note gain: read the cached block energies
+  // instead of squaring every sample again (same windows, same values).
+  if (gainRegions.empty() && endSample - startSample >= 4096)
+  {
+    const auto &energy = BlockEnergy::forWaveform(samples, totalSamples);
+    const int lowest = std::max(0, startSample - halfWindowSamples - 1);
+    const int highest = std::min(totalSamples, endSample + halfWindowSamples + 1);
+    for (int point = 0; point < pointCount; ++point)
+    {
+      const double samplePosition =
+          startSample + (static_cast<double>(point) / denominator) * (endSample - startSample);
+      const int centerSample = static_cast<int>(std::round(samplePosition));
+      const int windowStart = std::max(lowest, centerSample - halfWindowSamples);
+      const int windowEnd = std::min(highest, centerSample + halfWindowSamples + 1);
+      const double squares = energy.sumSquares(windowStart, windowEnd) *
+                             static_cast<double>(gain) * gain;
+      values[static_cast<size_t>(point)] = std::min(
+          1.0f, static_cast<float>(std::sqrt(squares / std::max(1, windowEnd - windowStart))) * 1.75f);
+    }
+    rejectSinglePointSpikes(values);
+    smoothAttackRelease(values);
+    return values;
+  }
+
   const int prefixStartSample = std::max(0, startSample - halfWindowSamples - 1);
   const int prefixEndSample = std::min(totalSamples, endSample + halfWindowSamples + 1);
 
@@ -108,7 +218,6 @@ inline std::vector<float> build(const float *samples, int totalSamples,
     sumSquares[localIndex] = sumSquares[localIndex - 1] + value * value;
   }
 
-  const float denominator = static_cast<float>(std::max(1, pointCount - 1));
   for (int point = 0; point < pointCount; ++point)
   {
     const double samplePosition =

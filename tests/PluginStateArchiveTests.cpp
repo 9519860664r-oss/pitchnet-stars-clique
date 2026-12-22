@@ -6,9 +6,12 @@
 // to break silently: a project still loads, it just comes back without the
 // mel the synthesizer needs, or with a length prefix that no longer matches.
 #include "../Source/Models/ProjectSerializer.h"
+#include "../Source/Audio/Synthesis/LocalPitchMask.h"
 #include "../Source/Utils/Constants.h"
 #include "../Source/Utils/MelSpectrogram.h"
 #include "TestAssert.h"
+#include "../Source/Plugin/ProjectArchiveMetadata.h"
+#include <thread>
 #include <cmath>
 #include <iostream>
 
@@ -67,6 +70,7 @@ Project makeProject(double timelineOffsetSeconds) {
   note.setLyric("la");
   note.setVolumeDb(-3.0f);
   note.setVibrato(0.4f);
+  note.setEdgePitch({-0.16f, -1.41f, 0.141f, 0.704f, 0.19f, 0.332f});
   note.setDeltaPitch(std::vector<float>(30, 0.5f));
   note.setOriginalDeltaPitch(std::vector<float>(30, 0.25f));
   note.setBakedDeltaPitch(std::vector<float>(30, 0.75f));
@@ -139,6 +143,7 @@ void roundTripRebuildsMel(double timelineOffsetSeconds) {
 
   CHECK(restored.getNotes().size() == 1);
   const auto &note = restored.getNotes()[0];
+  CHECK(note.getEdgePitch() == source.getNotes()[0].getEdgePitch());
   CHECK(note.getStartFrame() == 10 && note.getEndFrame() == 40);
   CHECK(note.getLyric() == "la");
   expectNear(note.getVolumeDb(), -3.0f, "note volume");
@@ -216,6 +221,47 @@ void hostBackedArchiveStaysSourceless() {
 
 int main() {
   {
+    Project source;
+    auto& audio = source.getAudioData();
+    audio.basePitch = {36.0f, 48.0f, 53.0f};
+    audio.deltaPitch = {0.0f, 0.0f, 0.0f};
+    audio.f0 = source.getAdjustedF0ForRange(0, 3);
+    audio.denseF0 = audio.f0;
+    audio.deltaPitch[2] = 0.01f;
+    Project restored;
+    CHECK(ProjectSerializer::fromJson(restored, ProjectSerializer::toJson(source)));
+    const auto neutral = localPitchMask::neutralFrames(
+        restored.getAudioData().denseF0, 0, restored.getAdjustedF0ForRange(0, 3),
+        std::vector<float>(3, 0.0f), std::vector<bool>(3, false));
+    CHECK(neutral == std::vector<bool>({true, true, false}));
+  }
+  {
+    // A legacy project has only the edited pitch. Loading and resaving
+    // must not promote it to an original reference for dry bypass.
+    Project source;
+    source.getAudioData().f0.assign(12, 440.0f);
+    source.getAudioData().basePitch.assign(12, 68.0f);
+    source.getAudioData().deltaPitch.assign(12, 1.0f);
+    auto legacy = ProjectSerializer::toJson(source);
+    auto pitch = legacy.getProperty("pitchData", juce::var());
+    CHECK(pitch.isObject());
+    pitch.getDynamicObject()->removeProperty("denseF0");
+    Project restored;
+    CHECK(ProjectSerializer::fromJson(restored, legacy));
+    const auto &audio = restored.getAudioData();
+    CHECK(audio.f0 == source.getAudioData().f0);
+    CHECK(audio.denseF0.empty());
+    CHECK(audio.cleanedF0 == audio.f0);
+    CHECK(localPitchMask::neutralFrames(audio.denseF0, 0, audio.f0,
+        std::vector<float>(12, 0.0f), std::vector<bool>(12, false)).empty());
+    juce::MemoryBlock saved;
+    CHECK(ProjectSerializer::toBinaryArchive(restored, saved));
+    Project roundTrip;
+    CHECK(ProjectSerializer::fromBinaryArchive(roundTrip, saved.getData(), saved.getSize()));
+    CHECK(roundTrip.getAudioData().denseF0.empty());
+    CHECK(roundTrip.getAudioData().f0 == audio.f0);
+  }
+  {
     auto shared = std::make_shared<MacroParameters>();
     Project verse, chorus;
     verse.setMacroParameters(shared);
@@ -271,6 +317,36 @@ int main() {
     CHECK(ProjectSerializer::fromJson(restored, json));
     CHECK(restored.uiWidth == 0 && restored.uiHeight == 0);
     CHECK(!restored.thumbnailVisible);
+  }
+
+  {
+    Project source;
+    source.setSingleCapture(true);
+    Project restored;
+    CHECK(ProjectSerializer::fromJson(restored, ProjectSerializer::toJson(source)));
+    CHECK(restored.hasSingleCapture());
+    CHECK(source.makeLightCopy(false)->hasSingleCapture());
+    auto legacy = ProjectSerializer::toJson(source);
+    legacy.getDynamicObject()->removeProperty("singleCapture");
+    CHECK(ProjectSerializer::fromJson(restored, legacy));
+    CHECK(!restored.hasSingleCapture());
+  }
+
+  {
+    Project source = makeProject(0.25);
+    source.setMacroParameters(std::make_shared<MacroParameters>());
+    source.setReplaceRanges({{0.25, 0.75}});
+    source.getMacroParameters()->projectKeyRoot = 4;
+    auto expected = juce::JSON::toString(ProjectSerializer::toJson(source, false, false), false);
+    ProjectArchiveMetadata frozen(source);
+    source.getMacroParameters()->projectKeyRoot = 7;
+    source.setReplaceRanges({{0.5, 0.8}});
+    source.getNotes().clear();
+    juce::String concurrent;
+    std::thread reader([&] { concurrent = frozen.json(); });
+    const auto actual = frozen.json();
+    reader.join();
+    CHECK(actual == expected && concurrent == expected && frozen.json() == expected);
   }
 
   roundTripRebuildsMel(0.0);

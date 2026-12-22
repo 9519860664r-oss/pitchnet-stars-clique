@@ -34,6 +34,14 @@ void paintSkinned(juce::Graphics& g, juce::Component& c, const juce::String& ico
                                                    : hover ? 0.14f : 0.08f));
         g.fillRoundedRectangle(area, corner);
         break;
+    case SkinButtonStyle::Floating:
+        g.setColour(juce::Colour(0xF21C1130u));
+        g.fillRoundedRectangle(area, corner);
+        g.setColour(Skin::glass((hover || down) ? 0.24f : 0.09f));
+        g.fillRoundedRectangle(area, corner);
+        g.setColour((hover || down) ? juce::Colours::white.withAlpha(0.55f) : Skin::glass(0.24f));
+        g.drawRoundedRectangle(area.reduced(0.5f), corner, 1.0f);
+        break;
     case SkinButtonStyle::Tool:
         if (on)
         {

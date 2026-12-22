@@ -1,5 +1,8 @@
 #include "EditorController.h"
+#include "BackgroundWorkLimiter.h"
+#include "DirectMLSessionLock.h"
 #include "../Utils/NoteAmplitude.h"
+#include "../Utils/AnalysisChannel.h"
 #include "../Utils/AudioResampler.h"
 #include "../Utils/SHA256Utils.h"
 #include "../Utils/ScaleUtils.h"
@@ -7,22 +10,16 @@
 #include "../Utils/F0Smoother.h"
 #include "../Utils/Localization.h"
 #include "../Utils/MelSpectrogram.h"
+#include "../Utils/PerfTrace.h"
 #include "../Utils/PitchCurveProcessor.h"
 #include "../Utils/PlatformPaths.h"
 
 #include <algorithm>
-#include <climits>
+#include <chrono>
 #include <cmath>
+#include <exception>
 #include <mutex>
-
-namespace
-{
-std::mutex &getDirectMLModelLoadMutex()
-{
-  static std::mutex mutex;
-  return mutex;
-}
-} // namespace
+#include <optional>
 
 EditorController::EditorController(bool enableAudioDevice)
 {
@@ -30,9 +27,6 @@ EditorController::EditorController(bool enableAudioDevice)
   if (enableAudioDevice)
     audioEngine = std::make_unique<AudioEngine>();
 
-  fcpePitchDetector = std::make_unique<FCPEPitchDetector>();
-  rmvpePitchDetector = std::make_unique<RMVPEPitchDetector>();
-  gameDetector = std::make_unique<GAMEDetector>();
   vocoder = std::make_unique<Vocoder>();
   incrementalSynth = std::make_unique<IncrementalSynthesizer>();
   playbackController = std::make_unique<PlaybackController>();
@@ -41,7 +35,9 @@ EditorController::EditorController(bool enableAudioDevice)
   melFilterbankPath = PlatformPaths::getModelFile("mel_filterbank.bin");
   centTablePath = PlatformPaths::getModelFile("cent_table.bin");
   rmvpeModelPath = PlatformPaths::getModelFile("rmvpe.onnx");
-  gameModelDir = PlatformPaths::getModelSubDir("GAME", "encoder.onnx");
+  gameModelDir = PlatformPaths::getModelSubDir(
+      "GAME", {"encoder.onnx", "segmenter.onnx", "estimator.onnx",
+               "bd2dur.onnx", "config.json"});
 
   incrementalSynth->setVocoder(vocoder.get());
   incrementalSynth->setSynthesisEngine(synthesisEngineType);
@@ -68,15 +64,35 @@ EditorController::~EditorController()
     vocoderLoadThread.join();
   if (modelReloadThread.joinable())
     modelReloadThread.join();
-  if (loaderThread.joinable())
-    loaderThread.join();
-  if (loaderJoinerThread.joinable())
-    loaderJoinerThread.join();
+  if (analysisPool)
+    analysisPool->removeAllJobs(true, -1);
+}
+
+juce::ThreadPool &EditorController::getAnalysisPool()
+{
+  if (!analysisPool)
+    analysisPool = std::make_unique<juce::ThreadPool>(1);
+  return *analysisPool;
 }
 
 void EditorController::setProject(std::unique_ptr<Project> newProject)
 {
+  incrementalSynth->waitForProjectRelease();
+  afterVocoderLoad = nullptr;
+  pendingRenderRetry = nullptr;
+  ++projectRevision;
+  projectAnalysisPending = false;
   project = std::move(newProject);
+}
+
+std::unique_ptr<Project> EditorController::takeProject()
+{
+  incrementalSynth->waitForProjectRelease();
+  afterVocoderLoad = nullptr;
+  pendingRenderRetry = nullptr;
+  ++projectRevision;
+  projectAnalysisPending = false;
+  return std::move(project);
 }
 
 GPUProvider EditorController::getProviderFromDevice(
@@ -93,202 +109,113 @@ GPUProvider EditorController::getProviderFromDevice(
   return GPUProvider::CPU;
 }
 
+void EditorController::setDeviceConfig(const juce::String &deviceName,
+                                       int gpuDeviceId)
+{
+  const std::lock_guard<std::mutex> lock(deviceMutex);
+  if (device == deviceName && deviceId == gpuDeviceId)
+    return;
+  device = deviceName;
+  deviceId = gpuDeviceId;
+  std::atomic_store(&fcpePitchDetector, decltype(fcpePitchDetector){});
+  std::atomic_store(&rmvpePitchDetector, decltype(rmvpePitchDetector){});
+  std::atomic_store(&gameDetector, decltype(gameDetector){});
+}
+
+std::pair<juce::String, int> EditorController::getDeviceConfig() const
+{
+  const std::lock_guard<std::mutex> lock(deviceMutex);
+  return {device, std::max(0, deviceId)};
+}
+
+template <typename Detector>
+std::shared_ptr<EditorController::SharedDetector<Detector>>
+EditorController::getSharedDetector(const juce::File &path,
+                                    GPUProvider provider, int deviceId,
+                                    const std::function<bool(Detector &, GPUProvider, int)> &load)
+{
+  using Entry = std::pair<juce::String, std::weak_ptr<SharedDetector<Detector>>>;
+  static std::mutex cacheMutex;
+  static std::vector<Entry> cache;
+  const auto key = path.getFullPathName() + "|" +
+                   juce::String(static_cast<int>(provider)) + "|" +
+                   juce::String(deviceId);
+  const std::lock_guard<std::mutex> lock(cacheMutex);
+  cache.erase(std::remove_if(cache.begin(), cache.end(),
+                             [](const Entry &entry) { return entry.second.expired(); }),
+              cache.end());
+  for (const auto &entry : cache)
+    if (entry.first == key)
+      if (auto model = entry.second.lock())
+        return model;
+
+  auto detector = std::make_shared<SharedDetector<Detector>>();
+  std::unique_lock<std::mutex> directMLLock(getDirectMLModelLoadMutex(), std::defer_lock);
+  if (provider == GPUProvider::DirectML)
+    directMLLock.lock();
+  if (!load(detector->model, provider, deviceId))
+    return {};
+  cache.emplace_back(key, detector);
+  return detector;
+}
+
 void EditorController::reloadInferenceModels(bool async)
 {
   if (shuttingDown.load())
     return;
-  auto provider = getProviderFromDevice(device);
-  int resolvedDeviceId = deviceId < 0 ? 0 : deviceId;
 
-  auto fcpePath = fcpeModelPath;
-  auto melPath = melFilterbankPath;
-  auto centPath = centTablePath;
-  auto rmvpePath = rmvpeModelPath;
-  auto gamePath = gameModelDir;
-  auto reloadTask = [device = device,
-                     provider,
-                     resolvedDeviceId,
-                     fcpePath,
-                     melPath,
-                     centPath,
-                     rmvpePath,
-                     gamePath](EditorController *self)
-  {
-    if (!self || self->shuttingDown.load())
+  auto reload = [this] {
+    const auto config = getDeviceConfig();
+    const auto provider = getProviderFromDevice(config.first);
+    const auto type = pitchDetectorType.load();
+    auto fcpe = std::atomic_load(&fcpePitchDetector);
+    auto rmvpe = std::atomic_load(&rmvpePitchDetector);
+    auto game = std::atomic_load(&gameDetector);
+    if (type == PitchDetectorType::FCPE && !fcpe && fcpeModelPath.existsAsFile())
+      fcpe = getSharedDetector<FCPEPitchDetector>(
+          fcpeModelPath, provider, config.second,
+          [this](auto &model, GPUProvider runProvider, int id) {
+            return model.loadModel(fcpeModelPath, melFilterbankPath,
+                                   centTablePath, runProvider, id);
+          });
+    if (type == PitchDetectorType::RMVPE && !rmvpe && rmvpeModelPath.existsAsFile())
+      rmvpe = getSharedDetector<RMVPEPitchDetector>(
+          rmvpeModelPath, provider, config.second,
+          [this](auto &model, GPUProvider runProvider, int id) {
+            return model.loadModel(rmvpeModelPath, runProvider, id);
+          });
+    if (!game && gameModelDir.isDirectory() && !shuttingDown.load())
+      game = getSharedDetector<GAMEDetector>(
+          gameModelDir, provider, config.second,
+          [this](auto &model, GPUProvider runProvider, int id) {
+            return model.loadModels(gameModelDir, runProvider, id);
+          });
+
+    const std::lock_guard<std::mutex> lock(deviceMutex);
+    if (device != config.first || std::max(0, deviceId) != config.second)
       return;
-
-    // ONNX Runtime DirectML 1.18/1.19 can crash inside the GPU driver when
-    // multiple sessions for the same device are created concurrently. This is
-    // especially easy to trigger in optimized builds, where model setup
-    // overlaps much more tightly. Keep DirectML session creation on this one
-    // loader thread; CPU and other providers retain parallel startup.
-    if (provider == GPUProvider::DirectML)
-    {
-      const std::lock_guard<std::mutex> directMLLoadLock(
-          getDirectMLModelLoadMutex());
-      LOG("EditorController: serializing DirectML model loading");
-
-      if (!self->shuttingDown.load() && self->fcpePitchDetector && fcpePath.existsAsFile())
-      {
-        if (self->shuttingDown.load())
-          return;
-        LOG("EditorController: loading FCPE model (device " + device +
-            ", id " + juce::String(resolvedDeviceId) + ")...");
-        if (self->fcpePitchDetector->loadModel(fcpePath, melPath, centPath,
-                                               provider, resolvedDeviceId))
-          LOG("FCPE pitch detector loaded successfully");
-        else
-          LOG("Failed to load FCPE model");
-      }
-      else if (self->fcpePitchDetector)
-      {
-        LOG("FCPE model not found at: " + fcpePath.getFullPathName());
-      }
-
-      if (!self->shuttingDown.load() && self->rmvpePitchDetector && rmvpePath.existsAsFile())
-      {
-        if (self->shuttingDown.load())
-          return;
-        LOG("EditorController: loading RMVPE model (device " + device +
-            ", id " + juce::String(resolvedDeviceId) + ")...");
-        if (self->rmvpePitchDetector->loadModel(rmvpePath, provider,
-                                                resolvedDeviceId))
-          LOG("RMVPE pitch detector loaded successfully");
-        else
-          LOG("Failed to load RMVPE model");
-      }
-      else if (self->rmvpePitchDetector)
-      {
-        LOG("RMVPE model not found at: " + rmvpePath.getFullPathName());
-      }
-
-      if (!self->shuttingDown.load() && self->gameDetector && gamePath.isDirectory())
-      {
-        if (self->shuttingDown.load())
-          return;
-        LOG("EditorController: loading GAME models from " +
-            gamePath.getFullPathName() + " (device " + device + ", id " +
-            juce::String(resolvedDeviceId) + ")...");
-        if (self->gameDetector->loadModels(gamePath, provider,
-                                           resolvedDeviceId))
-          LOG("GAME detector loaded successfully, isLoaded=" +
-              juce::String(self->gameDetector->isLoaded() ? "true" :
-                                                               "false"));
-        else
-          LOG("Failed to load GAME models from " +
-              gamePath.getFullPathName());
-      }
-      else if (self->gameDetector)
-      {
-        LOG("GAME model directory not found: " + gamePath.getFullPathName() +
-            " isDirectory=" +
-            juce::String(gamePath.isDirectory() ? "true" : "false"));
-      }
-      else
-      {
-        LOG("GAME detector not created (gameDetector is null)");
-      }
-
-      return;
-    }
-
-    // Load all models in parallel — each operates on an independent object
-    // with its own Ort::Env, so no shared state.
-    std::thread fcpeThread;
-    std::thread rmvpeThread;
-    std::thread gameThread;
-
-    if (!self->shuttingDown.load() && self->fcpePitchDetector && fcpePath.existsAsFile())
-    {
-      fcpeThread = std::thread([&]()
-                               {
-        if (self->shuttingDown.load())
-          return;
-        LOG("EditorController: loading FCPE model (device " + device +
-            ", id " + juce::String(resolvedDeviceId) + ")...");
-        if (self->fcpePitchDetector->loadModel(fcpePath, melPath, centPath,
-                                               provider, resolvedDeviceId)) {
-          LOG("FCPE pitch detector loaded successfully");
-        } else {
-          LOG("Failed to load FCPE model");
-        } });
-    }
-    else if (self->fcpePitchDetector)
-    {
-      LOG("FCPE model not found at: " + fcpePath.getFullPathName());
-    }
-
-    if (!self->shuttingDown.load() && self->rmvpePitchDetector && rmvpePath.existsAsFile())
-    {
-      rmvpeThread = std::thread([&]()
-                                {
-        if (self->shuttingDown.load())
-          return;
-        LOG("EditorController: loading RMVPE model (device " + device +
-            ", id " + juce::String(resolvedDeviceId) + ")...");
-        if (self->rmvpePitchDetector->loadModel(rmvpePath, provider,
-                                                resolvedDeviceId)) {
-          LOG("RMVPE pitch detector loaded successfully");
-        } else {
-          LOG("Failed to load RMVPE model");
-        } });
-    }
-    else if (self->rmvpePitchDetector)
-    {
-      LOG("RMVPE model not found at: " + rmvpePath.getFullPathName());
-    }
-
-    if (!self->shuttingDown.load() && self->gameDetector && gamePath.isDirectory())
-    {
-      gameThread = std::thread([&]()
-                               {
-        if (self->shuttingDown.load())
-          return;
-        LOG("EditorController: loading GAME models from " + gamePath.getFullPathName() +
-            " (device " + device + ", id " + juce::String(resolvedDeviceId) + ")...");
-        if (self->gameDetector->loadModels(gamePath, provider,
-                                           resolvedDeviceId)) {
-          LOG("GAME detector loaded successfully, isLoaded=" +
-              juce::String(self->gameDetector->isLoaded() ? "true" : "false"));
-        } else {
-          LOG("Failed to load GAME models from " + gamePath.getFullPathName());
-        } });
-    }
-    else if (self->gameDetector)
-    {
-      LOG("GAME model directory not found: " + gamePath.getFullPathName() +
-          " isDirectory=" + juce::String(gamePath.isDirectory() ? "true" : "false"));
-    }
-    else
-    {
-      LOG("GAME detector not created (gameDetector is null)");
-    }
-
-    // Wait for all parallel loads to complete
-    if (fcpeThread.joinable())
-      fcpeThread.join();
-    if (rmvpeThread.joinable())
-      rmvpeThread.join();
-    if (gameThread.joinable())
-      gameThread.join();
+    if (type == PitchDetectorType::FCPE && fcpe)
+      std::atomic_store(&fcpePitchDetector, std::move(fcpe));
+    if (type == PitchDetectorType::RMVPE && rmvpe)
+      std::atomic_store(&rmvpePitchDetector, std::move(rmvpe));
+    if (game)
+      std::atomic_store(&gameDetector, std::move(game));
   };
 
   if (!async)
   {
-    reloadTask(this);
+    reload();
     return;
   }
 
   if (isReloadingModels.exchange(true))
     return;
-
   if (modelReloadThread.joinable())
     modelReloadThread.join();
-
-  modelReloadThread = std::thread([this, reloadTask]() mutable
-                                  {
-    reloadTask(this);
-    isReloadingModels = false; });
+  modelReloadThread = std::thread([this, reload] {
+    reload();
+    isReloadingModels = false;
+  });
 }
 
 bool EditorController::isInferenceBusy() const
@@ -303,9 +230,9 @@ bool EditorController::isInferenceBusy() const
 bool EditorController::isSelectedPitchDetectorLoaded() const
 {
   if (pitchDetectorType == PitchDetectorType::FCPE)
-    return fcpePitchDetector && fcpePitchDetector->isLoaded();
+    return std::atomic_load(&fcpePitchDetector) != nullptr;
   if (pitchDetectorType == PitchDetectorType::RMVPE)
-    return rmvpePitchDetector && rmvpePitchDetector->isLoaded();
+    return std::atomic_load(&rmvpePitchDetector) != nullptr;
   return false;
 }
 
@@ -326,10 +253,8 @@ void EditorController::loadAudioFileAsync(
   cancelLoadingFlag = false;
   isLoadingAudio = true;
 
-  if (loaderThread.joinable())
-    loaderThread.join();
-
-  loaderThread = std::thread([this, file, onProgress, onComplete, onCancelled]()
+  const auto revision = projectRevision.load();
+  getAnalysisPool().addJob([this, file, onProgress, onComplete, onCancelled, revision]()
                              {
     auto updateProgress = [&](double p, const juce::String &msg) {
       if (onProgress)
@@ -436,9 +361,14 @@ void EditorController::loadAudioFileAsync(
 
     juce::MessageManager::callAsync(
         [this, project = std::move(newProject),
-         original = std::move(originalWaveform), onComplete]() mutable {
-          setProject(std::move(project));
+         original = std::move(originalWaveform), onComplete, revision,
+         alive = aliveToken]() mutable {
+          if (!alive->load() || shuttingDown.load())
+            return;
           isLoadingAudio = false;
+          if (projectRevision != revision || cancelLoadingFlag.load())
+            return;
+          setProject(std::move(project));
           if (onComplete)
             onComplete(original);
         }); });
@@ -448,42 +378,41 @@ void EditorController::setHostAudioAsync(
     const juce::AudioBuffer<float> &buffer,
     double sampleRate,
     const ProgressCallback &onProgress,
-    const LoadCompleteCallback &onComplete)
+    const HostAnalysisCompleteCallback &onComplete)
+{
+  juce::AudioBuffer<float> ownedBuffer;
+  ownedBuffer.makeCopyOf(buffer);
+  setHostAudioAsync(std::move(ownedBuffer), sampleRate, onProgress, onComplete);
+}
+
+void EditorController::setHostAudioAsync(
+    juce::AudioBuffer<float> &&buffer,
+    double sampleRate,
+    const ProgressCallback &onProgress,
+    const HostAnalysisCompleteCallback &onComplete,
+    const HostAnalysisResultCallback &onResult)
 {
   isLoadingAudio = true;
   cancelLoadingFlag.store(true);
-  if (loaderThread.joinable())
-  {
-    if (loaderJoinerThread.joinable())
-      loaderJoinerThread.join();
-    auto old = std::move(loaderThread);
-    loaderJoinerThread = std::thread([t = std::move(old)]() mutable
-                                     {
-      if (t.joinable())
-        t.join(); });
-  }
+  const auto jobId = hostAnalysisJobId.fetch_add(1) + 1;
+  auto &pool = getAnalysisPool();
+  pool.removeAllJobs(false, 0);
+  projectAnalysisPending = false;
+  ++projectRevision;
   cancelLoadingFlag.store(false);
 
-  const auto jobId = hostAnalysisJobId.fetch_add(1) + 1;
-
-  loaderThread = std::thread([this, buffer, sampleRate, onProgress, onComplete, jobId]() mutable
+  pool.addJob([this, buffer = std::move(buffer), sampleRate,
+                              onProgress, onComplete, onResult, jobId]() mutable
                              {
-    if (cancelLoadingFlag.load() || hostAnalysisJobId.load() != jobId)
+    const auto cancelled = [this, jobId] {
+      return cancelLoadingFlag.load() || hostAnalysisJobId.load() != jobId;
+    };
+    const BackgroundWorkLimiter::Slot slot(BackgroundWorkLimiter::system(),
+                                           cancelled);
+    if (!slot)
     {
-      isLoadingAudio = false;
-      return;
-    }
-
-    if (!isSelectedPitchDetectorLoaded())
-    {
-      if (onProgress)
-        onProgress(0.05, TR("progress.loading"));
-      reloadInferenceModels(false);
-    }
-
-    if (cancelLoadingFlag.load() || hostAnalysisJobId.load() != jobId)
-    {
-      isLoadingAudio = false;
+      if (hostAnalysisJobId.load() == jobId)
+        isLoadingAudio = false;
       return;
     }
 
@@ -495,52 +424,73 @@ void EditorController::setHostAudioAsync(
           buffer, inputSampleRate, static_cast<double>(SAMPLE_RATE));
     }
 
-    const juce::AudioBuffer<float> &stored =
-        resampledBuffer.getNumSamples() > 0 ? resampledBuffer : buffer;
-    const double storedSampleRate = resampledBuffer.getNumSamples() > 0
-                                        ? static_cast<double>(SAMPLE_RATE)
-                                        : inputSampleRate;
-
+    const bool wasResampled = resampledBuffer.getNumSamples() > 0;
+    const double storedSampleRate = wasResampled ? SAMPLE_RATE : inputSampleRate;
     auto projectCopy = std::make_unique<Project>();
-    projectCopy->getAudioData().waveform = stored;
+    projectCopy->getAudioData().waveform = wasResampled ? std::move(resampledBuffer)
+                                                       : std::move(buffer);
     projectCopy->getAudioData().sampleRate = static_cast<int>(storedSampleRate);
+    if (wasResampled)
+      buffer = {};
 
+    using Clock = std::chrono::steady_clock;
+    auto lastUpdate = Clock::time_point{};
+    juce::String lastMessage;
     auto updateProgress = [&](double p, const juce::String &msg) {
-      if (cancelLoadingFlag.load() || hostAnalysisJobId.load() != jobId)
+      if (!onProgress || cancelled())
         return;
-      if (onProgress)
-        onProgress(p, msg);
+      const auto now = Clock::now();
+      if (p < 1.0 && msg == lastMessage &&
+          now - lastUpdate < std::chrono::milliseconds(50))
+        return;
+      lastUpdate = now;
+      lastMessage = msg;
+      onProgress(p, msg);
     };
 
-    analyzeAudio(*projectCopy, updateProgress);
+    bool analysisSucceeded = false;
+    analyzeAudio(*projectCopy, updateProgress,
+                 [&] { analysisSucceeded = true; }, cancelled);
 
-    if (cancelLoadingFlag.load() || hostAnalysisJobId.load() != jobId)
+    if (cancelled())
     {
-      isLoadingAudio = false;
+      if (hostAnalysisJobId.load() == jobId)
+        isLoadingAudio = false;
       return;
     }
 
-    // Store pristine original waveform in AudioData for blend-based synthesis
-    projectCopy->getAudioData().originalWaveform.makeCopyOf(projectCopy->getAudioData().waveform);
+    if (onResult && !analysisSucceeded)
+      projectCopy.reset();
 
-    juce::AudioBuffer<float> originalWaveform;
-    originalWaveform.makeCopyOf(projectCopy->getAudioData().waveform);
+    // Store pristine original waveform in AudioData for blend-based synthesis.
+    if (projectCopy)
+      projectCopy->getAudioData().originalWaveform.makeCopyOf(projectCopy->getAudioData().waveform);
 
     juce::MessageManager::callAsync(
         [this, project = std::move(projectCopy),
-         original = std::move(originalWaveform), onComplete, jobId]() mutable {
-          if (hostAnalysisJobId.load() != jobId)
+         onComplete, onResult, jobId,
+         alive = aliveToken]() mutable {
+          if (!alive->load() || hostAnalysisJobId.load() != jobId)
             return;
-          setProject(std::move(project));
           isLoadingAudio = false;
+          if (cancelLoadingFlag.load())
+            return;
+          if (onResult) {
+            // The caller owns the commit decision. A cancelled re-record must
+            // never replace the project that the open editor is using.
+            onResult(std::move(project));
+            return;
+          }
+          setProject(std::move(project));
           if (onComplete)
-            onComplete(original);
+            onComplete();
         }); });
 }
 
 void EditorController::preloadVocoderAsync()
 {
-  if (!vocoder || vocoder->isLoaded() || vocoderLoadFailed || vocoderLoading.exchange(true))
+  if (!vocoder || vocoder->isLoaded() || vocoderLoadFailed ||
+      preferredSynthesisEngine() != SynthesisEngineType::Vocoder || vocoderLoading.exchange(true))
     return;
   if (vocoderLoadThread.joinable())
     vocoderLoadThread.join(); // an earlier load, long finished
@@ -558,13 +508,31 @@ void EditorController::preloadVocoderAsync()
   });
 }
 
+void EditorController::deferIncrementalRender(std::atomic<bool> &pendingRerun)
+{
+  pendingRenderRetry = nullptr;
+  afterVocoderLoad = nullptr;
+  pendingRerun.store(false);
+  if (incrementalSynth && incrementalSynth->isSynthesizing())
+    incrementalSynth->cancel();
+}
+
 void EditorController::resynthesizeIncrementalAsync(
     Project &project,
     const std::function<void(const juce::String &)> &onProgress,
     const std::function<void(bool)> &onComplete,
     std::atomic<bool> &pendingRerun,
-    bool isPluginMode)
+    bool isPluginMode,
+    const std::function<bool()> &restoreBeforeRender,
+    std::shared_ptr<PitchDrawSplices> preview)
 {
+  // A delayed render can outlive the gesture (apply/cancel clears the UI).
+  if (!preview)
+    preview = project.pitchDrawSplices.lock();
+  const auto renderIsCurrent = [this, alive = aliveToken,
+                                revision = projectRevision.load()] {
+    return alive->load() && projectRevision.load() == revision;
+  };
   auto *synth = incrementalSynth.get();
   if (!synth || !vocoder)
   {
@@ -575,8 +543,27 @@ void EditorController::resynthesizeIncrementalAsync(
 
   if (synth->isSynthesizing())
   {
+    // Several edits can land while one job is cancelling. Retrying with
+    // the cancelled job's completion would publish the wrong note revision.
+    pendingRenderRetry = [this, projectPtr = &project, onProgress, onComplete,
+                          pending = &pendingRerun, renderIsCurrent, isPluginMode, restoreBeforeRender, preview] {
+      if (renderIsCurrent())
+        resynthesizeIncrementalAsync(*projectPtr, onProgress, onComplete, *pending, isPluginMode,
+                                     restoreBeforeRender, preview);
+    };
     pendingRerun.store(true);
     synth->cancel();
+    return;
+  }
+  pendingRenderRetry = nullptr;
+  afterVocoderLoad = nullptr;
+  pendingRerun.store(false);
+  // A quick Undo can arrive before a previous preview has released the
+  // waveform. Restore only now, including on the cancellation retry path.
+  if (restoreBeforeRender && restoreBeforeRender())
+  {
+    if (onComplete)
+      onComplete(true);
     return;
   }
 
@@ -587,7 +574,10 @@ void EditorController::resynthesizeIncrementalAsync(
       onComplete(false);
     return;
   }
-  if (!vocoder->isLoaded())
+  // Every render follows the one engine choice of the process.
+  synthesisEngineType = preferredSynthesisEngine();
+  // Classic (PSOLA) needs no model: it renders whether or not one loaded.
+  if (synthesisEngineType == SynthesisEngineType::Vocoder && !vocoder->isLoaded())
   {
     if (vocoderLoadFailed || !PlatformPaths::getVocoderModelFile().exists())
     {
@@ -599,9 +589,11 @@ void EditorController::resynthesizeIncrementalAsync(
       onProgress(TR("progress.loading_vocoder"));
     // Loaded in the background; this render runs once it is (the latest
     // request wins, as a rerun would).
-    afterVocoderLoad = [this, projectPtr = &project, onProgress, onComplete,
-                        pending = &pendingRerun, isPluginMode] {
-      resynthesizeIncrementalAsync(*projectPtr, onProgress, onComplete, *pending, isPluginMode);
+    afterVocoderLoad = [this, projectPtr = &project, onProgress, onComplete, renderIsCurrent,
+                        pending = &pendingRerun, isPluginMode, restoreBeforeRender, preview] {
+      if (renderIsCurrent())
+        resynthesizeIncrementalAsync(*projectPtr, onProgress, onComplete, *pending, isPluginMode,
+                                     restoreBeforeRender, preview);
     };
     preloadVocoderAsync();
     return;
@@ -625,7 +617,6 @@ void EditorController::resynthesizeIncrementalAsync(
   synth->setProject(&project);
   synth->setVocoder(vocoder.get());
   synth->setSynthesisEngine(synthesisEngineType);
-  pendingRerun.store(false);
 
   if (onProgress)
     onProgress(TR("progress.synthesizing"));
@@ -641,21 +632,22 @@ void EditorController::resynthesizeIncrementalAsync(
           onProgress(message);
       },
       [this, projectPtr = &project, pending = &pendingRerun, onComplete,
-       audioEnginePtr, isPluginMode](bool success)
+       renderIsCurrent, audioEnginePtr, isPluginMode](bool success)
       {
+        if (!renderIsCurrent())
+          return;
+        // IncrementalSynthesizer has released the job on the message thread.
+        // Start the latest request here so a queued retry cannot race a new edit.
+        if (pending->exchange(false))
+          if (auto retry = std::exchange(pendingRenderRetry, nullptr))
+          {
+            retry();
+            return;
+          }
         if (!success)
         {
-          if (pending->exchange(false))
-          {
-            juce::MessageManager::callAsync([this, projectPtr, pending, onComplete,
-                                             audioEnginePtr, isPluginMode]()
-                                            { resynthesizeIncrementalAsync(*projectPtr, nullptr, onComplete,
-                                                                           *pending, isPluginMode); });
-          }
-          else if (onComplete)
-          {
+          if (onComplete)
             onComplete(false);
-          }
           return;
         }
 
@@ -674,23 +666,18 @@ void EditorController::resynthesizeIncrementalAsync(
 
         if (onComplete)
           onComplete(true);
-
-        if (pending->exchange(false))
-        {
-          juce::MessageManager::callAsync([this, projectPtr, pending, onComplete,
-                                           audioEnginePtr, isPluginMode]()
-                                          { resynthesizeIncrementalAsync(*projectPtr, nullptr, onComplete,
-                                                                         *pending, isPluginMode); });
-        }
-      });
+      }, std::move(preview));
 }
 
 void EditorController::analyzeAudio(
     Project &targetProject,
     const std::function<void(double, const juce::String &)> &onProgress,
-    std::function<void()> onComplete)
+    std::function<void()> onComplete, const std::function<bool()> &cancelled)
 {
-  if (shuttingDown.load())
+  const auto shouldStop = [&] {
+    return shuttingDown.load() || (cancelled && cancelled());
+  };
+  if (shouldStop())
     return;
 
   auto &audioData = targetProject.getAudioData();
@@ -718,43 +705,95 @@ void EditorController::analyzeAudio(
                                               TR("error.check_device_settings")); });
   };
 
-  // Extract F0
-  const float *samples = audioData.waveform.getReadPointer(0);
+  // The same source channel drives mel, pitch, VAD and note segmentation.
+  const float *samples = audioData.waveform.getReadPointer(selectAnalysisChannel(audioData.waveform));
   int numSamples = audioData.waveform.getNumSamples();
 
   onProgress(0.175, TR("progress.mel_spectrogram"));
   MelSpectrogram melComputer(audioData.sampleRate, N_FFT, HOP_SIZE, NUM_MELS,
                              FMIN, FMAX);
+  bool digitalSilence = true;
+  for (int channel = 0;
+       channel < audioData.waveform.getNumChannels() && digitalSilence;
+       ++channel) {
+    const auto *start = audioData.waveform.getReadPointer(channel);
+    digitalSilence = std::all_of(start, start + numSamples,
+                                 [](float value) { return value == 0.0f; });
+  }
+  if (shouldStop())
+    return;
+
+  audioData.digitalSilence = digitalSilence;
+  if (digitalSilence) {
+    // Preserve a full analysis frame grid for recapture, project restore and
+    // switching engines. A zero waveform has no pitch or note events.
+    const size_t frames = static_cast<size_t>(numSamples / HOP_SIZE) + 1;
+    audioData.melSpectrogram.assign(frames, melComputer.compute(samples, 1).front());
+    audioData.rawF0.assign(frames, 0.0f);
+    audioData.cleanedF0 = audioData.rawF0;
+    audioData.voicedMask.assign(frames, false);
+    audioData.vadMask.assign(frames, false);
+    audioData.denseF0 = PitchCurveProcessor::interpolateWithUvMask(
+        audioData.cleanedF0, audioData.voicedMask);
+    audioData.f0 = audioData.denseF0;
+    audioData.basePitch.clear();
+    audioData.alignFeatures.clear();
+    audioData.segmentChunkRanges.assign(1, {0, static_cast<int>(frames)});
+    audioData.segmentDebugChunks.clear();
+    targetProject.getNotes().clear();
+    PitchCurveProcessor::rebuildCurvesFromSource(targetProject, audioData.f0);
+    if (PerfTrace::file())
+      PerfTrace::mark("silent track analysis: " + juce::String(numSamples) + " samples");
+    onProgress(1.0, TR("progress.detecting_notes"));
+    if (onComplete)
+      onComplete();
+    return;
+  }
+
   audioData.melSpectrogram = melComputer.compute(samples, numSamples);
 
-  if (shuttingDown.load())
+  if (shouldStop())
     return;
 
   int targetFrames = static_cast<int>(audioData.melSpectrogram.size());
 
   onProgress(0.275, "Extracting pitch (F0)...");
 
-  if (pitchDetectorType == PitchDetectorType::RMVPE)
+  if (!isSelectedPitchDetectorLoaded() || !std::atomic_load(&gameDetector))
+    reloadInferenceModels(false);
+  if (shouldStop())
+    return;
+  const auto type = pitchDetectorType.load();
+  const auto fcpe = std::atomic_load(&fcpePitchDetector);
+  const auto rmvpe = std::atomic_load(&rmvpePitchDetector);
+  auto extractPitch = [&](const auto &detector, juce::String &error) {
+    const std::lock_guard<std::mutex> lock(detector->runMutex);
+    auto f0 = detector->model.extractF0(samples, numSamples, audioData.sampleRate);
+    error = detector->model.getLastError();
+    return f0;
+  };
+
+  if (type == PitchDetectorType::RMVPE)
   {
     if (!rmvpeModelPath.existsAsFile())
     {
       showMissingModelAndAbort("rmvpe.onnx", rmvpeModelPath);
       return;
     }
-    if (!rmvpePitchDetector || !rmvpePitchDetector->isLoaded())
+    if (!rmvpe)
     {
       showModelLoadFailedAndAbort("rmvpe.onnx", rmvpeModelPath);
       return;
     }
   }
-  else if (pitchDetectorType == PitchDetectorType::FCPE)
+  else if (type == PitchDetectorType::FCPE)
   {
     if (!fcpeModelPath.existsAsFile())
     {
       showMissingModelAndAbort("fcpe.onnx", fcpeModelPath);
       return;
     }
-    if (!fcpePitchDetector || !fcpePitchDetector->isLoaded())
+    if (!fcpe)
     {
       showModelLoadFailedAndAbort("fcpe.onnx", fcpeModelPath);
       return;
@@ -771,32 +810,14 @@ void EditorController::analyzeAudio(
     }
   }
 
-  LOG("========== PITCH DETECTOR SELECTION ==========");
-  LOG("Selected detector: " +
-      juce::String(pitchDetectorTypeToString(pitchDetectorType)));
-  LOG("RMVPE loaded: " +
-      juce::String(
-          rmvpePitchDetector && rmvpePitchDetector->isLoaded() ? "YES" : "NO"));
-  LOG("FCPE loaded: " +
-      juce::String(fcpePitchDetector && fcpePitchDetector->isLoaded() ? "YES"
-                                                                      : "NO"));
-
   std::vector<float> extractedF0;
   juce::String pitchInferenceError;
-  if (pitchDetectorType == PitchDetectorType::RMVPE)
-  {
-    extractedF0 = rmvpePitchDetector->extractF0(samples, numSamples,
-                                                audioData.sampleRate);
-    pitchInferenceError = rmvpePitchDetector->getLastError();
-  }
-  else if (pitchDetectorType == PitchDetectorType::FCPE)
-  {
-    extractedF0 =
-        fcpePitchDetector->extractF0(samples, numSamples, audioData.sampleRate);
-    pitchInferenceError = fcpePitchDetector->getLastError();
-  }
+  if (type == PitchDetectorType::RMVPE)
+    extractedF0 = extractPitch(rmvpe, pitchInferenceError);
+  else if (type == PitchDetectorType::FCPE)
+    extractedF0 = extractPitch(fcpe, pitchInferenceError);
 
-  if (shuttingDown.load())
+  if (shouldStop())
     return;
 
   // A DirectML session can be created successfully even when its adapter or
@@ -804,62 +825,53 @@ void EditorController::analyzeAudio(
   // so systems without a usable GPU do not fail with a misleading model-file
   // error. Keep the successful CPU detector for subsequent analyses.
   if (extractedF0.empty() &&
-      getProviderFromDevice(device) == GPUProvider::DirectML)
+      getProviderFromDevice(getDeviceConfig().first) == GPUProvider::DirectML)
   {
     const auto detectorName =
-        juce::String(pitchDetectorTypeToString(pitchDetectorType));
+        juce::String(pitchDetectorTypeToString(type));
     LOG(detectorName + " DirectML inference failed: " +
         (pitchInferenceError.isNotEmpty() ? pitchInferenceError
                                            : "unknown error") +
         "; retrying with CPU");
 
     juce::String cpuRetryError;
-    if (pitchDetectorType == PitchDetectorType::RMVPE)
+    std::shared_ptr<SharedDetector<RMVPEPitchDetector>> cpuRmvpe;
+    std::shared_ptr<SharedDetector<FCPEPitchDetector>> cpuFcpe;
+    if (type == PitchDetectorType::RMVPE)
     {
-      auto cpuDetector = std::make_unique<RMVPEPitchDetector>();
-      if (cpuDetector->loadModel(rmvpeModelPath, GPUProvider::CPU, 0))
-      {
-        auto cpuF0 = cpuDetector->extractF0(samples, numSamples,
-                                            audioData.sampleRate);
-        cpuRetryError = cpuDetector->getLastError();
-        if (!cpuF0.empty())
-        {
-          extractedF0 = std::move(cpuF0);
-          rmvpePitchDetector = std::move(cpuDetector);
-        }
-      }
-      else
-      {
-        cpuRetryError = cpuDetector->getLastError();
-      }
+      cpuRmvpe = getSharedDetector<RMVPEPitchDetector>(
+          rmvpeModelPath, GPUProvider::CPU, 0,
+          [this](auto &model, GPUProvider provider, int id) {
+            return model.loadModel(rmvpeModelPath, provider, id);
+          });
+      if (cpuRmvpe)
+        extractedF0 = extractPitch(cpuRmvpe, cpuRetryError);
     }
-    else if (pitchDetectorType == PitchDetectorType::FCPE)
+    else if (type == PitchDetectorType::FCPE)
     {
-      auto cpuDetector = std::make_unique<FCPEPitchDetector>();
-      if (cpuDetector->loadModel(fcpeModelPath, melFilterbankPath,
-                                 centTablePath, GPUProvider::CPU, 0))
-      {
-        auto cpuF0 = cpuDetector->extractF0(samples, numSamples,
-                                            audioData.sampleRate);
-        cpuRetryError = cpuDetector->getLastError();
-        if (!cpuF0.empty())
-        {
-          extractedF0 = std::move(cpuF0);
-          fcpePitchDetector = std::move(cpuDetector);
-        }
-      }
-      else
-      {
-        cpuRetryError = cpuDetector->getLastError();
-      }
+      cpuFcpe = getSharedDetector<FCPEPitchDetector>(
+          fcpeModelPath, GPUProvider::CPU, 0,
+          [this](auto &model, GPUProvider provider, int id) {
+            return model.loadModel(fcpeModelPath, melFilterbankPath,
+                                   centTablePath, provider, id);
+          });
+      if (cpuFcpe)
+        extractedF0 = extractPitch(cpuFcpe, cpuRetryError);
     }
 
     if (!extractedF0.empty())
     {
       LOG(detectorName +
           " CPU retry succeeded; using CPU for subsequent inference");
-      device = "CPU";
-      deviceId = 0;
+      auto previousGame = std::atomic_load(&gameDetector);
+      setDeviceConfig("CPU", 0);
+      if (cpuRmvpe)
+        std::atomic_store(&rmvpePitchDetector, std::move(cpuRmvpe));
+      if (cpuFcpe)
+        std::atomic_store(&fcpePitchDetector, std::move(cpuFcpe));
+      reloadInferenceModels(false);
+      if (!std::atomic_load(&gameDetector))
+        std::atomic_store(&gameDetector, std::move(previousGame));
       if (vocoder)
       {
         vocoder->setExecutionDevice("CPU");
@@ -880,16 +892,6 @@ void EditorController::analyzeAudio(
         LOG("Synthesis engine switched to PSOLA for CPU inference");
       }
 
-      // GAME will run later in this analysis. Give it a fresh CPU session as
-      // well, but keep the existing detector if the optional reload fails.
-      if (gameModelDir.isDirectory())
-      {
-        auto cpuGameDetector = std::make_unique<GAMEDetector>();
-        if (cpuGameDetector->loadModels(gameModelDir, GPUProvider::CPU, 0))
-          gameDetector = std::move(cpuGameDetector);
-        else
-          LOG("GAME failed to reload after DirectML-to-CPU fallback");
-      }
     }
     else
     {
@@ -901,7 +903,7 @@ void EditorController::analyzeAudio(
     }
   }
 
-  if (shuttingDown.load())
+  if (shouldStop())
     return;
 
   if (extractedF0.empty() || targetFrames <= 0)
@@ -966,7 +968,7 @@ void EditorController::analyzeAudio(
     // Compute energy-based VAD mask (captures consonants)
     {
       constexpr float kVadThreshold = 0.008f;
-      const float *vadSamples = audioData.waveform.getReadPointer(0);
+      const float *vadSamples = samples;
       const int vadNumSamples = audioData.waveform.getNumSamples();
       const int vadNumFrames = static_cast<int>(audioData.rawF0.size());
       audioData.vadMask.resize(vadNumFrames);
@@ -995,44 +997,15 @@ void EditorController::analyzeAudio(
     audioData.f0 = audioData.denseF0;
   }
 
-  if (shuttingDown.load())
-    return;
-
-  onProgress(0.375, TR("progress.loading_vocoder"));
-  auto modelPath = PlatformPaths::getVocoderModelFile();
-
-  if (!modelPath.exists() && !vocoder->isLoaded())
-  {
-    showMissingModelAndAbort(TR("error.vocoder_model_name"), modelPath);
-    return;
-  }
-
-  if (modelPath.exists() && !vocoder->isLoaded())
-  {
-    if (vocoder->loadModel(modelPath))
-    {
-    }
-    else
-    {
-      juce::MessageManager::callAsync([modelPath]()
-                                      { juce::AlertWindow::showMessageBoxAsync(
-                                            juce::AlertWindow::WarningIcon, TR("error.inference_failed"),
-                                            TR("error.vocoder_load_failed") + "\n" +
-                                                modelPath.getFullPathName() + "\n\n" +
-                                                TR("error.check_model_install")); });
-      return;
-    }
-  }
-
-  if (shuttingDown.load())
+  if (shouldStop())
     return;
 
   onProgress(0.50, TR("progress.detecting_notes"));
   segmentIntoNotes(targetProject, nullptr, [&](double progress)
                    { onProgress(0.50 + juce::jlimit(0.0, 1.0, progress) * 0.50,
-                                TR("progress.detecting_notes")); });
+                                TR("progress.detecting_notes")); }, false);
 
-  if (shuttingDown.load())
+  if (shouldStop())
     return;
 
   PitchCurveProcessor::rebuildCurvesFromSource(targetProject, audioData.f0);
@@ -1046,23 +1019,26 @@ void EditorController::analyzeAudioAsync(
     const std::function<void(Project &)> &onProjectReady,
     const std::function<void()> &onProjectChanged)
 {
-  if (loaderThread.joinable())
-    loaderThread.join();
+  if (!project || projectAnalysisPending || isLoadingAudio || shuttingDown)
+    return;
 
-  loaderThread = std::thread([this, onProjectReady, onProjectChanged]()
-                             {
-    if (!project)
-      return;
-
-    auto projectCopy = std::make_shared<Project>(*project);
-
-    analyzeAudio(*projectCopy, [](double, const juce::String &) {});
+  const auto revision = projectRevision.load();
+  auto projectCopy = std::make_shared<Project>(*project);
+  projectAnalysisPending = true;
+  getAnalysisPool().addJob([this, projectCopy, revision, onProjectReady, onProjectChanged]() {
+    bool succeeded = false;
+    analyzeAudio(*projectCopy, [](double, const juce::String &) {},
+                 [&] { succeeded = true; });
     if (shuttingDown.load())
       return;
-
-    juce::MessageManager::callAsync([this, projectCopy, onProjectReady,
-                                     onProjectChanged]() {
-      if (!project)
+    juce::MessageManager::callAsync([this, alive = aliveToken, projectCopy, revision,
+                                    succeeded, onProjectReady, onProjectChanged]() {
+      if (!alive->load() || shuttingDown.load())
+        return;
+      if (projectRevision != revision || !project)
+        return;
+      projectAnalysisPending = false;
+      if (!succeeded)
         return;
 
       project->getAudioData().melSpectrogram =
@@ -1093,21 +1069,23 @@ void EditorController::segmentIntoNotesAsync(
     const std::function<void(Project &)> &onProjectReady,
     const std::function<void()> &onNotesChanged)
 {
-  if (loaderThread.joinable())
-    loaderThread.join();
+  if (!project || projectAnalysisPending || isLoadingAudio || shuttingDown)
+    return;
 
-  loaderThread = std::thread([this, onProjectReady, onNotesChanged]()
-                             {
-    if (!project)
-      return;
-
-    auto projectCopy = std::make_shared<Project>(*project);
+  const auto revision = projectRevision.load();
+  auto projectCopy = std::make_shared<Project>(*project);
+  projectAnalysisPending = true;
+  getAnalysisPool().addJob([this, projectCopy, revision, onProjectReady, onNotesChanged]() {
     segmentIntoNotes(*projectCopy);
-
-    juce::MessageManager::callAsync([this, projectCopy, onProjectReady,
-                                     onNotesChanged]() {
-      if (!project)
+    if (shuttingDown.load())
+      return;
+    juce::MessageManager::callAsync([this, alive = aliveToken, projectCopy, revision,
+                                    onProjectReady, onNotesChanged]() {
+      if (!alive->load() || shuttingDown.load())
         return;
+      if (projectRevision != revision || !project)
+        return;
+      projectAnalysisPending = false;
 
       project->getNotes() = projectCopy->getNotes();
 
@@ -1120,7 +1098,8 @@ void EditorController::segmentIntoNotesAsync(
 
 void EditorController::segmentIntoNotes(Project &targetProject,
                                         std::function<void()> onStreamingUpdate,
-                                        std::function<void(double)> onProgress)
+                                        std::function<void(double)> onProgress,
+                                        bool rebuildPitchCurves)
 {
   auto &audioData = targetProject.getAudioData();
   auto &notes = targetProject.getNotes();
@@ -1131,7 +1110,8 @@ void EditorController::segmentIntoNotes(Project &targetProject,
   if (audioData.f0.empty())
     return;
 
-  if (!gameDetector || !gameDetector->isLoaded())
+  const auto game = std::atomic_load(&gameDetector);
+  if (!game)
   {
     auto searchedPath = gameModelDir.getFullPathName();
     auto bundlePath = PlatformPaths::getModelsDirectory().getChildFile("GAME").getFullPathName();
@@ -1142,9 +1122,9 @@ void EditorController::segmentIntoNotes(Project &targetProject,
                                          "Bundle path: " +
                           bundlePath + "\n"
                                        "gameDetector: " +
-                          juce::String(gameDetector ? "created" : "null") + "\n"
+                          juce::String("unavailable") + "\n"
                                                                             "isLoaded: " +
-                          juce::String(gameDetector ? (gameDetector->isLoaded() ? "true" : "false") : "N/A") + "\n"
+                          juce::String("false") + "\n"
                                                                                                                "isDirectory: " +
                           juce::String(gameModelDir.isDirectory() ? "true" : "false") + "\n\n"
                                                                                         "Required files: encoder.onnx, segmenter.onnx, estimator.onnx, bd2dur.onnx, config.json\n\n";
@@ -1162,20 +1142,34 @@ void EditorController::segmentIntoNotes(Project &targetProject,
     return;
   }
 
-  if (gameDetector && gameDetector->isLoaded() &&
-      audioData.waveform.getNumSamples() > 0)
+  std::vector<GAMEDetector::ChunkRange> slicerChunks;
+  const auto detectGameNotes = [&]()
+      -> std::optional<std::vector<GAMEDetector::NoteEvent>> {
+    const int numSamples = audioData.waveform.getNumSamples();
+    if (numSamples <= 0 || audioData.waveform.getNumChannels() == 0)
+      return std::nullopt;
+
+    try {
+      const std::lock_guard<std::mutex> lock(game->runMutex);
+      auto result = game->model.detectNotesWithProgress(
+          audioData.waveform.getReadPointer(selectAnalysisChannel(audioData.waveform)),
+          numSamples, GAMEDetector::SAMPLE_RATE, onProgress);
+      slicerChunks = game->model.getLastChunkRanges();
+      return result;
+    } catch (const std::exception &error) {
+      LOG("GAME detection failed, using pitch contours: " +
+          juce::String(error.what()));
+      return std::nullopt;
+    }
+  };
+
+  if (const auto gameResult = detectGameNotes())
   {
-
-    const float *samples = audioData.waveform.getReadPointer(0);
-    int numSamples = audioData.waveform.getNumSamples();
+    const auto &gameNotes = *gameResult;
     const int f0Size = static_cast<int>(audioData.f0.size());
-
-    auto gameNotes = gameDetector->detectNotesWithProgress(
-        samples, numSamples, GAMEDetector::SAMPLE_RATE, std::move(onProgress));
 
     // Build debug chunks from actual GAME slicer chunk ranges
     {
-      const auto &slicerChunks = gameDetector->getLastChunkRanges();
       for (int ci = 0; ci < static_cast<int>(slicerChunks.size()); ++ci)
       {
         const auto &sc = slicerChunks[ci];
@@ -1229,7 +1223,33 @@ void EditorController::segmentIntoNotes(Project &targetProject,
       if (f0End - f0Start < 3)
         continue;
 
-      Note note(f0Start, f0End, gameNote.midiNote);
+      // GAME supplies the boundaries. Use the measured voiced pitches as
+      // the center so estimator/session differences do not move the note.
+      std::vector<float> voicedPitch;
+      for (int frame = f0Start; frame < f0End &&
+           frame < static_cast<int>(audioData.rawF0.size()); ++frame) {
+        const auto frequency = audioData.rawF0[static_cast<size_t>(frame)];
+        if (std::isfinite(frequency) && frequency > 0.0f)
+          voicedPitch.push_back(frequency);
+      }
+      // Very short GAME events can fall entirely between voiced frames. Use
+      // the interpolated contour there before falling back to the classifier.
+      if (voicedPitch.size() < 3) {
+        voicedPitch.clear();
+        for (int frame = f0Start; frame < f0End &&
+             frame < static_cast<int>(audioData.f0.size()); ++frame) {
+          const auto frequency = audioData.f0[static_cast<size_t>(frame)];
+          if (std::isfinite(frequency) && frequency > 0.0f)
+            voicedPitch.push_back(frequency);
+        }
+      }
+      float midi = gameNote.midiNote;
+      if (!voicedPitch.empty()) {
+        const auto middle = voicedPitch.begin() + voicedPitch.size() / 2;
+        std::nth_element(voicedPitch.begin(), middle, voicedPitch.end());
+        midi = 69.0f + 12.0f * std::log2(*middle / 440.0f);
+      }
+      Note note(f0Start, f0End, midi);
       std::vector<float> f0Values(audioData.f0.begin() + f0Start,
                                   audioData.f0.begin() + f0End);
       note.setF0Values(std::move(f0Values));
@@ -1374,9 +1394,7 @@ void EditorController::segmentIntoNotes(Project &targetProject,
     for (auto& note : notes)
       NoteAmplitude::update(note, audioData);
 
-    juce::Thread::sleep(100);
-
-    if (!audioData.f0.empty())
+    if (rebuildPitchCurves && !audioData.f0.empty())
       PitchCurveProcessor::rebuildCurvesFromSource(targetProject, audioData.f0);
 
     return;
@@ -1412,7 +1430,7 @@ void EditorController::segmentIntoNotes(Project &targetProject,
 
   constexpr float pitchSplitThreshold = 0.5f;
   constexpr int minFramesForSplit = 3;
-  constexpr int maxUnvoicedGap = INT_MAX;
+  constexpr int maxUnvoicedGap = 3;
 
   bool inNote = false;
   int noteStart = 0;
@@ -1467,7 +1485,7 @@ void EditorController::segmentIntoNotes(Project &targetProject,
       unvoicedCount++;
       if (unvoicedCount > maxUnvoicedGap)
       {
-        finalizeNote(noteStart, static_cast<int>(i) - unvoicedCount);
+        finalizeNote(noteStart, static_cast<int>(i) + 1 - unvoicedCount);
         inNote = false;
         pitchChangeCount = 0;
         unvoicedCount = 0;
@@ -1477,12 +1495,14 @@ void EditorController::segmentIntoNotes(Project &targetProject,
 
   if (inNote)
   {
-    finalizeNote(noteStart, static_cast<int>(audioData.f0.size()));
+    finalizeNote(noteStart, static_cast<int>(audioData.f0.size()) - unvoicedCount);
   }
 
   for (auto& note : notes)
     NoteAmplitude::update(note, audioData);
 
-  if (!audioData.f0.empty())
+  if (rebuildPitchCurves && !audioData.f0.empty())
     PitchCurveProcessor::rebuildCurvesFromSource(targetProject, audioData.f0);
+  if (onProgress)
+    onProgress(1.0);
 }

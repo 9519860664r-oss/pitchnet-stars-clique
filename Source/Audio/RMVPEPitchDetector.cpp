@@ -18,6 +18,9 @@ namespace {
 Ort::SessionOptions createCpuFallbackSessionOptions()
 {
   Ort::SessionOptions sessionOptions;
+  // Let idle inference workers sleep so the host can use the CPU.
+  sessionOptions.AddConfigEntry("session.intra_op.allow_spinning", "0");
+  sessionOptions.AddConfigEntry("session.inter_op.allow_spinning", "0");
   sessionOptions.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
   sessionOptions.EnableCpuMemArena();
 
@@ -42,6 +45,9 @@ bool RMVPEPitchDetector::loadModel(const juce::File &modelPath,
                                          "RMVPEPitchDetector");
 
     Ort::SessionOptions sessionOptions;
+    // Let idle inference workers sleep so the host can use the CPU.
+    sessionOptions.AddConfigEntry("session.intra_op.allow_spinning", "0");
+    sessionOptions.AddConfigEntry("session.inter_op.allow_spinning", "0");
     sessionOptions.SetGraphOptimizationLevel(
         GraphOptimizationLevel::ORT_ENABLE_ALL);
     sessionOptions.EnableCpuMemArena();

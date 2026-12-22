@@ -1,5 +1,6 @@
 #include "../Source/Models/ProjectRegionSlice.h"
 #include "../Source/Models/ProjectSerializer.h"
+#include "TestAssert.h"
 #include <cassert>
 #include <iostream>
 
@@ -89,5 +90,31 @@ int main() {
     assert(restored->getBakedDeltaPitch() == (part == &left ? l : r).getBakedDeltaPitch());
     assert(restored->getEndFrame() == (part == &left ? 10 : 16));
   }
-  std::cout << "ARA region slice tests passed\n";
+  Note captured(4, 16, 67.0f);
+  captured.setDeltaPitch(curve);
+  captured.setPitchOffset(2.0f);
+  captured.setUnisonSourceMidi(65.0f);
+  captured.setUnisonSourceDelta(curve, true);
+  captured.setRenderedEdit(true);
+  std::vector<Note> overlapping{captured, Note(8, 12, 72.0f), Note(16, 20, 65.0f)};
+  removeCapturedFramesFromNotes(overlapping, {8, 12});
+  CHECK(overlapping.size() == 3);
+  CHECK(overlapping[0].getStartFrame() == 4 && overlapping[0].getEndFrame() == 8);
+  CHECK(overlapping[1].getStartFrame() == 12 && overlapping[1].getEndFrame() == 16);
+  CHECK(overlapping[2].getStartFrame() == 16 && overlapping[2].getEndFrame() == 20);
+  CHECK(overlapping[0].getDeltaPitch() == std::vector<float>({0, 1, 2, 3}));
+  CHECK(overlapping[1].getUnisonSourceDelta() == std::vector<float>({8, 9, 10, 11}));
+  CHECK(overlapping[1].getPitchOffset() == 2.0f);
+  CHECK(overlapping[1].getRenderedStartFrame() == 12 && overlapping[1].hasRenderedEdit());
+
+  Note moved(30, 42, 67.0f);
+  moved.setSrcStartFrame(4);
+  moved.setSrcEndFrame(16);
+  std::vector<Note> movedNotes{moved};
+  removeCapturedFramesFromNotes(movedNotes, {8, 12});
+  CHECK(movedNotes.size() == 2);
+  CHECK(movedNotes[0].getSrcEndFrame() == 8 && movedNotes[0].getEndFrame() == 34);
+  CHECK(movedNotes[1].getSrcStartFrame() == 12 && movedNotes[1].getStartFrame() == 38);
+
+  std::cout << "ARA region slice and capture overlap tests passed\n";
 }

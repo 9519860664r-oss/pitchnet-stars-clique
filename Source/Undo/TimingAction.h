@@ -1,6 +1,7 @@
 #pragma once
 
 #include "UndoableAction.h"
+#include "PitchToolAction.h"
 #include "../Models/Project.h"
 #include "../Utils/PitchCurveProcessor.h"
 #include "../Utils/TimingRegionUtils.h"
@@ -15,10 +16,23 @@ struct NoteTimingState
     Note* note = nullptr;
     int startFrame = 0;
     int endFrame = 0;
+    int targetStart = -1, targetEnd = -1;
 
     static NoteTimingState capture(Note& note)
     {
-        return {&note, note.getStartFrame(), note.getEndFrame()};
+        return {&note, note.getStartFrame(), note.getEndFrame(),
+                note.hasAlignTarget() ? note.getAlignTargetStart() : note.getSrcStartFrame(),
+                note.hasAlignTarget() ? note.getAlignTargetEnd() : note.getSrcEndFrame()};
+    }
+
+    void rebase()
+    {
+        if (!note || targetEnd <= targetStart) return;
+        const auto current = capture(*note);
+        startFrame += current.targetStart - targetStart;
+        endFrame = std::max(startFrame + 1, endFrame + current.targetEnd - targetEnd);
+        targetStart = current.targetStart;
+        targetEnd = current.targetEnd;
     }
 };
 
@@ -28,10 +42,11 @@ inline void applyNoteTimingStates(Project& project,
     int dirtyStart = std::numeric_limits<int>::max();
     int dirtyEnd = std::numeric_limits<int>::min();
 
-    for (const auto& state : states)
+    for (auto state : states)
     {
         if (!state.note)
             continue;
+        state.rebase();
 
         const bool leftEdgeChanged =
             state.note->getStartFrame() != state.startFrame;
@@ -144,16 +159,44 @@ public:
                  std::vector<NoteTimingState> before,
                  std::vector<NoteTimingState> after,
                  juce::String name = "Edit Timing")
-        : project(project), before(std::move(before)), after(std::move(after)),
+        : project(project), before(capture(project, before)), after(capture(project, after)),
           name(std::move(name)) {}
 
-    void undo() override { applyNoteTimingStates(project, before); }
-    void redo() override { applyNoteTimingStates(project, after); }
+    void undo() override { apply(before); }
+    void redo() override { apply(after); }
     juce::String getName() const override { return name; }
 
 private:
+    struct Saved
+    {
+        PitchUndoTarget target;
+        NoteTimingState timing;
+    };
+
+    static std::vector<Saved> capture(Project& project, const std::vector<NoteTimingState>& states)
+    {
+        std::vector<Saved> saved;
+        saved.reserve(states.size());
+        for (const auto& state : states)
+            saved.push_back({{&project, state.note}, state});
+        return saved;
+    }
+
+    void apply(const std::vector<Saved>& saved)
+    {
+        std::vector<NoteTimingState> states;
+        states.reserve(saved.size());
+        for (const auto& item : saved)
+            if (auto* note = item.target.resolveSource(project))
+            {
+                states.push_back(item.timing);
+                states.back().note = note;
+            }
+        if (!states.empty()) applyNoteTimingStates(project, states);
+    }
+
     Project& project;
-    std::vector<NoteTimingState> before;
-    std::vector<NoteTimingState> after;
+    std::vector<Saved> before;
+    std::vector<Saved> after;
     juce::String name;
 };

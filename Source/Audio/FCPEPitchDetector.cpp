@@ -1,4 +1,6 @@
 #include "FCPEPitchDetector.h"
+#include "AnalysisLimits.h"
+#include "../Utils/PerfTrace.h"
 #include "../Utils/AppLogger.h"
 #include <algorithm>
 #include <chrono>
@@ -20,6 +22,9 @@ namespace {
 Ort::SessionOptions createCpuFallbackSessionOptions()
 {
   Ort::SessionOptions sessionOptions;
+  // Let idle inference workers sleep so the host can use the CPU.
+  sessionOptions.AddConfigEntry("session.intra_op.allow_spinning", "0");
+  sessionOptions.AddConfigEntry("session.inter_op.allow_spinning", "0");
   sessionOptions.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
   sessionOptions.EnableCpuMemArena();
 
@@ -218,6 +223,9 @@ bool FCPEPitchDetector::loadModel(const juce::File &modelPath,
                                          "FCPEPitchDetector");
 
     Ort::SessionOptions sessionOptions;
+    // Let idle inference workers sleep so the host can use the CPU.
+    sessionOptions.AddConfigEntry("session.intra_op.allow_spinning", "0");
+    sessionOptions.AddConfigEntry("session.inter_op.allow_spinning", "0");
     sessionOptions.SetGraphOptimizationLevel(
         GraphOptimizationLevel::ORT_ENABLE_ALL);
     sessionOptions.EnableCpuMemArena();
@@ -588,90 +596,7 @@ std::vector<float> FCPEPitchDetector::extractF0(const float *audio,
                                                 int numSamples, int sampleRate,
                                                 float threshold)
 {
-#ifdef HAVE_ONNXRUNTIME
-  lastError.clear();
-  if (!loaded)
-  {
-    lastError = "FCPE model is not loaded";
-    return {};
-  }
-
-  try
-  {
-    // Step 1: Resample to 16kHz
-    auto audio16k = resampleTo16k(audio, numSamples, sampleRate);
-
-    // Step 2: Extract mel spectrogram
-    auto mel = extractMel(audio16k);
-
-    if (mel.empty())
-    {
-      lastError = "FCPE mel extraction produced no frames";
-      return {};
-    }
-
-    // Step 3: Prepare input tensor [1, T, N_MELS]
-    int numFrames = static_cast<int>(mel.size());
-    melInputScratch.resize(static_cast<size_t>(numFrames) * N_MELS);
-
-    for (int t = 0; t < numFrames; ++t)
-    {
-      for (int m = 0; m < N_MELS; ++m)
-      {
-        melInputScratch[static_cast<size_t>(t) * N_MELS + m] = mel[t][m];
-      }
-    }
-
-    inputShapeScratch[1] = numFrames;
-
-    static const auto memoryInfo = Ort::MemoryInfo::CreateCpu(
-        OrtAllocatorType::OrtArenaAllocator, OrtMemType::OrtMemTypeDefault);
-    static const Ort::RunOptions runOptions{nullptr};
-
-    inputTensorScratch.clear();
-    inputTensorScratch.emplace_back(Ort::Value::CreateTensor<float>(
-        memoryInfo, melInputScratch.data(), melInputScratch.size(),
-        inputShapeScratch.data(), inputShapeScratch.size()));
-
-    // Step 4: Run inference
-    auto t0 = std::chrono::high_resolution_clock::now();
-    auto outputTensors = onnxSession->Run(runOptions, inputNames.data(),
-                                          inputTensorScratch.data(),
-                                          inputTensorScratch.size(),
-                                          outputNames.data(), 1);
-    auto t1 = std::chrono::high_resolution_clock::now();
-    LOG("FCPE inference: " + juce::String(std::chrono::duration<double, std::milli>(t1 - t0).count(), 1) + " ms");
-
-    // Step 5: Get output [1, T, OUT_DIMS]
-    float *outputData = outputTensors[0].GetTensorMutableData<float>();
-    const size_t outputCount =
-        outputTensors[0].GetTensorTypeAndShapeInfo().GetElementCount();
-    if (outputCount < static_cast<size_t>(OUT_DIMS))
-    {
-      lastError = "FCPE returned an unexpected output tensor";
-      return {};
-    }
-    const int outFrames = static_cast<int>(outputCount / OUT_DIMS);
-
-    // Step 6: Decode to F0
-    return decodeF0(outputData, outFrames, threshold);
-  }
-  catch (const Ort::Exception &e)
-  {
-    lastError = juce::String(e.what());
-    LOG("FCPE inference failed: " + lastError);
-    return {};
-  }
-  catch (const std::exception &e)
-  {
-    lastError = juce::String(e.what());
-    LOG("FCPE inference failed: " + lastError);
-    return {};
-  }
-#else
-  lastError = "ONNX Runtime is not available";
-  return {};
-#endif
+  return extractF0WithProgress(audio, numSamples, sampleRate, threshold, {});
 }
 
 std::vector<float> FCPEPitchDetector::extractF0WithProgress(
@@ -709,63 +634,61 @@ std::vector<float> FCPEPitchDetector::extractF0WithProgress(
     if (progressCallback)
       progressCallback(0.5);
 
-    // Step 3: Prepare input tensor [1, T, N_MELS]
-    int numFrames = static_cast<int>(mel.size());
-    melInputScratch.resize(static_cast<size_t>(numFrames) * N_MELS);
-
-    for (int t = 0; t < numFrames; ++t)
-    {
-      for (int m = 0; m < N_MELS; ++m)
-      {
-        melInputScratch[static_cast<size_t>(t) * N_MELS + m] = mel[t][m];
-      }
-    }
-
-    inputShapeScratch[1] = numFrames;
+    const int numFrames = static_cast<int>(mel.size());
+    const int framesPerSecond = FCPE_SAMPLE_RATE / HOP_SIZE;
+    const int windowFrames = AnalysisLimits::system().fcpeWindowSeconds * framesPerSecond;
+    const int contextFrames = framesPerSecond;
+    const int stride = windowFrames - 2 * contextFrames;
+    const bool split = numFrames > windowFrames;
 
     static const auto memoryInfo = Ort::MemoryInfo::CreateCpu(
         OrtAllocatorType::OrtArenaAllocator, OrtMemType::OrtMemTypeDefault);
     static const Ort::RunOptions runOptions{nullptr};
+    std::vector<float> result;
+    result.reserve(static_cast<size_t>(numFrames));
+    if (PerfTrace::file())
+      PerfTrace::mark("FCPE analysis: " + juce::String(numFrames) +
+                      " frames, window " + juce::String(windowFrames) +
+                      ", host jobs " + juce::String(AnalysisLimits::system().hostJobs));
 
-    inputTensorScratch.clear();
-    inputTensorScratch.emplace_back(Ort::Value::CreateTensor<float>(
-        memoryInfo, melInputScratch.data(), melInputScratch.size(),
-        inputShapeScratch.data(), inputShapeScratch.size()));
+    // Keep context on both sides of each seam, then emit the center frames
+    // in their original positions. Short takes retain a single inference.
+    for (int first = 0; first < numFrames;) {
+      const int last = split ? std::min(first + stride, numFrames) : numFrames;
+      const int windowStart = split ? std::max(0, first - contextFrames) : 0;
+      const int windowEnd = split ? std::min(last + contextFrames, numFrames)
+                                  : numFrames;
+      const int count = windowEnd - windowStart;
 
-    if (progressCallback)
-      progressCallback(0.6);
+      inputTensorScratch.clear();
+      melInputScratch.resize(static_cast<size_t>(count) * N_MELS);
+      for (int frame = 0; frame < count; ++frame)
+        std::copy_n(mel[static_cast<size_t>(windowStart + frame)].begin(), N_MELS,
+                    melInputScratch.data() + static_cast<size_t>(frame) * N_MELS);
 
-    // Step 4: Run inference
-    auto t0 = std::chrono::high_resolution_clock::now();
-    auto outputTensors = onnxSession->Run(runOptions, inputNames.data(),
-                                          inputTensorScratch.data(),
-                                          inputTensorScratch.size(),
-                                          outputNames.data(), 1);
-    auto t1 = std::chrono::high_resolution_clock::now();
-    LOG("FCPE inference (progress): " + juce::String(std::chrono::duration<double, std::milli>(t1 - t0).count(), 1) + " ms");
+      inputShapeScratch[1] = count;
+      inputTensorScratch.emplace_back(Ort::Value::CreateTensor<float>(
+          memoryInfo, melInputScratch.data(), melInputScratch.size(),
+          inputShapeScratch.data(), inputShapeScratch.size()));
+      auto outputTensors = onnxSession->Run(runOptions, inputNames.data(),
+                                             inputTensorScratch.data(),
+                                             inputTensorScratch.size(),
+                                             outputNames.data(), 1);
+      auto &output = outputTensors[0];
+      if (output.GetTensorTypeAndShapeInfo().GetElementCount() !=
+          static_cast<size_t>(count) * OUT_DIMS) {
+        lastError = "FCPE returned an unexpected output tensor";
+        return {};
+      }
 
-    if (progressCallback)
-      progressCallback(0.8);
-
-    // Step 5: Get output [1, T, OUT_DIMS]
-    float *outputData = outputTensors[0].GetTensorMutableData<float>();
-    const size_t outputCount =
-        outputTensors[0].GetTensorTypeAndShapeInfo().GetElementCount();
-    if (outputCount < static_cast<size_t>(OUT_DIMS))
-    {
-      lastError = "FCPE returned an unexpected output tensor";
-      return {};
+      const float *center = output.GetTensorData<float>() +
+                            static_cast<size_t>(first - windowStart) * OUT_DIMS;
+      const auto decoded = decodeF0(center, last - first, threshold);
+      result.insert(result.end(), decoded.begin(), decoded.end());
+      first = last;
+      if (progressCallback)
+        progressCallback(0.5 + 0.5 * first / numFrames);
     }
-    const int outFrames = static_cast<int>(outputCount / OUT_DIMS);
-
-    if (progressCallback)
-      progressCallback(0.9);
-
-    // Step 6: Decode to F0
-    auto result = decodeF0(outputData, outFrames, threshold);
-
-    if (progressCallback)
-      progressCallback(1.0);
 
     return result;
   }

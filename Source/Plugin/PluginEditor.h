@@ -164,6 +164,8 @@ private:
     double araPersistDueMs = 0.0;
     bool araRefreshQueued = false;
     void persistAraTrackLater(const juce::String& trackKey);
+    // AI / Classic switched: every track renders its edited notes again.
+    void rerenderAllForEngineSwitch();
     void flushAraPersist(bool now);
     void refreshAraRegionListSoon();
     void setupAraGroupCallbacks();
@@ -180,6 +182,7 @@ private:
     // ("ghost") tracks have their notes drawn on this canvas.
     void changeListenerCallback(juce::ChangeBroadcaster*) override;
     void publishInstanceTracks();
+  bool isPreparingCoEditTracks() const;
 
     // The instance this window edits. Its own processor at first; clicking
     // another track in the list re-targets the window to that instance, the
@@ -208,13 +211,17 @@ private:
     // called before that project goes away or changes hands.
     static void releaseLiveView(const IMainView* view);
     std::vector<std::uint64_t> pendingCoEditReopen;
-    juce::String lastSharedKeySignature;
+    std::optional<MacroParameters> lastSharedKey;
     Skin::Id lastSkin = Skin::active();
     // The track this window belongs to, switched on for editing (Edit).
     bool ownTrackEditable = true;
     void setOwnTrackEditable(bool editable);
     void dropLiveCoEditsOn(const IMainView* view);
     std::map<std::uint64_t, CoEditTrack> coEditTracks;
+    std::map<std::uint64_t, std::shared_ptr<Project>> pendingCoEditCopies;
+    std::unique_ptr<juce::ThreadPool> coEditCopyPool;
+    void queueCoEditCopy(std::uint64_t id, std::shared_ptr<const Project> source,
+                         std::uint64_t revision, bool keepNotes = false);
     // Lead / doubles: suggest groups from the tracks' notes, then ask.
   void findDoubles();
   void toggleCoEdit(const juce::String& key);
@@ -229,12 +236,14 @@ private:
     void editTrack(const juce::String& key);
     void setReferenceTrack(const juce::String& key, bool reference);
     void setTrackTransfer(const juce::String& key, bool armed);
+    void toggleAllTrackTransfers();
     friend void pitchNetEditorsForgetProcessor(PitchNetAudioProcessor*);
     bool instanceTracksEnabled = false;
     std::set<juce::String> pinnedInstanceKeys;
     // Snapshots the published ghost previews point into; kept alive here.
     std::map<std::uint64_t, std::shared_ptr<const Project>> ghostSnapshots;
-    juce::String lastInstanceTrackSignature;
+    std::vector<MainViewTrackEntry> lastInstanceTracks;
+    juce::String lastInstanceTrackKey;
     juce::String lastInstancePreviewSignature;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(PitchNetAudioProcessorEditor)

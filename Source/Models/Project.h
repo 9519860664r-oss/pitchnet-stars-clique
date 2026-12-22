@@ -57,6 +57,7 @@ struct AudioData
     // Timing alignment fingerprints (TimingAligner), made from the mel for
     // the light copies other tracks read; empty in full projects.
     std::vector<float> alignFeatures;
+    bool digitalSilence = false; // Result of the current analysis, never serialized.
     std::vector<SegmentDebugChunk> segmentDebugChunks;   // raw GAME outputs for debug visualization
 
     float getDuration() const
@@ -190,8 +191,15 @@ inline std::shared_ptr<MacroParameters> &sharedMacroParameters()
 class Project
 {
 public:
+    // Transient, owned by the active Pitch Draw gesture. Never serialized.
+    std::weak_ptr<struct PitchDrawSplices> pitchDrawSplices;
+
     Project();
     ~Project() = default;
+    Project(const Project &) = default;
+    Project &operator=(const Project &) = default;
+    Project(Project &&) = default;
+    Project &operator=(Project &&) = default;
 
     // Presentation state saved with the project; zero size uses app defaults.
     int uiWidth = 0;
@@ -265,6 +273,11 @@ public:
 
     // F0 curve dirty tracking (for pitch tools and undo/redo)
     void setF0DirtyRange(int startFrame, int endFrame);
+    /** The synthesis engine changed: every note that is not played from the
+        original recording (edited, or rendered before) is marked dirty so
+        the next render redoes it with the new engine. Untouched notes keep
+        the original audio. True when there was anything to redo. */
+    bool markEditedNotesForResynthesis();
 
     // The one F0 dirty range for note edits that re-render audio (pitch drag,
     // nudge, snap, pitch macro, pitch tools, formant, curve drawing) and for
@@ -290,6 +303,8 @@ public:
     // Replace Ranges (Transfer without ARA): where this track's
     // audio replaces the DAW track, in project seconds. Empty: everywhere.
     const std::vector<std::pair<double, double>> &getReplaceRanges() const { return replaceRanges; }
+    bool hasSingleCapture() const { return singleCapture; }
+    void setSingleCapture(bool single) { singleCapture = single; }
 
     // Lead and doubles in ARA hosts (REAPER): the track's group, kept in
     // each of its regions' projects so it is saved with the host project.
@@ -362,7 +377,7 @@ public:
         without the mel spectrogram, the original audio or debug data (and,
         unless `keepWaveform`, without the rendered audio either). Copying
         only this is what keeps sharing a track cheap. */
-    std::shared_ptr<Project> makeLightCopy(bool keepWaveform) const;
+    std::shared_ptr<Project> makeLightCopy(bool keepWaveform, bool deriveAlignment = true) const;
 
 private:
     juce::String name = "Untitled";
@@ -386,6 +401,7 @@ private:
 
     LoopRange loopRange;
     std::vector<std::pair<double, double>> replaceRanges;
+    bool singleCapture = false;
     DoubleGroup doubleGroup;
     bool useProjectKey = true;
     int detectedKeyRoot = 0;

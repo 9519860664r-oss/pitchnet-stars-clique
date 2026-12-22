@@ -1,4 +1,7 @@
 #include "SynthesisEngineType.h"
+#include "../Utils/PlatformPaths.h"
+
+#include <atomic>
 
 #ifdef _WIN32
 #include <d3d12.h>
@@ -136,6 +139,43 @@ SynthesisEngineType defaultSynthesisEngineType()
 #else
   return SynthesisEngineType::Vocoder;
 #endif
+}
+
+namespace
+{
+std::atomic<int> &preferredEngineStore()
+{
+  static std::atomic<int> value{-1}; // -1: not read yet
+  return value;
+}
+} // namespace
+
+SynthesisEngineType preferredSynthesisEngine()
+{
+  auto &store = preferredEngineStore();
+  int value = store.load();
+  if (value < 0)
+  {
+    auto type = defaultSynthesisEngineType();
+    const auto config = PlatformPaths::getConfigFile("config.json");
+    if (config.existsAsFile())
+    {
+      const auto json = juce::JSON::parse(config);
+      if (auto *object = json.getDynamicObject())
+        if (object->hasProperty("synthesisEngine"))
+          type = synthesisEngineTypeForSavedPreference(
+              stringToSynthesisEngineType(object->getProperty("synthesisEngine").toString()));
+    }
+    int expected = -1;
+    store.compare_exchange_strong(expected, static_cast<int>(type));
+    value = store.load();
+  }
+  return static_cast<SynthesisEngineType>(value);
+}
+
+void setPreferredSynthesisEngine(SynthesisEngineType type)
+{
+  preferredEngineStore().store(static_cast<int>(type));
 }
 
 SynthesisEngineType synthesisEngineTypeForSavedPreference(SynthesisEngineType type)

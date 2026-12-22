@@ -3,6 +3,8 @@
 #include "States/SelectHandler.h"
 #include "../../Utils/BasePitchCurve.h"
 #include "../../Utils/PitchCurveProcessor.h"
+#include "../../Utils/NoteTimeMap.h"
+#include "../../Utils/PitchToolOperations.h"
 #include "../../Utils/Constants.h"
 #include "../../Utils/UI/Theme.h"
 
@@ -18,12 +20,18 @@ void PitchCurveRenderer::beginMacroPreview(const std::vector<Note*>& notes)
     {
       macroPreview.emplace(note, MacroPreview{note->getMidiNote(), note->getPitchDrift(),
           PitchCurveProcessor::getDriftPreviewResponse(*project, *note),
-          note->getMidiNote(), note->getPitchDrift()});
+          note->getMidiNote(), note->getPitchDrift(), note, note->getActiveDeltaPitch(), {}});
       macroNotes.push_back(note);
     }
   std::sort(macroNotes.begin(), macroNotes.end(), [](const Note* a, const Note* b)
   { return a->getStartFrame() < b->getStartFrame(); });
   lastMacroPreviewUpdate = 0.0;
+}
+
+void PitchCurveRenderer::setMacroPreviewSource(const Note* display, const Note* source)
+{
+  const auto it = macroPreview.find(display);
+  if (it != macroPreview.end()) it->second.source = source;
 }
 
 float PitchCurveRenderer::macroOffset(const Note& note, int frame, bool includeDrift) const
@@ -35,6 +43,8 @@ float PitchCurveRenderer::macroOffset(const Note& note, int frame, bool includeD
   const int local = frame - note.getStartFrame();
   if (includeDrift && local >= 0 && local < static_cast<int>(preview.driftResponse.size()))
     offset += (preview.displayDrift - preview.drift) * preview.driftResponse[static_cast<size_t>(local)];
+  if (includeDrift && local >= 0 && local < static_cast<int>(preview.displayCorrection.size()))
+    offset += preview.displayCorrection[static_cast<size_t>(local)];
   return offset;
 }
 
@@ -123,8 +133,23 @@ void PitchCurveRenderer::draw(juce::Graphics &g, const Params &params)
   {
     for (auto& entry : macroPreview)
     {
-      entry.second.displayMidi = entry.first->getMidiNote();
-      entry.second.displayDrift = entry.first->getPitchDrift();
+      auto& preview = entry.second;
+      const auto& note = *preview.source;
+      preview.displayMidi = note.getMidiNote();
+      preview.displayDrift = note.getPitchDrift();
+      preview.displayCorrection.clear();
+      if (note.getActiveDeltaPitch() == preview.originalDelta) continue;
+      // Project only this drag's change through the same linear controls as
+      // synthesis. Adjacent boundary targets, tilt and offsets cancel out.
+      const int length = note.getDurationFrames();
+      auto delta = NoteTimeMap::toOutput(note.getActiveDeltaPitch(), note, length);
+      const auto old = NoteTimeMap::toOutput(preview.originalDelta, note, length);
+      for (size_t i = 0; i < delta.size(); ++i)
+        delta[i] = (delta[i] - old[i]) * note.getDeltaScale();
+      preview.displayCorrection = PitchToolOperations::applyAllTransformations(
+          delta, 0.0f, 0.0f, note.getVibrato(), note.getSmoothLeftFrames(),
+          note.getSmoothRightFrames(), {}, note.getPitchDrift());
+      note.getEdgePitch().apply(preview.displayCorrection);
     }
     lastMacroPreviewUpdate = now;
   }

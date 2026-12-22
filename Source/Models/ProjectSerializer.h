@@ -67,6 +67,11 @@ public:
                                 juce::OutputStream& out,
                                 BinaryArchiveMode mode =
                                     BinaryArchiveMode::selfContained);
+    static bool toBinaryArchive(const Project& project,
+                                juce::OutputStream& out,
+                                BinaryArchiveMode mode,
+                                const juce::String& metadataJson,
+                                const AudioData* waveformSource = nullptr);
 
     /**
      * Load a project from toBinaryArchive(). Falls back to false for unknown

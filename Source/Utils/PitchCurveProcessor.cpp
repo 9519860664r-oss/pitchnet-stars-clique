@@ -275,6 +275,7 @@ namespace PitchCurveProcessor
             note.getSmoothLeftFrames(), note.getSmoothRightFrames(), context, 1.0f);
         for (size_t i = 0; i < one.size(); ++i)
             one[i] = (one[i] - zero[i]) * note.getDeltaScale();
+        note.getEdgePitch().apply(one);
         return one;
     }
 
@@ -356,6 +357,7 @@ namespace PitchCurveProcessor
                     v = v * dScale + dOffset;
             }
             
+            note.getEdgePitch().apply(transformedDelta);
             for (int i = 0; i < numFrames && i < static_cast<int>(transformedDelta.size()); ++i)
             {
                 const int globalIdx = startFrame + i;
@@ -453,6 +455,7 @@ namespace PitchCurveProcessor
                     v = v * dScale + dOffset;
             }
 
+            note->getEdgePitch().apply(transformedDelta);
             for (int i = 0; i < numFrames && i < static_cast<int>(transformedDelta.size()); ++i)
             {
                 const int globalIdx = startFrame + i;
@@ -540,6 +543,7 @@ namespace PitchCurveProcessor
             minAffectedFrame = std::min(minAffectedFrame, startFrame);
             maxAffectedFrame = std::max(maxAffectedFrame, endFrame);
 
+            note->getEdgePitch().apply(transformedDelta);
             for (int i = 0; i < numFrames && i < static_cast<int>(transformedDelta.size()); ++i)
             {
                 const int globalIdx = startFrame + i;

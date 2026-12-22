@@ -35,13 +35,13 @@ bool ProjectTimelineOffset::apply(Project &project, double timelineOffsetSeconds
   {
     const int oldSamples = buffer.getNumSamples();
     if (oldSamples <= 0)
-      return false;
+      return;
 
     const int contentStart = std::min(oldOffsetSamples, oldSamples);
     const int contentSamples = oldSamples - contentStart;
     const int newSamples = newOffsetSamples + contentSamples;
     juce::AudioBuffer<float> shifted(buffer.getNumChannels(), newSamples);
-    shifted.clear();
+    shifted.clear(0, newOffsetSamples);
     for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
       shifted.copyFrom(ch, newOffsetSamples, buffer, ch, contentStart,
                        contentSamples);
@@ -75,13 +75,9 @@ bool ProjectTimelineOffset::apply(Project &project, double timelineOffsetSeconds
   {
     const int oldSize = static_cast<int>(frames.size());
     const int contentStart = std::min(oldOffsetFrames, oldSize);
-    const size_t numMels = oldSize > 0 ? frames[static_cast<size_t>(
-                                             std::min(contentStart, oldSize - 1))]
-                                             .size()
-                                       : 0;
+    // Empty rows represent the silence before the first captured frame.
     std::vector<std::vector<float>> shifted(
-        static_cast<size_t>(newOffsetFrames + std::max(0, oldSize - contentStart)),
-        std::vector<float>(numMels, 0.0f));
+        static_cast<size_t>(newOffsetFrames + std::max(0, oldSize - contentStart)));
     std::move(frames.begin() + contentStart, frames.end(),
               shifted.begin() + newOffsetFrames);
     frames = std::move(shifted);

@@ -47,14 +47,10 @@ bool SelectHandler::mouseDown(const juce::MouseEvent &e, float worldX,
   // Pitch tool controller interaction
   if (owner_.pitchToolController && owner_.pitchToolHandles)
   {
-    juce::MouseEvent adjustedEvent =
-        e.withNewPosition(juce::Point<float>(worldX, worldY));
     if (owner_.pitchToolController->mouseDown(
-            adjustedEvent, *owner_.pitchToolHandles,
-            owner_.getSelectedNotes(), *owner_.coordMapper))
+            {worldX, worldY}, *owner_.pitchToolHandles, owner_.getSelectedNotes()))
     {
-      // Match note dragging: hide controls immediately and leave only the
-      // live drag-value tip visible until mouse-up.
+      // Refresh controls for the active gesture.
       owner_.updatePitchToolHandlesFromSelection();
       owner_.repaint();
       return true;
@@ -212,11 +208,8 @@ bool SelectHandler::mouseDrag(const juce::MouseEvent &e, float worldX,
   if (owner_.pitchToolController &&
       owner_.pitchToolController->isDragging())
   {
-    juce::MouseEvent adjustedEvent =
-        e.withNewPosition(juce::Point<float>(worldX, worldY));
-    auto selectedNotes = owner_.getSelectedNotes();
     if (owner_.pitchToolController->mouseDrag(
-            adjustedEvent, selectedNotes, *owner_.coordMapper))
+            {worldX, worldY}, e.mods.isShiftDown(), *owner_.coordMapper))
     {
       owner_.updatePitchToolHandlesFromSelection();
       if (owner_.onPitchEdited)
@@ -463,15 +456,10 @@ bool SelectHandler::mouseUp(const juce::MouseEvent &e, float worldX,
   if (owner_.pitchToolController &&
       owner_.pitchToolController->isDragging())
   {
-    const bool amplitudeEdit = owner_.pitchToolController->getActiveHandleType() ==
-        PitchToolHandles::HandleType::Amplitude;
-    owner_.pitchToolController->mouseUp(e, owner_.undoManager,
-                                        nullptr);
+    owner_.pitchToolController->mouseUp(owner_.undoManager);
     owner_.updatePitchToolHandlesFromSelection();
     if (owner_.onPitchEdited)
       owner_.onPitchEdited();
-    if (!amplitudeEdit && owner_.onPitchEditFinished)
-      owner_.onPitchEditFinished();
     owner_.repaint();
     return true;
   }
@@ -738,25 +726,14 @@ bool SelectHandler::mouseUp(const juce::MouseEvent &e, float worldX,
           edit.newF0 = audioData.f0[static_cast<size_t>(i)];
           f0Edits.push_back(edit);
         }
-        const int capturedStart = startFrame;
-        const int capturedEnd = endFrame;
         auto *projectPtr = project;
         auto action = std::make_unique<NotePitchDragAction>(
-            draggedNote, &audioData.f0, originalMidiNote,
+            *project, draggedNote, originalMidiNote,
             finalMidiNote, std::move(f0Edits),
-            [projectPtr, capturedStart, capturedEnd](Note *n)
+            [projectPtr](Note *n)
             {
-              if (projectPtr)
-              {
-                PitchCurveProcessor::rebuildBaseFromNotes(
-                    *projectPtr);
-                projectPtr->markNoteEditDirtyRange(capturedStart,
-                                                   capturedEnd);
-                if (n)
-                {
-                  n->markSynthDirty();
-                }
-              }
+              PitchCurveProcessor::rebuildBaseFromNotes(*projectPtr);
+              projectPtr->markNoteEditDirtyRange(n->getStartFrame(), n->getEndFrame());
             });
         owner_.undoManager->addAction(std::move(action));
       }
@@ -821,271 +798,7 @@ void SelectHandler::mouseDoubleClick(const juce::MouseEvent &e,
   if (!project)
     return;
 
-  // Check if double-clicking on a pitch tool handle
-  if (owner_.pitchToolHandles &&
-      !project->getSelectedNotes().empty())
-  {
-    int hitIndex =
-        owner_.pitchToolHandles->hitTest(worldX, worldY);
-    if (hitIndex >= 0)
-    {
-      const auto &handle =
-          owner_.pitchToolHandles->getHandle(hitIndex);
-
-      // SmoothLeft/SmoothRight: Toggle smoothing (moved from mouseMove bug fix)
-      if (handle.type ==
-              PitchToolHandles::HandleType::SmoothLeft ||
-          handle.type ==
-              PitchToolHandles::HandleType::SmoothRight)
-      {
-        auto selectedNotes = project->getSelectedNotes();
-        if (!selectedNotes.empty())
-        {
-
-          // Capture old params
-          std::vector<TransformParams> oldParams;
-          oldParams.reserve(selectedNotes.size());
-          for (auto *note : selectedNotes)
-          {
-            if (note)
-              oldParams.push_back(TransformParams::fromNote(*note));
-            else
-              oldParams.emplace_back();
-          }
-
-          // Apply toggle
-          for (auto *note : selectedNotes)
-          {
-            if (!note)
-              continue;
-            if (handle.type ==
-                PitchToolHandles::HandleType::SmoothLeft)
-            {
-              int current = note->getSmoothLeftFrames();
-              note->setSmoothLeftFrames(
-                  current != 0 ? 0 : 1);
-            }
-            else
-            {
-              int current = note->getSmoothRightFrames();
-              note->setSmoothRightFrames(
-                  current != 0 ? 0 : 1);
-            }
-            note->markDirty();
-          }
-
-          // Capture new params
-          std::vector<TransformParams> newParams;
-          newParams.reserve(selectedNotes.size());
-          for (auto *note : selectedNotes)
-          {
-            if (note)
-              newParams.push_back(TransformParams::fromNote(*note));
-            else
-              newParams.emplace_back();
-          }
-
-          // Register undo
-          if (owner_.undoManager)
-          {
-            auto action = std::make_unique<PitchToolAction>(
-                project, selectedNotes, oldParams, newParams,
-                nullptr);
-            owner_.undoManager->addAction(std::move(action));
-          }
-
-          // Rebuild and update
-          PitchCurveProcessor::rebuildBaseFromNotes(*project);
-
-          // Mark dirty range
-          int minFrame = std::numeric_limits<int>::max();
-          int maxFrame = std::numeric_limits<int>::min();
-          for (const auto *note : selectedNotes)
-          {
-            if (note)
-            {
-              minFrame =
-                  std::min(minFrame, note->getStartFrame());
-              maxFrame =
-                  std::max(maxFrame, note->getEndFrame());
-            }
-          }
-          project->markNoteEditDirtyRange(minFrame, maxFrame);
-
-          owner_.updatePitchToolHandlesFromSelection();
-          if (owner_.onPitchEdited)
-            owner_.onPitchEdited();
-          if (owner_.onPitchEditFinished)
-            owner_.onPitchEditFinished();
-          owner_.repaint();
-          return;
-        }
-      }
-
-      if (handle.type == PitchToolHandles::HandleType::Amplitude)
-      {
-        owner_.toggleMuteSelectedNotes();
-        return;
-      }
-
-      // Vibrato/drift: toggle between 0% and 100% (original).
-      if (handle.type ==
-          PitchToolHandles::HandleType::Vibrato ||
-          handle.type == PitchToolHandles::HandleType::PitchDrift)
-      {
-        const bool drift = handle.type == PitchToolHandles::HandleType::PitchDrift;
-        const auto getter = drift ? &Note::getPitchDrift : &Note::getVibrato;
-        const auto setter = drift ? &Note::setPitchDrift : &Note::setVibrato;
-        auto selectedNotes = project->getSelectedNotes();
-
-        float currentScale =
-            (selectedNotes[0]->*getter)();
-        float newScale =
-            (std::abs(currentScale - 1.0f) < 0.001f) ? 0.0f : 1.0f;
-
-        if (owner_.undoManager)
-        {
-          std::vector<float> oldScales;
-          std::vector<float> newScales;
-          oldScales.reserve(selectedNotes.size());
-          newScales.reserve(selectedNotes.size());
-
-          for (auto *note : selectedNotes)
-          {
-            if (note)
-            {
-              oldScales.push_back((note->*getter)());
-              newScales.push_back(newScale);
-            }
-          }
-
-          auto action = std::make_unique<MultiNoteFloatPropertyAction>(
-              selectedNotes, oldScales, newScales,
-              setter, drift ? "Toggle Pitch Drift" : "Toggle Vibrato",
-              [project, selectedNotes]()
-              { rebuildProjectForNotes(project, selectedNotes); });
-          owner_.undoManager->addAction(std::move(action));
-        }
-
-        for (auto *note : selectedNotes)
-        {
-          if (note)
-          {
-            (note->*setter)(newScale);
-            note->markDirty();
-          }
-        }
-
-        rebuildAndNotify();
-        return;
-      }
-
-      // TiltLeft: Reset tiltLeft to 0
-      if (handle.type ==
-          PitchToolHandles::HandleType::TiltLeft)
-      {
-        auto selectedNotes = project->getSelectedNotes();
-
-        if (owner_.undoManager)
-        {
-          std::vector<float> oldTilts;
-          std::vector<float> oldMidiNotes;
-          oldTilts.reserve(selectedNotes.size());
-          oldMidiNotes.reserve(selectedNotes.size());
-
-          for (auto *note : selectedNotes)
-          {
-            if (note)
-            {
-              oldTilts.push_back(note->getTiltLeft());
-              oldMidiNotes.push_back(note->getMidiNote());
-            }
-          }
-
-          auto action = std::make_unique<TiltResetAction>(
-              selectedNotes, TiltResetAction::TiltSide::Left,
-              oldTilts, oldMidiNotes,
-              [project, selectedNotes]()
-              { rebuildProjectForNotes(project, selectedNotes); });
-          owner_.undoManager->addAction(std::move(action));
-        }
-
-        for (auto *note : selectedNotes)
-        {
-          if (note)
-          {
-            const float oldTiltMean =
-                (note->getTiltLeft() + note->getTiltRight()) /
-                2.0f;
-            const float baseline =
-                note->getMidiNote() - oldTiltMean;
-            note->setTiltLeft(0.0f);
-            const float newTiltMean =
-                (note->getTiltLeft() + note->getTiltRight()) /
-                2.0f;
-            note->setMidiNote(baseline + newTiltMean);
-            note->markDirty();
-          }
-        }
-
-        rebuildAndNotify();
-        return;
-      }
-
-      // TiltRight: Reset tiltRight to 0
-      if (handle.type ==
-          PitchToolHandles::HandleType::TiltRight)
-      {
-        auto selectedNotes = project->getSelectedNotes();
-
-        if (owner_.undoManager)
-        {
-          std::vector<float> oldTilts;
-          std::vector<float> oldMidiNotes;
-          oldTilts.reserve(selectedNotes.size());
-          oldMidiNotes.reserve(selectedNotes.size());
-
-          for (auto *note : selectedNotes)
-          {
-            if (note)
-            {
-              oldTilts.push_back(note->getTiltRight());
-              oldMidiNotes.push_back(note->getMidiNote());
-            }
-          }
-
-          auto action = std::make_unique<TiltResetAction>(
-              selectedNotes, TiltResetAction::TiltSide::Right,
-              oldTilts, oldMidiNotes,
-              [project, selectedNotes]()
-              { rebuildProjectForNotes(project, selectedNotes); });
-          owner_.undoManager->addAction(std::move(action));
-        }
-
-        for (auto *note : selectedNotes)
-        {
-          if (note)
-          {
-            const float oldTiltMean =
-                (note->getTiltLeft() + note->getTiltRight()) /
-                2.0f;
-            const float baseline =
-                note->getMidiNote() - oldTiltMean;
-            note->setTiltRight(0.0f);
-            const float newTiltMean =
-                (note->getTiltLeft() + note->getTiltRight()) /
-                2.0f;
-            note->setMidiNote(baseline + newTiltMean);
-            note->markDirty();
-          }
-        }
-
-        rebuildAndNotify();
-        return;
-      }
-    }
-  }
-
+  // PianoRollComponent handles double-clicks on controls before dispatching here.
   // Check if double-clicking on a note
   Note *note = owner_.findNoteAt(worldX, worldY);
 

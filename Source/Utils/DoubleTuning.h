@@ -160,17 +160,19 @@ inline std::vector<float> unisonContour(const std::vector<float>& ownContour,
  *    "s" or a "th") are ignored;
  *  - between the frames that tell, the offset runs straight;
  *  - from note to note it crosses over in a few frames, so nothing jumps;
- *  - the last `tolerance` semitones are left alone: doubles that sit within
- *    a few cents of each other sound like people, not copies.
+ *  - keep up to `tolerance` semitones of the double's own intonation.
  *
  * `noteOf` gives each frame's double note (-1 between notes). Returns the
  * offset in semitones per frame (0 between notes).
  */
 struct NaturalOptions
 {
-    float tolerance = 0.06f; // semitones a double may stay off (its life)
+    float tolerance = 0.06f; // semitones of natural variation at full strength
     float joinSigma = 2.5f;  // frames: the crossover from note to note
     float maxMiss = 3.5f;    // semitones: further off is another syllable or a slip, not a missed note
+    // Compare saved automatic targets from the preceding release without
+    // applying that release's firmer response to newly edited performances.
+    bool legacyResponse = false;
 };
 
 // What counts as slow: a Gaussian of this many frames (~40 ms) inside a
@@ -275,7 +277,9 @@ inline std::vector<float> slowWithinNotes(const std::vector<float>& x, const std
 }
 
 inline std::vector<float> unisonOffsets(const std::vector<float>& ownRef, const std::vector<float>& leadRef,
-                                        const std::vector<int>& noteOf, const NaturalOptions& options = {})
+                                        const std::vector<int>& noteOf, const NaturalOptions& options = {},
+                                        const std::vector<float>& leadEdits = {},
+                                        std::vector<bool>* matchedNotes = nullptr)
 {
     const int n = static_cast<int>(noteOf.size());
     const float nan = std::nanf("");
@@ -285,7 +289,13 @@ inline std::vector<float> unisonOffsets(const std::vector<float>& ownRef, const 
         const float a = t < static_cast<int>(ownRef.size()) ? ownRef[static_cast<size_t>(t)] : nan;
         const float b = t < static_cast<int>(leadRef.size()) ? leadRef[static_cast<size_t>(t)] : nan;
         if (noteOf[static_cast<size_t>(t)] >= 0 && std::isfinite(a) && std::isfinite(b))
-            diff[static_cast<size_t>(t)] = b - a;
+        {
+            // Classify by what the two singers actually sang. A deliberate
+            // edit to the lead should neither redefine the double's detuning
+            // nor turn a matching note into a different harmony.
+            const float edit = t < static_cast<int>(leadEdits.size()) ? leadEdits[static_cast<size_t>(t)] : 0.0f;
+            diff[static_cast<size_t>(t)] = b - a - edit;
+        }
     }
 
     // Octave doubles: per phrase (notes joined across short gaps), the
@@ -325,6 +335,7 @@ inline std::vector<float> unisonOffsets(const std::vector<float>& ownRef, const 
     const auto ranges = noteRanges(noteOf);
     std::vector<float> offset(static_cast<size_t>(n), nan);
     std::vector<char> hasLead(ranges.size(), 0);
+    std::vector<float> motion(leadEdits.empty() ? 0 : static_cast<size_t>(n), nan);
     for (size_t i = 0; i < ranges.size(); ++i)
     {
         const auto& r = ranges[i];
@@ -337,9 +348,29 @@ inline std::vector<float> unisonOffsets(const std::vector<float>& ownRef, const 
                 if (std::isfinite(diff[static_cast<size_t>(u)]))
                     window.push_back(diff[static_cast<size_t>(u)]);
             if (window.size() >= 3)
+            {
                 offset[static_cast<size_t>(t)] = medianOf(window);
+                if (t < static_cast<int>(leadEdits.size()))
+                    motion[static_cast<size_t>(t)] = leadEdits[static_cast<size_t>(t)];
+            }
         }
         hasLead[i] = fillStraight(offset, r.start, r.end) ? 1 : 0;
+        if (hasLead[i] && !motion.empty())
+            fillStraight(motion, r.start, r.end);
+    }
+    // Keep the original soft tolerance for the two performances. Add the
+    // lead's slow, deliberate movement afterwards: even a one-cent adjustment
+    // then reaches the double without flattening its own vibrato.
+    const float tol = std::max(0.0f, options.tolerance);
+    for (size_t i = 0; i < offset.size(); ++i)
+    {
+        auto& o = offset[i];
+        if (!std::isfinite(o))
+            continue;
+        if (tol > 0.0f)
+            o -= tol * std::tanh((options.legacyResponse ? 0.5f : 1.0f) * o / tol);
+        if (!motion.empty() && std::isfinite(motion[i]))
+            o += motion[i];
     }
     // A note the lead does not sing with (a consonant sung early, a tail
     // held longer) moves with the note it is joined to, else stays.
@@ -348,6 +379,13 @@ inline std::vector<float> unisonOffsets(const std::vector<float>& ownRef, const 
         if (hasLead[i])
             continue;
         const auto& r = ranges[i];
+        // Only carry short consonants across a join. An independent line
+        // must not inherit a neighbour's offset or its transition smoothing.
+        if (!options.legacyResponse && (r.end - r.start > 8 || std::any_of(
+                leadRef.begin() + std::min<size_t>(r.start, leadRef.size()),
+                leadRef.begin() + std::min<size_t>(r.end, leadRef.size()),
+                [](float pitch) { return std::isfinite(pitch); })))
+            continue;
         float value = 0.0f;
         if (i + 1 < ranges.size() && hasLead[i + 1] && ranges[i + 1].start - r.end <= 2)
             value = offset[static_cast<size_t>(ranges[i + 1].start)];
@@ -356,13 +394,6 @@ inline std::vector<float> unisonOffsets(const std::vector<float>& ownRef, const 
         for (int t = r.start; t < r.end; ++t)
             offset[static_cast<size_t>(t)] = value;
     }
-
-    // The double's life: the last few cents stay its own.
-    const float tol = std::max(0.0f, options.tolerance);
-    if (tol > 0.0f)
-        for (auto& o : offset)
-            if (std::isfinite(o))
-                o -= tol * std::tanh(o / tol);
 
     // Note to note: a short crossover inside each run of joined notes.
     std::vector<float> result(static_cast<size_t>(n), 0.0f);
@@ -389,10 +420,55 @@ inline std::vector<float> unisonOffsets(const std::vector<float>& ownRef, const 
                 weight += w;
             }
             result[static_cast<size_t>(u)] = static_cast<float>(sum / weight);
+            if (matchedNotes)
+            {
+                const auto note = static_cast<size_t>(noteOf[static_cast<size_t>(u)]);
+                if (note < matchedNotes->size())
+                    (*matchedNotes)[note] = true;
+            }
         }
         t = e;
     }
     return result;
+}
+
+// Compare automatic targets before carrying edits. The archive stores the
+// target to four decimals, but keeps the edited contour at full precision.
+// Comparing those two curves instead can turn rounding into a new render.
+inline bool unisonContourChanged(const std::vector<float>& next, const std::vector<float>& current,
+                                 const std::vector<float>& previous)
+{
+    const auto& reference = previous.empty() ? current : previous;
+    return next.size() != current.size() || next.size() != reference.size() ||
+           !std::equal(next.begin(), next.end(), reference.begin(), [](float a, float b) {
+               return std::abs(a - b) <= 1.0e-4f;
+           });
+}
+
+// Transfer only hand-drawn differences from the last automatic contour.
+// Curves use the note's stored frame domain, which can resize after timing edits.
+inline bool carryContourEdits(std::vector<float>& next, const std::vector<float>& current,
+                              const std::vector<float>& previous)
+{
+    if (current.empty() || previous.empty() || next.empty() || current == previous)
+        return false;
+    const auto sample = [&](const std::vector<float>& values, size_t frame) {
+        const double pos = static_cast<double>(frame) * (values.size() - 1) / std::max<size_t>(1, next.size() - 1);
+        const auto left = static_cast<size_t>(pos);
+        const auto right = std::min(left + 1, values.size() - 1);
+        return values[left] + static_cast<float>(pos - left) * (values[right] - values[left]);
+    };
+    bool changed = false;
+    for (size_t i = 0; i < next.size(); ++i)
+    {
+        const float edit = sample(current, i) - sample(previous, i);
+        if (std::abs(edit) > 1.0e-4f)
+        {
+            next[i] += edit;
+            changed = true;
+        }
+    }
+    return changed;
 }
 
 inline int voicedFrames(const std::vector<TNote>& notes)

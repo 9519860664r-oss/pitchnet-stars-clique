@@ -799,10 +799,21 @@ MainComponent::MainComponent(bool enableAudioDevice)
   parameterPanel.setSynthesisEngine(settingsManager->getSynthesisEngineType());
   parameterPanel.onSynthesisEngineChanged = [this](SynthesisEngineType type)
   {
+    const auto previous = preferredSynthesisEngine();
     settingsManager->setSynthesisEngineType(type);
     settingsManager->saveConfig();
     if (editorController)
       editorController->setSynthesisEngineType(type);
+    else
+      setPreferredSynthesisEngine(type);
+    if (previous == type)
+      return;
+    // What is already edited was rendered by the other engine: render it
+    // again, or one track would mix both and the others keep the old sound.
+    if (onSynthesisEngineSwitched)
+      onSynthesisEngineSwitched();
+    else if (auto *project = getProject(); project != nullptr && project->markEditedNotesForResynthesis())
+      notifyProjectEditedExternally(true);
   };
   parameterPanel.setAiResynthesisAvailable(GpuDeviceList::hasGpuInference());
   refreshRenderDeviceOptions();
@@ -1323,7 +1334,7 @@ void MainComponent::bindBackendController(EditorController *controller)
       editorController->setDeviceConfig(settingsManager->getDevice(),
                                         settingsManager->getGPUDeviceId());
       if (!editorController->isSelectedPitchDetectorLoaded())
-        editorController->reloadInferenceModels(false);
+        editorController->reloadInferenceModels(true);
       settingsManager->applySettings();
       refreshRenderDeviceOptions();
     }
@@ -1588,8 +1599,10 @@ void MainComponent::timerCallback()
 {
   PerfTrace::Scope perfScope("main timer", 30.0);
   dispatchPendingDragAudition();
+  if (onPluginUiTick)
+    onPluginUiTick();
 
-  // Handle throttled cursor updates (30Hz max)
+  // Consume the latest position once per UI frame.
   if (hasPendingCursorUpdate.load())
   {
     double position = pendingCursorTime.load();
@@ -2923,6 +2936,9 @@ void MainComponent::notifyProjectDataChanged()
 
 void MainComponent::undo()
 {
+  // While a pitch drawing is open, undo takes back its last point.
+  if (pianoRoll.removeLastPitchDrawingPoint())
+    return;
   // Restore any transient anchor preview before changing history.
   pianoRoll.cancelPitchDrawingPreview();
 
@@ -3040,6 +3056,11 @@ void MainComponent::hideAnalysisProgress()
     analysisProgressPopup.setVisible(false);
   if (analysisBackdrop.isVisible())
     analysisBackdrop.setVisible(false);
+  if (liveRecordingActive)
+  {
+    liveRecordingActive = false;
+    pianoRoll.beginLiveRecordingWaveform(0.0, 0.0);
+  }
 }
 
 void MainComponent::finishBackendRender(bool success)
@@ -3228,6 +3249,27 @@ void MainComponent::openFileFromPath(const juce::File &file)
     loadAudioFile(file);
 }
 
+void MainComponent::prepareVocoderForEngine()
+{
+  if (editorController == nullptr ||
+      preferredSynthesisEngine() != SynthesisEngineType::Vocoder)
+    return;
+  auto *vocoder = editorController->getVocoder();
+  if (vocoder == nullptr || vocoder->isLoaded())
+    return;
+  const auto modelPath = PlatformPaths::getVocoderModelFile();
+  if (!modelPath.exists())
+  {
+    juce::AlertWindow::showMessageBoxAsync(
+        juce::AlertWindow::WarningIcon, TR("error.missing_model"),
+        TR("error.vocoder_not_found") + "\n" + modelPath.getFullPathName() + "\n\n" +
+            TR("error.install_models"));
+    return;
+  }
+  // In the background: the first render waits for it, the window does not.
+  editorController->preloadVocoderAsync();
+}
+
 void MainComponent::setHostAudio(const juce::AudioBuffer<float> &buffer,
                                  double sampleRate,
                                  double timelineOffsetSeconds)
@@ -3255,7 +3297,7 @@ void MainComponent::setHostAudio(const juce::AudioBuffer<float> &buffer,
           safeThis->toolbar.hideProgress();
           safeThis->showAnalysisProgress(p); });
       },
-      [safeThis, timelineOffsetSeconds](const juce::AudioBuffer<float> &original)
+      [safeThis, timelineOffsetSeconds]()
       {
         if (safeThis == nullptr)
           return;
@@ -3279,36 +3321,9 @@ void MainComponent::setHostAudio(const juce::AudioBuffer<float> &buffer,
 
         safeThis->fitAnalyzedPitchRangeToView(*project);
 
-        auto *vocoder = safeThis->editorController
-                            ? safeThis->editorController->getVocoder()
-                            : nullptr;
-        if (vocoder && !vocoder->isLoaded())
-        {
-          auto modelPath = PlatformPaths::getVocoderModelFile();
-          if (modelPath.exists())
-          {
-            if (!vocoder->loadModel(modelPath))
-            {
-              juce::AlertWindow::showMessageBoxAsync(
-                  juce::AlertWindow::WarningIcon, TR("error.inference_failed"),
-                  TR("error.vocoder_load_failed") + "\n" +
-                      modelPath.getFullPathName() + "\n\n" +
-                      TR("error.check_model_install"));
-              safeThis->toolbar.hideProgress();
-              return;
-            }
-          }
-          else
-          {
-            juce::AlertWindow::showMessageBoxAsync(
-                juce::AlertWindow::WarningIcon, TR("error.missing_model"),
-                TR("error.vocoder_not_found") + "\n" +
-                    modelPath.getFullPathName() + "\n\n" +
-                    TR("error.install_models"));
-            safeThis->toolbar.hideProgress();
-            return;
-          }
-        }
+        // AI needs its model; Classic does not. Either way the track is
+        // ready now: nothing below waits for (or is skipped by) the model.
+        safeThis->prepareVocoderForEngine();
 
         safeThis->repaint();
 
@@ -3448,6 +3463,9 @@ void MainComponent::updatePlaybackPosition(double timeSeconds)
   // The host playhead can continue past the active ARA region. Retain that
   // furthest position as part of the timeline so follow-playback can scroll
   // there instead of stopping at the region's audio end.
+  if (PerfTrace::file() && std::floor(displayTime) != std::floor(pianoRoll.getCursorTime()))
+    PerfTrace::mark("cursor host=" + juce::String(timeSeconds, 4) +
+                    " display=" + juce::String(displayTime, 4));
   if (pianoRoll.extendTimelineTo(displayTime))
     pianoRollView.refreshOverview();
 
@@ -3700,6 +3718,9 @@ void MainComponent::updateTrackList(
     const std::vector<MainViewTrackEntry> &tracks,
     const juce::String &activeKey) {
   trackListPanel.setTracks(tracks, activeKey);
+  pianoRoll.setActiveDouble(std::any_of(tracks.begin(), tracks.end(), [&](const auto& track) {
+    return track.key == activeKey && track.role == 2 && track.groupId.isNotEmpty();
+  }));
 }
 
 void MainComponent::setHostTransportControlAvailable(bool available)
@@ -3981,6 +4002,16 @@ void MainComponent::getCommandInfo(juce::CommandID commandID,
   }
 }
 
+void MainComponent::setCoEditPreparing(bool preparing)
+{
+  if (preparing == coEditPreparing)
+    return;
+  coEditPreparing = preparing;
+  pianoRoll.setEnabled(!preparing);
+  parameterPanel.setEnabled(!preparing);
+  toolbar.setStatusMessage(preparing ? TR("tracks.preparing_coedit") : juce::String{});
+}
+
 bool MainComponent::perform(const ApplicationCommandTarget::InvocationInfo &info)
 {
   switch (info.commandID)
@@ -4032,11 +4063,8 @@ bool MainComponent::perform(const ApplicationCommandTarget::InvocationInfo &info
     return true;
 
   case CommandIDs::selectAll:
-    if (auto *project = getProject(); project != nullptr && pianoRoll.isOwnTrackEditable())
-    {
-      project->selectAllNotes();
-      pianoRoll.repaint();
-    }
+    // Every note of the tracks being edited (several when more are open).
+    pianoRoll.selectAllNotes();
     return true;
 
   case CommandIDs::copyNotes:

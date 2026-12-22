@@ -1,4 +1,5 @@
 #include "PluginEditor.h"
+#include "../Audio/SynthesisEngineType.h"
 #include "UnisonCoordinator.h"
 #include "../Utils/TimingAligner.h"
 #include "../Utils/LeadProjection.h"
@@ -243,6 +244,8 @@ PitchNetAudioProcessorEditor::PitchNetAudioProcessorEditor(
   mainView->getComponent()->setWantsKeyboardFocus(true);
   mainView->getComponent()->setMouseClickGrabsKeyboardFocus(true);
   audioProcessor.setMainComponent(mainView.get());
+  // AI / Classic switched here: every track, in ARA hosts and without.
+  mainView->setOnSynthesisEngineSwitched([this] { rerenderAllForEngineSwitch(); });
   addMouseListener(this, true);
 
 #if JucePlugin_Enable_ARA
@@ -889,19 +892,26 @@ void PitchNetAudioProcessorEditor::timerCallback() {
   // The key is shared by every track: follow a change made in any window.
   if (instanceTracksEnabled && mainView != nullptr) {
     const auto &shared = *sharedMacroParameters();
-    juce::String signature;
-    signature << shared.projectKeyRoot << ':' << static_cast<int>(shared.projectKeyMode) << ':'
-              << static_cast<int>(shared.scaleMode) << ':' << shared.pitchReferenceHz << ':'
-              << shared.customScale.name;
-    for (size_t i = 0; i < 12; ++i)
-      signature << (shared.customScale.used[i] ? '1' : '0') << shared.customScale.cents[i];
-    for (const auto &marker : shared.keyMarkers)
-      signature << '|' << marker.seconds << ',' << marker.root << ',' << static_cast<int>(marker.mode);
-    if (signature != lastSharedKeySignature) {
-      const bool first = lastSharedKeySignature.isEmpty();
-      lastSharedKeySignature = signature;
-      if (!first)
+    const auto sameMarker = [](const KeyMarker &a, const KeyMarker &b) {
+      return a.seconds == b.seconds && a.root == b.root && a.mode == b.mode;
+    };
+    if (!lastSharedKey ||
+        shared.projectKeyRoot != lastSharedKey->projectKeyRoot ||
+        shared.projectKeyMode != lastSharedKey->projectKeyMode ||
+        shared.scaleMode != lastSharedKey->scaleMode ||
+        shared.pitchReferenceHz != lastSharedKey->pitchReferenceHz ||
+        shared.customScale.name != lastSharedKey->customScale.name ||
+        shared.customScale.used != lastSharedKey->customScale.used ||
+        shared.customScale.cents != lastSharedKey->customScale.cents ||
+        !std::equal(shared.keyMarkers.begin(), shared.keyMarkers.end(),
+                    lastSharedKey->keyMarkers.begin(), lastSharedKey->keyMarkers.end(),
+                    sameMarker)) {
+      const bool hadKey = lastSharedKey.has_value();
+      lastSharedKey = shared;
+      if (hadKey) {
         mainView->refreshSharedKey();
+        target().refreshPersistentMacroMetadata();
+      }
     }
   }
 
@@ -1495,16 +1505,20 @@ void PitchNetAudioProcessorEditor::readAraGroups(
   for (const auto &[trackKey, clips] : tracks) {
     if (araGroupsRead.count(trackKey) != 0)
       continue;
-    bool anyProject = false;
-    for (const auto &clip : clips)
-      if (clip.project != nullptr) {
-        anyProject = true;
-        if (clip.project->getDoubleGroup().id.isNotEmpty()) {
-          araGroups[trackKey] = clip.project->getDoubleGroup();
-          break;
-        }
+    bool groupKnown = false;
+    // An early clip without a group is not evidence that the track is
+    // ungrouped if the remaining clips have not been restored yet.
+    bool allLoaded = !clips.empty();
+    for (const auto &clip : clips) {
+      if (clip.project == nullptr) {
+        allLoaded = false;
+      } else if (clip.project->getDoubleGroup().id.isNotEmpty()) {
+        araGroups[trackKey] = clip.project->getDoubleGroup();
+        groupKnown = true;
+        break;
       }
-    if (anyProject)
+    }
+    if (groupKnown || allLoaded)
       araGroupsRead.insert(trackKey);
   }
 }
@@ -1735,6 +1749,41 @@ void PitchNetAudioProcessorEditor::findAraDoubles() {
       }));
 }
 
+void PitchNetAudioProcessorEditor::rerenderAllForEngineSwitch() {
+  PerfTrace::mark("engine switched to " +
+                  juce::String(static_cast<int>(preferredSynthesisEngine())));
+  if (getARAEditorView() != nullptr) {
+    // REAPER: every analysed clip of every track; the one on the canvas
+    // through the window, so it redraws and renders as after an edit.
+    bool canvasDone = false;
+    for (const auto &[trackKey, clips] : collectAraClips())
+      for (const auto &clip : clips) {
+        if (clip.project == nullptr)
+          continue;
+        if (clip.fromCanvas) {
+          if (canvasDone || mainView == nullptr)
+            continue;
+          canvasDone = true;
+          if (auto *project = mainView->getProject();
+              project != nullptr && project->markEditedNotesForResynthesis())
+            mainView->notifyProjectEditedExternally(true);
+          continue;
+        }
+        if (!clip.project->markEditedNotesForResynthesis())
+          continue;
+        persistAraTrackLater(trackKey);
+        audioProcessor.requestPluginProjectRender(*clip.project, clip.modification);
+      }
+    regionPreviewCache.clear();
+    lastPublishedPreviewSignature.clear();
+    return;
+  }
+  // Hosts without ARA: every PitchNet instance, window open or closed.
+  for (const auto &entry : InstanceRegistry::get().list())
+    if (auto *owner = static_cast<PitchNetAudioProcessor *>(entry.owner))
+      owner->rerenderForEngineSwitch();
+}
+
 void PitchNetAudioProcessorEditor::syncAraDoubles() {
   if (araGroups.empty() && araDoubleApplied.empty() && araCoEditTrackKeys.empty())
     return;
@@ -1808,8 +1857,13 @@ void PitchNetAudioProcessorEditor::syncAraDoubles() {
   const double passStarted = juce::Time::getMillisecondCounterHiRes();
   for (const auto &[trackKey, clips] : tracks) {
     const auto groupIt = araGroups.find(trackKey);
-    const bool isDouble = groupIt != araGroups.end() && groupIt->second.role == 2 &&
-                          leadClips.count(groupIt->second.id) != 0;
+    if (araGroupsRead.count(trackKey) == 0)
+      continue; // Membership is itself still loading; do not treat this as Off.
+    const bool isDouble = groupIt != araGroups.end() && groupIt->second.role == 2;
+    // ARA can enumerate the double before the lead. An unresolved assignment
+    // must not clear an already rendered performance.
+    if (isDouble && leadClips.count(groupIt->second.id) == 0)
+      continue;
     const Project::DoubleGroup group = isDouble ? leadGroup[groupIt->second.id] : Project::DoubleGroup{};
     const bool on = isDouble && (group.unisonOn || group.timingOn);
     const juce::String leadKey = isDouble ? group.id : juce::String();
@@ -1825,6 +1879,18 @@ void PitchNetAudioProcessorEditor::syncAraDoubles() {
       if (!on && !hasFollowingNotes(*clip.project)) {
         araDoubleApplied.erase(clip.key);
         continue;
+      }
+      if (on) {
+        const auto &guides = *leadClips[leadKey];
+        const auto unavailable = [&](const auto &guide) {
+          return guide.endSeconds > clip.startSeconds && guide.startSeconds < clip.endSeconds &&
+                 (guide.project == nullptr ||
+                  (group.unisonOn && guide.project->getAudioData().basePitch.empty()));
+        };
+        // Unlike a genuine silent interval, a known overlapping clip with
+        // missing analysis cannot safely participate in the projection.
+        if (guides.empty() || std::any_of(guides.begin(), guides.end(), unavailable))
+          continue;
       }
       const juce::String state = (on ? leadState[leadKey] : juce::String("off")) + "|" +
                                  juce::String(static_cast<juce::int64>(clip.revision));
@@ -2224,12 +2290,10 @@ void PitchNetAudioProcessorEditor::setupNonARAMode() {
   // action available here.
   mainView->setHostTransportControlAvailable(false);
   mainView->setRecordControlVisible(true);
-  mainView->updateRecordArmState(target().isCaptureArmed());
-  mainView->setOnRecordArmChanged([this](bool armed) {
-    if (armed)
-      target().startCapture();
-    else
-      target().stopCapture();
+  mainView->setOnRecordArmChanged([this](bool) { toggleAllTrackTransfers(); });
+  mainView->setOnCaptureReplacement([this] {
+    target().toggleCaptureReplacement();
+    publishInstanceTracks();
   });
   mainView->setOnRequestBackendRender([this](const Project &project) {
     target().requestPluginProjectRender(project);
@@ -2438,16 +2502,55 @@ void PitchNetAudioProcessorEditor::setupNonARAMode() {
             const auto action = step.upToFirstOccurrenceOf(":", false, false);
             if (safe->mainView->runEditCommand(step))
               return;
+            if (action == "replacecapture") {
+              safe->target().toggleCaptureReplacement();
+              safe->publishInstanceTracks();
+              return;
+            }
+            if (action == "captureall") {
+              safe->toggleAllTrackTransfers();
+              return;
+            }
             const int index = step.fromFirstOccurrenceOf(":", false, false).getIntValue();
             const auto entries = InstanceRegistry::get().list();
             // "dumpnotes": every track's notes (frames, pitch, own pitch) as
             // JSON to PITCHNET_PROBE_DUMP, for checking doubles offline.
+            // "dumpwav:<name>": every track's rendered audio (what it plays)
+            // as PITCHNET_PROBE_DUMP_<name>_<id>.wav, for listening tests.
+            if (action == "dumpwav") {
+              const auto base = juce::SystemStats::getEnvironmentVariable("PITCHNET_PROBE_DUMP", {}) + "_" +
+                                step.fromFirstOccurrenceOf(":", false, false);
+              for (const auto &entry : entries) {
+                if (entry.snapshot == nullptr)
+                  continue;
+                const auto &audio = entry.snapshot->getAudioData();
+                if (audio.waveform.getNumSamples() == 0)
+                  continue;
+                juce::File out(base + "_" + juce::String(static_cast<juce::int64>(entry.id)) + ".wav");
+                out.deleteFile();
+                std::unique_ptr<juce::FileOutputStream> stream(out.createOutputStream());
+                juce::WavAudioFormat wav;
+                if (stream == nullptr)
+                  continue;
+                std::unique_ptr<juce::AudioFormatWriter> writer(wav.createWriterFor(
+                    stream.get(), audio.sampleRate > 0 ? audio.sampleRate : 44100, 1, 32, {}, 0));
+                if (writer == nullptr)
+                  continue;
+                stream.release();
+                writer->writeFromAudioSampleBuffer(audio.waveform, 0, audio.waveform.getNumSamples());
+              }
+              return;
+            }
             if (action == "dumpnotes") {
               juce::Array<juce::var> tracksJson;
               for (const auto &entry : entries) {
                 auto *obj = new juce::DynamicObject();
                 obj->setProperty("id", static_cast<juce::int64>(entry.id));
                 obj->setProperty("role", entry.role);
+                auto *owner = static_cast<PitchNetAudioProcessor *>(entry.owner);
+                obj->setProperty("captureArmed", owner != nullptr && owner->isCaptureArmed());
+                obj->setProperty("canReplaceCapture", owner != nullptr && owner->canReplaceCapture());
+                obj->setProperty("replacingCapture", owner != nullptr && owner->isReplacingCapture());
                 juce::Array<juce::var> notesJson;
                 if (entry.snapshot != nullptr)
                   for (const auto &note : entry.snapshot->getNotes())
@@ -2536,14 +2639,14 @@ void PitchNetAudioProcessorEditor::setReferenceTrack(const juce::String &key,
       setOwnTrackEditable(false);
     } else {
       pinnedInstanceKeys.erase(key);
-      lastInstanceTrackSignature.clear();
+      lastInstanceTracks.clear();
       lastInstancePreviewSignature.clear();
       publishInstanceTracks();
     }
     return;
   }
   // A track is either editable here or a reference, not both.
-  if (reference && coEditTracks.count(InstanceRegistry::idFromKey(key)) > 0)
+  if (reference)
     closeCoEdit(InstanceRegistry::idFromKey(key));
   if (reference)
     pinnedInstanceKeys.insert(key);
@@ -2583,15 +2686,33 @@ void PitchNetAudioProcessorEditor::setTrackTransfer(const juce::String &key,
   // Transfer on any track, from this one window.
   auto *processor = static_cast<PitchNetAudioProcessor *>(
       InstanceRegistry::get().ownerOf(InstanceRegistry::idFromKey(key)));
-  if (processor == nullptr)
+  if (processor == nullptr || processor->isARAModeActive())
     return;
   if (armed)
     processor->startCapture();
   else
     processor->stopCapture();
-  if (processor == targetProcessor)
-    mainView->updateRecordArmState(processor->isCaptureArmed());
-  lastInstanceTrackSignature.clear();
+  lastInstanceTracks.clear();
+  publishInstanceTracks();
+}
+
+void PitchNetAudioProcessorEditor::toggleAllTrackTransfers() {
+  std::vector<PitchNetAudioProcessor *> tracks;
+  for (const auto &entry : InstanceRegistry::get().list()) {
+    auto *owner = static_cast<PitchNetAudioProcessor *>(entry.owner);
+    if (owner != nullptr && !owner->isARAModeActive() && !owner->isReplacingCapture())
+      tracks.push_back(owner);
+  }
+
+  const bool arm = std::any_of(tracks.begin(), tracks.end(), [](const auto *track) {
+    return !track->isCaptureArmed();
+  });
+  for (auto *track : tracks) {
+    if (arm)
+      track->startCapture();
+    else
+      track->stopCapture();
+  }
   publishInstanceTracks();
 }
 
@@ -2632,9 +2753,115 @@ void PitchNetAudioProcessorEditor::setOwnTrackEditable(bool editable) {
     pinnedInstanceKeys.erase(InstanceRegistry::keyFor(targetId)); // edited, not a ghost
   if (mainView != nullptr)
     mainView->setOwnTrackEditable(editable);
-  lastInstanceTrackSignature.clear();
+  lastInstanceTracks.clear();
   lastInstancePreviewSignature.clear();
   publishInstanceTracks();
+}
+
+void PitchNetAudioProcessorEditor::queueCoEditCopy(
+    std::uint64_t id, std::shared_ptr<const Project> source, std::uint64_t revision,
+    bool keepNotes) {
+  if (pendingCoEditCopies.count(id) != 0)
+    return;
+
+  // Snapshot metadata on the message thread. The published audio never changes
+  // in place and its storage stays alive for the worker.
+  auto project = keepNotes ? std::make_shared<Project>() : source->makeLightCopy(false, false);
+  pendingCoEditCopies.emplace(id, project);
+  mainView->setCoEditPreparing(isPreparingCoEditTracks());
+  if (!coEditCopyPool)
+    coEditCopyPool = std::make_unique<juce::ThreadPool>(1);
+  const juce::Component::SafePointer<PitchNetAudioProcessorEditor> safe(this);
+  coEditCopyPool->addJob([safe, id, revision, project, source = std::move(source), keepNotes] {
+    if (keepNotes) {
+      project->getAudioData().waveform = source->getAudioData().waveform;
+    } else {
+      project->getAudioData() = source->getAudioData();
+      for (auto &note : project->getNotes())
+        note.setSelected(false);
+    }
+
+    juce::MessageManager::callAsync([safe, id, revision, project, source, keepNotes] {
+      auto *editor = safe.getComponent();
+      if (!editor)
+        return;
+      const auto pending = editor->pendingCoEditCopies.find(id);
+      if (pending == editor->pendingCoEditCopies.end() || pending->second != project)
+        return;
+      editor->pendingCoEditCopies.erase(pending);
+
+      auto *owner = static_cast<PitchNetAudioProcessor *>(InstanceRegistry::get().ownerOf(id));
+      if (!owner || owner == editor->targetProcessor)
+        return;
+      const auto key = InstanceRegistry::keyFor(id);
+      const auto existing = editor->coEditTracks.find(id);
+      if (owner->getHeadlessProjectSnapshot() != source) {
+        if (existing == editor->coEditTracks.end())
+          editor->toggleCoEdit(key);
+        return;
+      }
+      // A linked render changes the automatic targets, but undo entries
+      // still refer to this Project and its notes. Reuse only an identical
+      // take and source topology. Re-recordings require fresh identities.
+      const auto canRefresh = [&] {
+        if (keepNotes || existing == editor->coEditTracks.end()) return false;
+        const auto& old = *existing->second.project;
+        const auto& a = old.getAudioData();
+        const auto& b = project->getAudioData();
+        if (old.getAudioSha256() != project->getAudioSha256() ||
+            a.timelineOffsetSeconds != b.timelineOffsetSeconds || a.sampleRate != b.sampleRate ||
+            a.originalWaveform.getNumSamples() != b.originalWaveform.getNumSamples())
+          return false;
+        // In-host captures have no file hash. Their original pitch analysis
+        // stays unchanged through edits, in contrast to the rendered F0.
+        if (old.getAudioSha256().isEmpty() && (a.rawF0.empty() || a.rawF0 != b.rawF0))
+          return false;
+        return std::equal(old.getNotes().begin(), old.getNotes().end(),
+                          project->getNotes().begin(), project->getNotes().end(),
+                          [](const Note& a, const Note& b) {
+          return a.getSrcStartFrame() == b.getSrcStartFrame() &&
+                 a.getSrcEndFrame() == b.getSrcEndFrame() && a.isRest() == b.isRest();
+        });
+      };
+      if (canRefresh()) {
+        auto& track = existing->second;
+        auto& dst = *track.project;
+        auto next = project->getNotes().begin();
+        for (auto& note : dst.getNotes()) {
+          const bool selected = note.isSelected();
+          note = std::move(*next++);
+          note.setSelected(selected);
+        }
+        dst.getAudioData() = std::move(project->getAudioData());
+        dst.setMacroParameters(project->getMacroParameters());
+        dst.setReplaceRanges(project->getReplaceRanges());
+        track.seenRevision = revision;
+        track.renderPending = false;
+      } else if (keepNotes) {
+        if (existing == editor->coEditTracks.end())
+          return;
+        auto &track = existing->second;
+        track.project->getAudioData().waveform = std::move(project->getAudioData().waveform);
+        track.seenRevision = revision;
+        track.renderPending = false;
+      } else {
+        if (existing != editor->coEditTracks.end()) {
+          *existing->second.alive = false;
+          retireCoEditProject(existing->second.project);
+        }
+        CoEditTrack track;
+        track.project = project;
+        track.alive = std::make_shared<bool>(true);
+        track.seenRevision = revision;
+        editor->coEditTracks[id] = std::move(track);
+      }
+      editor->pinnedInstanceKeys.erase(key);
+      editor->mainView->setCoEditActive(true);
+      editor->lastInstanceTracks.clear();
+      editor->lastInstancePreviewSignature.clear();
+      editor->publishInstanceTracks();
+    });
+  });
 }
 
 void PitchNetAudioProcessorEditor::toggleCoEdit(const juce::String &key) {
@@ -2644,6 +2871,8 @@ void PitchNetAudioProcessorEditor::toggleCoEdit(const juce::String &key) {
     setOwnTrackEditable(!ownTrackEditable);
     return;
   }
+  if (pendingCoEditCopies.erase(id) != 0 && coEditTracks.count(id) == 0)
+    return;
   if (coEditTracks.count(id) > 0) {
     closeCoEdit(id);
   } else {
@@ -2663,14 +2892,17 @@ void PitchNetAudioProcessorEditor::toggleCoEdit(const juce::String &key) {
       track.project = std::shared_ptr<Project>(live, [](Project *) {});
       track.liveView = view;
     } else {
-      const auto *full = owner->getHeadlessProject();
-      if (full == nullptr || full->getNotes().empty()) {
+      auto full = owner->getHeadlessProjectSnapshot();
+      if (!full || full->getNotes().empty()) {
         mainView->setStatusMessage("Transfer (record) that track first.");
         return;
       }
-      track.project = std::make_shared<Project>(*full);
-      for (auto &note : track.project->getNotes())
-        note.setSelected(false);
+      for (const auto &entry : InstanceRegistry::get().list())
+        if (entry.id == id) {
+          queueCoEditCopy(id, std::move(full), entry.revision);
+          break;
+        }
+      return;
     }
     track.alive = std::make_shared<bool>(true);
     for (const auto &entry : InstanceRegistry::get().list())
@@ -2680,7 +2912,7 @@ void PitchNetAudioProcessorEditor::toggleCoEdit(const juce::String &key) {
     pinnedInstanceKeys.erase(key); // edited, not a reference
   }
   mainView->setCoEditActive(!coEditTracks.empty());
-  lastInstanceTrackSignature.clear();
+  lastInstanceTracks.clear();
   lastInstancePreviewSignature.clear();
   publishInstanceTracks();
 }
@@ -2753,15 +2985,19 @@ void PitchNetAudioProcessorEditor::findDoubles() {
 }
 
 void PitchNetAudioProcessorEditor::closeCoEdit(std::uint64_t id) {
+  pendingCoEditCopies.erase(id);
   auto it = coEditTracks.find(id);
   if (it == coEditTracks.end())
     return;
   *it->second.alive = false;
-  retireCoEditProject(it->second.project);
+  // A live project belongs to the other editor and can outlive or disappear
+  // before this co-edit. Only owned copies can be trimmed after closing.
+  if (it->second.liveView == nullptr)
+    retireCoEditProject(it->second.project);
   coEditTracks.erase(it);
   if (mainView != nullptr)
     mainView->setCoEditActive(!coEditTracks.empty());
-  lastInstanceTrackSignature.clear();
+  lastInstanceTracks.clear();
   lastInstancePreviewSignature.clear();
 }
 
@@ -2790,7 +3026,7 @@ void PitchNetAudioProcessorEditor::syncCoEditTracks(
       toReopen.push_back(id);
       continue;
     }
-    if (entry->revision == track.seenRevision || copied)
+    if (entry->revision == track.seenRevision || copied || pendingCoEditCopies.count(id) != 0)
       continue;
     if (track.liveView != nullptr) {
       // Live: the notes are already the window's own; just redraw.
@@ -2799,8 +3035,7 @@ void PitchNetAudioProcessorEditor::syncCoEditTracks(
       lastInstancePreviewSignature.clear();
       continue;
     }
-    track.seenRevision = entry->revision;
-    const auto *full = owner->getHeadlessProject();
+    auto full = owner->getHeadlessProjectSnapshot();
     if (full == nullptr)
       continue;
     // A double in unison or Timing: the lead decides its notes, so always show (and
@@ -2810,22 +3045,10 @@ void PitchNetAudioProcessorEditor::syncCoEditTracks(
                     [](const Note &note) { return note.hasUnisonSource() || note.hasAlignSource(); }) ||
         std::any_of(track.project->getNotes().begin(), track.project->getNotes().end(),
                     [](const Note &note) { return note.hasUnisonSource() || note.hasAlignSource(); });
-    if (track.renderPending && !followsLead) {
-      // Our own edit came back rendered: take its audio, keep our notes
-      // (undo steps point at them).
-      track.project->getAudioData().waveform = full->getAudioData().waveform;
-      track.renderPending = false;
-    } else {
-      // Changed elsewhere (a new transfer, say): start a fresh copy.
-      PerfTrace::Scope scope("coedit copy #" + juce::String(static_cast<juce::int64>(id)));
-      *track.alive = false;
-      retireCoEditProject(track.project);
-      track.project = std::make_shared<Project>(*full);
-      for (auto &note : track.project->getNotes())
-        note.setSelected(false);
-      track.alive = std::make_shared<bool>(true);
-      copied = true;
-    }
+    // Keep note identity for this window's undo steps when only audio changed.
+    queueCoEditCopy(id, std::move(full), entry->revision,
+                    track.renderPending && !followsLead);
+    copied = true;
     lastInstancePreviewSignature.clear();
   }
   for (auto id : toClose)
@@ -2862,6 +3085,8 @@ void PitchNetAudioProcessorEditor::releaseLiveView(const IMainView *view) {
 std::vector<TrackPitchMacroTarget>
 PitchNetAudioProcessorEditor::buildTrackEditTargets() {
   std::vector<TrackPitchMacroTarget> targets;
+  if (isPreparingCoEditTracks())
+    return targets;
   auto *own = mainView != nullptr ? mainView->getProject() : nullptr;
   if (own == nullptr)
     return targets;
@@ -2888,6 +3113,7 @@ PitchNetAudioProcessorEditor::buildTrackEditTargets() {
       if (!*alive || safe == nullptr)
         return;
       auto *editor = safe.getComponent();
+      editor->pendingCoEditCopies.erase(id);
       auto live = editor->coEditTracks.find(id);
       if (live != editor->coEditTracks.end() && live->second.liveView != nullptr) {
         // Borrowed from that track's open window: it redraws and renders.
@@ -2926,9 +3152,7 @@ PitchNetAudioProcessorEditor::buildPreviewMixBed(double startSeconds,
   if (length <= 0)
     return nullptr;
 
-  auto bed = std::make_shared<juce::AudioBuffer<float>>(2, length);
-  bed->clear();
-  bool any = false;
+  std::shared_ptr<juce::AudioBuffer<float>> bed;
   const auto addTrack = [&](const Project &project, double gain) {
     const auto &audio = project.getAudioData();
     const auto &waveform = audio.waveform;
@@ -2936,11 +3160,32 @@ PitchNetAudioProcessorEditor::buildPreviewMixBed(double startSeconds,
       return;
     const int first = static_cast<int>(std::floor(startSeconds * audio.sampleRate));
     const int count = static_cast<int>(std::ceil((endSeconds - startSeconds) * audio.sampleRate));
-    juce::AudioBuffer<float> slice(waveform.getNumChannels(), std::max(1, count));
-    slice.clear();
-    for (int ch = 0; ch < waveform.getNumChannels(); ++ch) {
-      const int from = std::max(0, first), to = std::min(waveform.getNumSamples(), first + count);
-      if (to > from)
+    const int from = std::max(0, first);
+    const int to = std::min(waveform.getNumSamples(), first + count);
+    if (to <= from || waveform.getNumChannels() == 0)
+      return;
+    if (!bed) {
+      bed = std::make_shared<juce::AudioBuffer<float>>(2, length);
+      bed->clear();
+    }
+    if (audio.sampleRate == hostRate) {
+      for (int ch = 0; ch < 2; ++ch)
+        bed->addFrom(ch, from - first, waveform,
+                     std::min(ch, waveform.getNumChannels() - 1), from,
+                     to - from, static_cast<float>(gain));
+      return;
+    }
+
+    juce::AudioBuffer<float> slice;
+    if (from == first && to - from == count && waveform.getNumChannels() <= 2) {
+      float *channels[2];
+      for (int ch = 0; ch < waveform.getNumChannels(); ++ch)
+        channels[ch] = const_cast<float *>(waveform.getReadPointer(ch, from));
+      slice.setDataToReferTo(channels, waveform.getNumChannels(), count);
+    } else {
+      slice.setSize(waveform.getNumChannels(), count);
+      slice.clear();
+      for (int ch = 0; ch < waveform.getNumChannels(); ++ch)
         slice.copyFrom(ch, from - first, waveform, ch, from, to - from);
     }
     const auto atHostRate =
@@ -2949,7 +3194,6 @@ PitchNetAudioProcessorEditor::buildPreviewMixBed(double startSeconds,
       bed->addFrom(ch, 0, atHostRate, std::min(ch, atHostRate.getNumChannels() - 1), 0,
                    std::min(length, atHostRate.getNumSamples()),
                    static_cast<float>(gain));
-    any = true;
   };
 
   for (const auto &entry : InstanceRegistry::get().list()) {
@@ -2965,7 +3209,7 @@ PitchNetAudioProcessorEditor::buildPreviewMixBed(double startSeconds,
         pinnedInstanceKeys.count(InstanceRegistry::keyFor(entry.id)) > 0;
     addTrack(*entry.snapshot, reference ? referenceGain : otherGain);
   }
-  return any ? bed : nullptr;
+  return bed;
 }
 
 bool PitchNetAudioProcessorEditor::targetIsAlive() const {
@@ -2992,6 +3236,7 @@ void PitchNetAudioProcessorEditor::attachToTarget(
   // project into this canvas and binds its undo history and renderer.
   // Tracks opened alongside the previous one are closed: the window now
   // edits another instance, which may itself have been one of them.
+  pendingCoEditCopies.clear();
   while (!coEditTracks.empty())
     closeCoEdit(coEditTracks.begin()->first);
   releaseLiveView(mainView.get());
@@ -3008,7 +3253,7 @@ void PitchNetAudioProcessorEditor::attachToTarget(
   processor.setMainComponent(mainView.get());
   setupNonARAMode();
   setupCallbacks();
-  lastInstanceTrackSignature.clear();
+  lastInstanceTracks.clear();
   lastInstancePreviewSignature.clear();
   publishInstanceTracks();
   mainView->getComponent()->repaint();
@@ -3055,6 +3300,13 @@ void PitchNetAudioProcessorEditor::changeListenerCallback(
   publishInstanceTracks();
 }
 
+bool PitchNetAudioProcessorEditor::isPreparingCoEditTracks() const {
+  return std::any_of(pendingCoEditCopies.begin(), pendingCoEditCopies.end(),
+                     [this](const auto &entry) {
+                       return coEditTracks.count(entry.first) == 0;
+                     });
+}
+
 void PitchNetAudioProcessorEditor::publishInstanceTracks() {
   if (!instanceTracksEnabled || mainView == nullptr)
     return;
@@ -3070,6 +3322,7 @@ void PitchNetAudioProcessorEditor::publishInstanceTracks() {
   const auto entries = InstanceRegistry::get().list();
   const auto ownKey = InstanceRegistry::keyFor(targetId);
   syncCoEditTracks(entries);
+  mainView->setCoEditPreparing(isPreparingCoEditTracks());
 
   // A host that sends no track colour gets a distinct one per load order.
   const auto colourFor = [](const InstanceRegistry::Entry &entry, int index) {
@@ -3089,7 +3342,9 @@ void PitchNetAudioProcessorEditor::publishInstanceTracks() {
   }
 
   std::vector<MainViewTrackEntry> tracks;
-  juce::String trackSignature = ownKey;
+  tracks.reserve(entries.size());
+  bool hasTransferTrack = false;
+  bool allTransferTracksArmed = true;
   for (size_t i = 0; i < entries.size(); ++i) {
     const auto &entry = entries[i];
     const auto key = InstanceRegistry::keyFor(entry.id);
@@ -3102,10 +3357,15 @@ void PitchNetAudioProcessorEditor::publishInstanceTracks() {
     track.ownWindow = entry.id == audioProcessor.getInstanceRegistryId();
     track.coEdited = entry.id == targetId ? ownTrackEditable
                                           : coEditTracks.count(entry.id) > 0;
-    track.transferAvailable = true;
-    if (auto *owner = static_cast<PitchNetAudioProcessor *>(entry.owner)) {
+    if (auto *owner = static_cast<PitchNetAudioProcessor *>(entry.owner);
+        owner != nullptr && !owner->isARAModeActive()) {
+      track.transferAvailable = true;
       track.transferArmed = owner->isCaptureArmed();
       track.transferActive = owner->isCapturing();
+      if (!owner->isReplacingCapture()) {
+        hasTransferTrack = true;
+        allTransferTracksArmed = allTransferTracksArmed && track.transferArmed;
+      }
     }
     track.groupId = entry.groupId;
     track.role = entry.role;
@@ -3113,20 +3373,15 @@ void PitchNetAudioProcessorEditor::publishInstanceTracks() {
     track.unisonStrength = entry.unisonStrength;
     track.timingOn = entry.timingOn;
     track.timingStrength = entry.timingStrength;
-    tracks.push_back(track);
-    trackSignature << "\n" << key << "\t" << track.name << "\t"
-                   << track.colour.toString() << (track.pinned ? "\tP" : "")
-                   << (track.ownWindow ? "\t*" : "")
-                   << (track.transferArmed ? "\tT" : "")
-                   << (track.transferActive ? "\tR" : "")
-                   << (track.coEdited ? "\tE" : "")
-                   << "\tG" << track.groupId << ":" << track.role << ":"
-                   << (track.unisonOn ? 1 : 0) << ":" << juce::String(track.unisonStrength, 3)
-                   << ":" << (track.timingOn ? 1 : 0) << ":" << juce::String(track.timingStrength, 3);
+    tracks.push_back(std::move(track));
   }
-  if (trackSignature != lastInstanceTrackSignature) {
-    lastInstanceTrackSignature = trackSignature;
+  mainView->updateRecordArmState(hasTransferTrack && allTransferTracksArmed);
+  mainView->updateCaptureReplacement(target().canReplaceCapture(),
+                                     target().isReplacingCapture(), ownKey);
+  if (tracks != lastInstanceTracks || ownKey != lastInstanceTrackKey) {
     mainView->updateTrackList(tracks, ownKey);
+    lastInstanceTracks = std::move(tracks);
+    lastInstanceTrackKey = ownKey;
   }
 
 #if JucePlugin_Enable_ARA
@@ -3265,11 +3520,20 @@ void PitchNetAudioProcessorEditor::setupHostTransportUiSync(
   }
 
   target().getTransportController().setPositionCallback(
-      [safeMain](double timeInSeconds) {
+      [safeMain, safeEditor = juce::Component::SafePointer<PitchNetAudioProcessorEditor>(this),
+       lastSecond = -1](double timeInSeconds) mutable {
         auto *view = dynamic_cast<IMainView *>(safeMain.getComponent());
         if (!view)
           return;
 
+        if (PerfTrace::file() && lastSecond != int(timeInSeconds) && safeEditor &&
+            safeEditor->targetIsAlive()) {
+          lastSecond = int(timeInSeconds);
+          const auto state = safeEditor->target().getTransportController().getCurrentState();
+          PerfTrace::mark("host samples=" + juce::String(state.position.timeInSamples) +
+                          " ppq=" + juce::String(state.position.ppqPosition, 5) +
+                          " bpm=" + juce::String(state.tempo.bpm, 2));
+        }
         view->updatePlaybackPosition(timeInSeconds);
       });
 
@@ -3290,13 +3554,11 @@ void PitchNetAudioProcessorEditor::setupHostTransportUiSync(
                                         tempo.timeSigDenominator);
       });
 
-  const auto hostState =
-      target().getTransportController().getCurrentState();
-  if (hostState.tempo.hasBpm || hostState.tempo.hasTimeSignature)
+  const auto tempo = target().getTransportController().getHostSyncService().getTempoSnapshot();
+  if (tempo.hasBpm || tempo.hasTimeSignature)
     if (auto *view = dynamic_cast<IMainView *>(safeMain.getComponent()))
-      view->updateHostTimelineState(hostState.tempo.bpm,
-                                    hostState.tempo.timeSigNumerator,
-                                    hostState.tempo.timeSigDenominator);
+      view->updateHostTimelineState(tempo.bpm, tempo.timeSigNumerator,
+                                    tempo.timeSigDenominator);
 
   syncHostLoopSnapshotFromPlayHead();
 }
@@ -3330,12 +3592,20 @@ void PitchNetAudioProcessorEditor::syncHostLoopSnapshotFromPlayHead() {
 }
 
 void PitchNetAudioProcessorEditor::setupCallbacks() {
+  mainView->setOnPluginUiTick([this] {
+    target().updateEditorAutomation();
+    target().updateLiveCapturePreview();
+  });
   // When project data changes (analysis complete or synthesis complete)
   mainView->setOnProjectDataChanged([this]() {
-    if (auto *project = mainView->getProject())
-      target().updateProjectStateFromEditor(*project);
-    mainView->bindRealtimeProcessor(target().getRealtimeProcessor());
-    target().getRealtimeProcessor().invalidate();
+    auto& processor = target();
+    auto* project = mainView->getProject();
+    if (project == nullptr) {
+      mainView->bindRealtimeProcessor(processor.getRealtimeProcessor());
+    } else if (processor.updateProjectStateFromEditor(*project) &&
+               !processor.bindPublishedRealtimeProject()) {
+      mainView->bindRealtimeProcessor(processor.getRealtimeProcessor());
+    }
   });
 
   // onPitchEditFinished is handled by onProjectDataChanged (called after async

@@ -17,6 +17,7 @@ enum class SkinButtonStyle
     Plain,  // inside a capsule; switched on = soft white pill, white icon
     Tool,   // edit tool; switched on = light pill with a deep violet icon
     Round,  // free-standing round button with a faint fill
+    Floating, // round button over the notes: a solid base, like a note's capsules
     Record  // pink dot; armed = glowing
 };
 

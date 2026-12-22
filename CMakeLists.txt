@@ -990,6 +990,34 @@ foreach(GMODEL ${REQUIRED_GAME_MODELS})
     endif()
 endforeach()
 message(STATUS "All required models found")
+
+if(WIN32)
+    # A VST3 copied out of the build tree must work without the installer,
+    # ProgramData or the DAW's working directory providing its models.
+    set(PITCHNET_VST3_MODELS
+        "$<TARGET_GENEX_EVAL:PitchNetPlugin_VST3,$<TARGET_PROPERTY:PitchNetPlugin_VST3,JUCE_PLUGIN_ARTEFACT_FILE>>/Contents/Resources/models")
+    set(VST3_MODEL_FILES ${REQUIRED_MODELS})
+    if(EXISTS "${MODELS_DIR}/rmvpe.onnx")
+        list(APPEND VST3_MODEL_FILES rmvpe.onnx)
+    endif()
+    set(VST3_ROOT_MODEL_SOURCES ${VST3_MODEL_FILES})
+    list(TRANSFORM VST3_ROOT_MODEL_SOURCES PREPEND "${MODELS_DIR}/")
+    set(VST3_GAME_MODEL_SOURCES ${REQUIRED_GAME_MODELS})
+    list(TRANSFORM VST3_GAME_MODEL_SOURCES PREPEND "${GAME_DIR}/")
+
+    # Run even when the binary is up to date, so rebuilding can repair a
+    # package from which the models were removed.
+    add_custom_target(PitchNetPluginWindowsModels
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${PITCHNET_VST3_MODELS}/GAME"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            ${VST3_ROOT_MODEL_SOURCES} "${PITCHNET_VST3_MODELS}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            ${VST3_GAME_MODEL_SOURCES} "${PITCHNET_VST3_MODELS}/GAME"
+        COMMENT "Bundling PitchNet VST3 models"
+        VERBATIM)
+    add_dependencies(PitchNetPlugin_VST3 PitchNetPluginWindowsModels)
+endif()
+
 message(STATUS "Debug runtime resources will be loaded from ${CMAKE_CURRENT_SOURCE_DIR}/Resources")
 if(WIN32)
     message(STATUS "Release runtime resources will first be loaded from the platform common application data directory")

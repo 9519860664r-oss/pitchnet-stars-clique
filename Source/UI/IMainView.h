@@ -60,6 +60,17 @@ struct MainViewTrackEntry {
   float unisonStrength = 1.0f;
   bool timingOn = false;
   float timingStrength = 1.0f;
+
+  bool operator==(const MainViewTrackEntry &other) const
+  {
+    return key == other.key && name == other.name && colour == other.colour &&
+           hasHostColour == other.hasHostColour && pinned == other.pinned &&
+           ownWindow == other.ownWindow && transferAvailable == other.transferAvailable &&
+           transferArmed == other.transferArmed && transferActive == other.transferActive &&
+           coEdited == other.coEdited && groupId == other.groupId && role == other.role &&
+           unisonOn == other.unisonOn && unisonStrength == other.unisonStrength &&
+           timingOn == other.timingOn && timingStrength == other.timingStrength;
+  }
 };
 
 /** Track list actions for lead / doubles groups. */
@@ -127,6 +138,10 @@ public:
       std::function<void(double, double, bool, bool)> callback) = 0;
   virtual void setOnRecordArmChanged(std::function<void(bool)> callback) = 0;
   virtual void setRecordControlVisible(bool visible) = 0;
+  virtual void setOnPluginUiTick(std::function<void()> callback) = 0;
+  virtual void setOnCaptureReplacement(std::function<void()> callback) = 0;
+  virtual void updateCaptureReplacement(bool available, bool active,
+                                        const juce::String& trackKey) = 0;
   /**
    * Replace the tracks the left side panel lists and mark the active one (an
    * empty key means none of them).
@@ -152,9 +167,15 @@ public:
   virtual void setOnTrackEditAdded(std::function<void(const juce::String &)>) {}
   /** Other tracks are open for editing in this canvas (hosts without ARA). */
   virtual void setCoEditActive(bool) {}
+  virtual void setCoEditPreparing(bool) {}
   /** Another window edited this window's project (both windows edit the
       same tracks): redraw, and render when `render`. */
   virtual void notifyProjectEditedExternally(bool) {}
+  /** AI / Classic was switched in this window: the plug-in re-renders every
+      track's edited notes with it. Without one, the window re-renders its own. */
+  virtual void setOnSynthesisEngineSwitched(std::function<void()>) {}
+  /** Show the engine in use (switched in another track's window). */
+  virtual void refreshSynthesisEngine() {}
   /** The key, A4, custom scale or key changes (shared by every track)
       changed, maybe in another window: re-read and redraw. */
   virtual void refreshSharedKey() {}

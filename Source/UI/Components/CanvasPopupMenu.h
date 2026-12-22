@@ -61,17 +61,19 @@ public:
 class Content final : public juce::PopupMenu::CustomComponent
 {
 public:
-    static juce::Rectangle<int> getTargetArea(juce::Point<int> mousePosition)
+    static juce::Rectangle<int> getTargetArea(juce::Point<int> mousePosition, bool showDouble = false)
     {
         const juce::Point<int> selectCentre(buttonWidth / 2,
-                                           topHeight + 1 + buttonHeight / 2);
+                                           menuHeight(showDouble) + 1 + buttonHeight / 2);
         // JUCE places the menu below the target rectangle's bottom edge.
         return { mousePosition.x - selectCentre.x,
                  mousePosition.y - selectCentre.y - 1, 1, 1 };
     }
 
-    Content(std::shared_ptr<int> result, bool canUndo, bool canRedo)
-        : juce::PopupMenu::CustomComponent(false), choice(std::move(result))
+    Content(std::shared_ptr<int> result, bool canUndo, bool canRedo,
+            bool showDouble = false, bool locked = false, bool canReset = false)
+        : juce::PopupMenu::CustomComponent(false), topHeight(menuHeight(showDouble)),
+          choice(std::move(result))
     {
         const juce::String names[] = {
             TR("canvas.select_all"), TR("canvas.select"), TR("canvas.split"),
@@ -79,15 +81,20 @@ public:
             TR("command.redo"), TR("canvas.quantize_time"),
             TR("canvas.align_to_reference"), TR("canvas.leveling"),
             TR("canvas.invert_selection"), TR("canvas.restore_selection"),
-            TR("canvas.select_same_pitch"), TR("canvas.select_following"),
-            TR("canvas.random_deviations"), TR("canvas.sibilants")
+            TR("canvas.select_same_pitch"), TR("canvas.select_special"),
+            TR("canvas.random_deviations"), TR("canvas.sibilants"),
+            locked ? TR("canvas.double_unlock") : TR("canvas.double_lock"),
+            TR("canvas.double_reset")
         };
         const void* data[] = { BinaryData::selectmenu_png, BinaryData::splitmenu_png,
                                BinaryData::drawingmenu_png, BinaryData::timingmenu_png };
         const int sizes[] = { BinaryData::selectmenu_pngSize, BinaryData::splitmenu_pngSize,
                               BinaryData::drawingmenu_pngSize, BinaryData::timingmenu_pngSize };
-        for (int i = 0; i < numButtons; ++i)
+        for (int i = 0; i < (showDouble ? numButtons : numButtons - 2); ++i)
         {
+            if (i == 0 || i >= 7)
+                topWidth = juce::jmax(topWidth, juce::GlyphArrangement::getStringWidthInt(
+                                                    AppFont::getFont(14), names[i]) + 24);
             buttons[i] = std::make_unique<ActionButton>(names[i]);
             if (i > 0 && i < 5)
                 buttons[i]->sprite = juce::ImageCache::getFromMemory(data[i - 1], sizes[i - 1]);
@@ -100,9 +107,8 @@ public:
         }
         buttons[5]->setEnabled(canUndo);
         buttons[6]->setEnabled(canRedo);
-        for (int i : {0, 7, 8, 9, 10, 11, 12, 13, 14, 15})
-            topWidth = juce::jmax(topWidth, juce::GlyphArrangement::getStringWidthInt(
-                                                AppFont::getFont(14), names[i]) + 24);
+        if (showDouble)
+            buttons[17]->setEnabled(canReset);
     }
 
     void getIdealSize(int& width, int& height) override
@@ -121,6 +127,9 @@ public:
                    topWidth - 16, 1);
         g.fillRect(8, padding + 11 * rowHeight + 2 * separatorHeight + separatorHeight / 2,
                    topWidth - 16, 1);
+        if (buttons[16])
+            g.fillRect(8, padding + 12 * rowHeight + 3 * separatorHeight + separatorHeight / 2,
+                       topWidth - 16, 1);
     }
 
     void resized() override
@@ -142,6 +151,10 @@ public:
         // Sibilants, below their own separator.
         buttons[15]->setBounds(0, padding + 11 * rowHeight + 3 * separatorHeight,
                                topWidth, rowHeight);
+        if (buttons[16])
+            for (int i = 16; i < 18; ++i)
+                buttons[i]->setBounds(0, padding + (i - 4) * rowHeight + 4 * separatorHeight,
+                                      topWidth, rowHeight);
         for (int i = 1; i < 5; ++i)
             buttons[i]->setBounds((i - 1) * (buttonWidth + 1), topHeight + 1,
                                   buttonWidth, buttonHeight);
@@ -149,8 +162,13 @@ public:
 
 private:
     static constexpr int padding = 4, rowHeight = 26, separatorHeight = 8;
-    static constexpr int numButtons = 16;
-    static constexpr int topHeight = 2 * padding + 12 * rowHeight + 3 * separatorHeight;
+    static constexpr int numButtons = 18;
+    static constexpr int menuHeight(bool showDouble)
+    {
+        return 2 * padding + 12 * rowHeight + 3 * separatorHeight +
+               (showDouble ? 2 * rowHeight + separatorHeight : 0);
+    }
+    const int topHeight;
     static constexpr int buttonWidth = 22, buttonHeight = 21;
     int topWidth = 0;
     std::shared_ptr<int> choice;

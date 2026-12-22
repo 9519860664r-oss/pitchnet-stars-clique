@@ -1,6 +1,8 @@
 #include "PitchDrawingHandler.h"
+#include "../../../Audio/Synthesis/PitchDrawSplices.h"
 #include "../../../Undo/PitchDrawingAction.h"
 #include "../../../Utils/Constants.h"
+#include "../../../Utils/NoteTimeMap.h"
 #include "../../../Utils/PitchCurveProcessor.h"
 #include "../../../Utils/TransformParams.h"
 #include "../../../Utils/UI/Theme.h"
@@ -139,6 +141,39 @@ void PitchDrawingHandler::mouseDoubleClick(const juce::MouseEvent&, float worldX
   removeAnchorAt(worldX, worldY);
 }
 
+bool PitchDrawingHandler::addAnchor(int frame, float midi)
+{
+  if (!owner_.project || !frameBelongsToPitchNote(frame))
+    return false;
+  captureOriginalCurveIfNeeded();
+  anchors.push_back({nextAnchorId++, frame, midi});
+  sortAnchors();
+  rebuildPreview();
+  applyPreviewToProject();
+  notifyStateChanged();
+  return true;
+}
+
+bool PitchDrawingHandler::removeLastAnchor()
+{
+  if (anchors.empty() || dragging)
+    return false;
+  const auto last = std::max_element(anchors.begin(), anchors.end(),
+                                     [](const Anchor& a, const Anchor& b) { return a.id < b.id; });
+  anchors.erase(last);
+  hoveredAnchorId = -1;
+  activeAnchorId = -1;
+  if (anchors.empty())
+  {
+    clearState(true);
+    return true;
+  }
+  rebuildPreview();
+  applyPreviewToProject();
+  notifyStateChanged();
+  return true;
+}
+
 bool PitchDrawingHandler::removeAnchorAt(float worldX, float worldY)
 {
   const int hitId = hitTest(worldX, worldY);
@@ -217,6 +252,9 @@ void PitchDrawingHandler::clearState(bool restoreNoteStates)
   {
     restoreOriginalNoteStates(true);
   }
+  if (splices && owner_.project && owner_.project->pitchDrawSplices.lock() == splices)
+    owner_.project->pitchDrawSplices.reset();
+  splices.reset();
   anchors.clear();
   originalNoteStates.clear();
   originalMidiCurve.clear();
@@ -255,12 +293,14 @@ bool PitchDrawingHandler::apply()
     PitchDrawingNoteState oldState;
     oldState.note = &note;
     oldState.params = original->params;
+    oldState.lastNonMacroMidiNote = original->lastNonMacroMidiNote;
     oldState.bakedDeltaPitch = original->bakedDeltaPitch;
     before.push_back(oldState);
 
     PitchDrawingNoteState newState;
     newState.note = &note;
     newState.params = TransformParams::fromNote(note);
+    newState.lastNonMacroMidiNote = note.getLastNonMacroMidiNote();
     newState.bakedDeltaPitch = note.getBakedDeltaPitch();
     after.push_back(std::move(newState));
   }
@@ -365,6 +405,8 @@ void PitchDrawingHandler::captureOriginalCurveIfNeeded()
 
   const auto& audioData = owner_.project->getAudioData();
   const size_t size = audioData.f0.size();
+  splices = std::make_shared<PitchDrawSplices>(owner_.project);
+  owner_.project->pitchDrawSplices = splices;
   originalMidiCurve.assign(size, 0.0f);
   for (size_t i = 0; i < size; ++i)
   {
@@ -379,7 +421,8 @@ void PitchDrawingHandler::captureOriginalCurveIfNeeded()
   for (auto& note : owner_.project->getNotes())
     if (!note.isRest())
       originalNoteStates.push_back(
-          {&note, TransformParams::fromNote(note), note.getBakedDeltaPitch()});
+          {&note, TransformParams::fromNote(note), note.getBakedDeltaPitch(),
+           note.getLastNonMacroMidiNote()});
 }
 
 void PitchDrawingHandler::sortAnchors()
@@ -388,36 +431,87 @@ void PitchDrawingHandler::sortAnchors()
             [](const Anchor& a, const Anchor& b) { return a.frame < b.frame; });
 }
 
+const Note* PitchDrawingHandler::noteAtFrame(int frame) const
+{
+  if (!owner_.project)
+    return nullptr;
+  for (const auto& note : owner_.project->getNotes())
+    if (!note.isRest() && note.getStartFrame() <= frame && note.getEndFrame() > frame)
+      return &note;
+  return nullptr;
+}
+
 void PitchDrawingHandler::rebuildPreview()
 {
   previewMidiCurve = originalMidiCurve;
   if (anchors.empty() || previewMidiCurve.empty())
     return;
 
+  const int size = static_cast<int>(previewMidiCurve.size());
   if (anchors.size() == 1)
   {
     previewMidiCurve[static_cast<size_t>(anchors.front().frame)] =
         anchors.front().midi;
-    updateAffectedNotePositions();
-    return;
   }
-
-  for (size_t segment = 1; segment < anchors.size(); ++segment)
+  else
   {
-    const auto& left = anchors[segment - 1];
-    const auto& right = anchors[segment];
-    const int length = std::max(1, right.frame - left.frame);
-    for (int frame = left.frame; frame <= right.frame; ++frame)
+    // A smooth curve through every point (monotone cubic): level only at a
+    // peak, a dip and the two ends, so a point on a slope adds no step and
+    // the curve never overshoots between two points.
+    const size_t count = anchors.size();
+    std::vector<float> slope(count - 1), tangent(count, 0.0f);
+    for (size_t k = 0; k + 1 < count; ++k)
+      slope[k] = (anchors[k + 1].midi - anchors[k].midi) /
+                 static_cast<float>(std::max(1, anchors[k + 1].frame - anchors[k].frame));
+    for (size_t k = 1; k + 1 < count; ++k)
     {
-      const float t = static_cast<float>(frame - left.frame) /
-                      static_cast<float>(length);
-      // Quintic smootherstep: flat at both anchors, with a steeper transition
-      // through the middle than linear interpolation.
-      const float shapedT = t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
-      previewMidiCurve[static_cast<size_t>(frame)] =
-          juce::jmap(shapedT, left.midi, right.midi);
+      if (slope[k - 1] * slope[k] <= 0.0f)
+        continue;
+      const float before = static_cast<float>(anchors[k].frame - anchors[k - 1].frame);
+      const float after = static_cast<float>(anchors[k + 1].frame - anchors[k].frame);
+      const float w1 = 2.0f * after + before;
+      const float w2 = after + 2.0f * before;
+      tangent[k] = (w1 + w2) / (w1 / slope[k - 1] + w2 / slope[k]);
+    }
+    for (size_t k = 0; k + 1 < count; ++k)
+    {
+      const auto& left = anchors[k];
+      const auto& right = anchors[k + 1];
+      const float length = static_cast<float>(std::max(1, right.frame - left.frame));
+      for (int frame = left.frame; frame <= right.frame && frame < size; ++frame)
+      {
+        const float t = static_cast<float>(frame - left.frame) / length;
+        const float t2 = t * t, t3 = t2 * t;
+        previewMidiCurve[static_cast<size_t>(frame)] =
+            (2.0f * t3 - 3.0f * t2 + 1.0f) * left.midi +
+            (t3 - 2.0f * t2 + t) * length * tangent[k] +
+            (-2.0f * t3 + 3.0f * t2) * right.midi +
+            (t3 - t2) * length * tangent[k + 1];
+      }
     }
   }
+
+  // Soft edges: the old curve bends towards the first and the last point
+  // over about 70 ms inside their notes, instead of jumping to them.
+  constexpr int blend = 6;
+  const auto bendTowards = [&](const Anchor& anchor, int direction) {
+    const Note* note = noteAtFrame(anchor.frame);
+    if (!note)
+      return;
+    for (int step = 1; step <= blend; ++step)
+    {
+      const int frame = anchor.frame + direction * step;
+      if (frame < note->getStartFrame() || frame >= note->getEndFrame() || frame < 0 ||
+          frame >= size)
+        break;
+      const float t = 1.0f - static_cast<float>(step) / static_cast<float>(blend + 1);
+      const float weight = t * t * (3.0f - 2.0f * t);
+      auto& value = previewMidiCurve[static_cast<size_t>(frame)];
+      value = juce::jmap(weight, originalMidiCurve[static_cast<size_t>(frame)], anchor.midi);
+    }
+  };
+  bendTowards(anchors.front(), -1);
+  bendTowards(anchors.back(), 1);
 
   updateAffectedNotePositions();
 }
@@ -444,14 +538,15 @@ void PitchDrawingHandler::updateAffectedNotePositions()
     const int start = std::max(0, note.getStartFrame());
     const int end = std::min(note.getEndFrame(),
                              static_cast<int>(previewMidiCurve.size()));
+    const auto knots = NoteTimeMap::knots(note);
     double sum = 0.0;
     int count = 0;
     for (int frame = start; frame < end; ++frame)
     {
-      const bool voiced =
-          audioData.voicedMask.empty() ||
-          (frame < static_cast<int>(audioData.voicedMask.size()) &&
-           audioData.voicedMask[static_cast<size_t>(frame)]);
+      const auto source = static_cast<size_t>(std::max(0L, std::lround(
+          NoteTimeMap::sourceFrameFor(knots, frame))));
+      const bool voiced = audioData.voicedMask.empty() ||
+                          (source < audioData.voicedMask.size() && audioData.voicedMask[source]);
       if (!voiced || !std::isfinite(previewMidiCurve[static_cast<size_t>(frame)]))
         continue;
       sum += previewMidiCurve[static_cast<size_t>(frame)];
@@ -488,6 +583,7 @@ void PitchDrawingHandler::applyPreviewToProject()
     // for the baked preview contour.
     note.setTiltLeft(0.0f);
     note.setTiltRight(0.0f);
+    note.resetEdgePitch();
     note.setVibrato(1.0f);
     note.setPitchDrift(1.0f);
     note.setSmoothLeftFrames(0);
@@ -516,7 +612,7 @@ void PitchDrawingHandler::applyPreviewToProject()
             previewMidiCurve[static_cast<size_t>(frame)] -
             audioData.basePitch[static_cast<size_t>(frame)];
     }
-    note->setBakedDeltaPitch(std::move(bakedDelta));
+    note->setBakedDeltaPitch(NoteTimeMap::storedContour(*note, std::move(bakedDelta)));
     note->markDirty();
     note->markSynthDirty();
     dirtyStart = std::min(dirtyStart, note->getStartFrame());
@@ -524,13 +620,13 @@ void PitchDrawingHandler::applyPreviewToProject()
   }
 
   PitchCurveProcessor::rebuildBaseFromNotes(project);
+  // Shrinking the stroke restores notes that were in the previous render.
+  // Include them once so the waveform follows the restored contours too.
+  if (previewDirtyStart >= 0)
+    project.markNoteEditDirtyRange(previewDirtyStart, previewDirtyEnd);
   project.markNoteEditDirtyRange(dirtyStart, dirtyEnd);
-  previewDirtyStart = previewDirtyStart < 0
-                          ? dirtyStart
-                          : std::min(previewDirtyStart, dirtyStart);
-  previewDirtyEnd = previewDirtyEnd < 0
-                        ? dirtyEnd
-                        : std::max(previewDirtyEnd, dirtyEnd);
+  previewDirtyStart = dirtyStart;
+  previewDirtyEnd = dirtyEnd;
   owner_.invalidateBasePitchCache();
   if (owner_.onPitchEdited)
     owner_.onPitchEdited();
@@ -548,9 +644,9 @@ void PitchDrawingHandler::restoreOriginalNoteStates(bool requestRender)
     if (!state.note)
       continue;
     state.params.applyToNote(*state.note);
+    state.note->setLastNonMacroMidiNote(state.lastNonMacroMidiNote);
     state.note->setBakedDeltaPitch(state.bakedDeltaPitch);
-    if (requestRender && previewDirtyStart >= 0 &&
-        state.note->getStartFrame() < previewDirtyEnd &&
+    if (previewDirtyStart >= 0 && state.note->getStartFrame() < previewDirtyEnd &&
         state.note->getEndFrame() > previewDirtyStart)
     {
       state.note->markDirty();

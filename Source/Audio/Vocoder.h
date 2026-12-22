@@ -59,7 +59,8 @@ public:
    * @return Synthesized waveform, or empty vector on failure
    */
   std::vector<float> infer(const std::vector<std::vector<float>> &mel,
-                           const std::vector<float> &f0);
+                           const std::vector<float> &f0,
+                           const std::atomic<bool> *cancelFlag = nullptr);
 
   /**
    * Synthesize with pitch shift.
@@ -81,7 +82,8 @@ public:
   void inferAsync(std::vector<std::vector<float>> mel,
                   std::vector<float> f0,
                   std::function<void(std::vector<float>)> callback,
-                  std::shared_ptr<std::atomic<bool>> cancelFlag = nullptr);
+                  std::shared_ptr<std::atomic<bool>> cancelFlag = nullptr,
+                  std::vector<juce::Range<int>> frameRanges = {});
 
   // Model parameters
   int getSampleRate() const { return sampleRate; }
@@ -91,12 +93,13 @@ public:
 
   // Device settings
   void setExecutionDevice(const juce::String &device);
-  juce::String getExecutionDevice() const { return executionDevice; }
+  juce::String getExecutionDevice() const;
   void setExecutionDeviceId(int deviceId);
-  int getExecutionDeviceId() const { return executionDeviceId; }
+  int getExecutionDeviceId() const;
 
   // Reload model with new settings (call after changing device)
   bool reloadModel();
+  void setExecutionConfigAsync(const juce::String &device, int deviceId);
 
 private:
   struct AsyncTask
@@ -105,10 +108,11 @@ private:
     std::vector<float> f0;
     std::function<void(std::vector<float>)> callback;
     std::shared_ptr<std::atomic<bool>> cancelFlag;
+    std::vector<juce::Range<int>> frameRanges;
   };
 
   std::atomic<bool> loaded{false}; // read by renders while a load may run in the background
-  std::mutex loadMutex;             // one load at a time
+  mutable std::mutex deviceMutex;
   int sampleRate = 44100;
   int hopSize = 512;
   int numMels = 128;
@@ -133,20 +137,32 @@ private:
 
   // Thread safety for async operations
   std::atomic<bool> isShuttingDown{false};
-  std::atomic<int> activeAsyncTasks{0};
   std::mutex asyncMutex;
   std::condition_variable asyncCondition;
   std::thread asyncWorker;
   std::deque<AsyncTask> asyncQueue;
+  bool reloadPending = false;
 
   // Mutex to protect ONNX session access during inference
   mutable std::mutex inferenceMutex;
 
   void log(const std::string &message);
+  void startWorkerLocked();
+  void runWorker();
+  bool loadModelLocked(const juce::File &modelPath, bool forceReload = false);
+  bool inferenceCancelled(const std::atomic<bool> *cancelFlag) const;
+  std::vector<float> inferTask(const AsyncTask &task);
+  std::vector<float> inferRange(const std::vector<std::vector<float>> &mel,
+                                const std::vector<float> &f0,
+                                size_t firstFrame, size_t numFrames,
+                                const std::atomic<bool> *cancelFlag);
+  std::pair<juce::String, int> getExecutionConfig() const;
 
 #ifdef HAVE_ONNXRUNTIME
-  std::unique_ptr<Ort::Env> onnxEnv;
-  std::unique_ptr<Ort::Session> onnxSession;
+  struct SharedSession;
+  std::shared_ptr<SharedSession> sharedSession;
+  std::shared_ptr<SharedSession> getSharedSession(
+      const juce::File &path, const juce::String &device, int deviceId);
   std::unique_ptr<Ort::IoBinding> ioBinding;
   std::unique_ptr<Ort::AllocatorWithDefaultOptions> allocator;
 
@@ -168,17 +184,19 @@ private:
   // Returns empty vector on failure.
   std::vector<float> inferChunkLocked(const std::vector<std::vector<float>> &mel,
                                       const std::vector<float> &f0,
-                                      size_t numFrames);
+                                      size_t firstFrame, size_t numFrames,
+                                      const std::atomic<bool> *cancelFlag);
 
   // Create session options based on current settings
-  Ort::SessionOptions createSessionOptions();
+  Ort::SessionOptions createSessionOptions(const juce::String &executionDevice,
+                                           int executionDeviceId);
 #endif
 
 #if __APPLE__
   std::vector<float>
   inferCoreMLChunkLocked(const std::vector<std::vector<float>> &mel,
                          const std::vector<float> &f0,
-                         size_t numFrames);
+                         size_t firstFrame, size_t numFrames);
 #endif
 
   juce::File resolvePreferredModelFile(const juce::File &requestedModelPath) const;

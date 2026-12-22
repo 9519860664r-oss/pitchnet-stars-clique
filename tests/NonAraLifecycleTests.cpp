@@ -1,7 +1,12 @@
 #include "../Source/Audio/RealtimePitchProcessor.h"
 #include "../Source/Plugin/NonAraCaptureController.h"
+#include "../Source/Plugin/PluginRenderState.h"
+#include "../Source/Plugin/PendingRenderArchive.h"
+#include "../Source/Utils/Constants.h"
+#include "../Source/Utils/AudioResampler.h"
 #include "TestAssert.h"
 #include <cmath>
+#include <cstdint>
 #include <iostream>
 
 namespace {
@@ -97,6 +102,59 @@ void capturePreservesTimelineAndWaitsForStop() {
   CHECK(capture.getHoldReason() == NonAraCaptureController::HoldReason::None);
 }
 
+void captureKeepsUnwrittenChunksSilentAcrossTakes() {
+  NonAraCaptureController capture;
+  capture.prepare(48000.0, 2, 1);
+  capture.setMinCaptureSeconds(0.0);
+
+  juce::AudioBuffer<float> previous(2, 24000);
+  for (int channel = 0; channel < previous.getNumChannels(); ++channel)
+    for (int sample = 0; sample < previous.getNumSamples(); ++sample)
+      previous.setSample(channel, sample, 0.9f);
+  capture.resetToWaiting();
+  capture.processBlock(previous, true, 100);
+  capture.stop();
+  CHECK(capture.copyCapturedAudio(24000).getNumSamples() == 0);
+
+  juce::AudioBuffer<float> input(1, 128);
+  for (int sample = 0; sample < input.getNumSamples(); ++sample)
+    input.setSample(0, sample, 0.25f);
+  capture.resetToWaiting();
+  capture.processBlock(input, true, 100);
+  capture.processBlock(input, true, 20100);
+
+  const auto preview = capture.copyCapturedAudioRange(64, 20064);
+  CHECK(preview.getNumSamples() == 20064);
+  CHECK(preview.getSample(0, 63) == 0.25f);
+  CHECK(preview.getMagnitude(0, 64, 19872) == 0.0f);
+  CHECK(preview.getSample(0, 19936) == 0.25f);
+  CHECK(preview.getMagnitude(1, 0, preview.getNumSamples()) == 0.0f);
+
+  capture.processBlock(input, false);
+  NonAraCaptureController::FinalizeResult result;
+  CHECK(capture.finalizeCapture(48000.0, result));
+  const auto recorded = capture.takeCapturedAudio();
+  CHECK(recorded.getNumSamples() == 20128);
+  const auto left = reinterpret_cast<std::uintptr_t>(recorded.getReadPointer(0));
+  const auto right = reinterpret_cast<std::uintptr_t>(recorded.getReadPointer(1));
+  CHECK(right - left < (20128 + 16) * sizeof(float));
+  CHECK(recorded.getMagnitude(0, 128, 19872) == 0.0f);
+  CHECK(recorded.getSample(0, 20127) == 0.25f);
+  CHECK(recorded.getMagnitude(1, 0, recorded.getNumSamples()) == 0.0f);
+  CHECK(capture.getState() == NonAraCaptureController::State::Idle);
+  CHECK(capture.copyCapturedAudio(20128).getNumSamples() == 0);
+  CHECK(capture.takeCapturedAudio().getNumSamples() == 0);
+  capture.resetToWaiting();
+  input.clear();
+  capture.processBlock(input, true, 100);
+  CHECK(recorded.getSample(0, 0) == 0.25f);
+  NonAraCaptureController::FinalizeResult nextResult;
+  CHECK(capture.finalizeCapture(48000.0, nextResult));
+  CHECK(nextResult.takeId != result.takeId);
+  CHECK(capture.takeCapturedAudio(result.takeId).getNumSamples() == 0);
+  CHECK(capture.takeCapturedAudio(nextResult.takeId).getNumSamples() == 128);
+}
+
 void captureFinalizesWhenHostNeverSendsStoppedBlock() {
   // Adobe Audition deactivates the plug-in when the transport stops, so no
   // hostIsPlaying=false block ever arrives; releaseResources() finalizes.
@@ -117,6 +175,41 @@ void captureFinalizesWhenHostNeverSendsStoppedBlock() {
   CHECK(!capture.finalizeCapture(1000.0, second));
   capture.onAnalysisDispatched();
   CHECK(capture.getState() == NonAraCaptureController::State::Idle);
+}
+
+void captureStartsAtTheActualTimelineOrigin() {
+  NonAraCaptureController capture;
+  capture.prepare(1000.0, 1, 1);
+  capture.setMinCaptureSeconds(0.0);
+  juce::AudioBuffer<float> input(1, 100);
+  for (int i = 0; i < 100; ++i)
+    input.setSample(0, i, static_cast<float>(i) / 100.0f);
+
+  capture.resetToWaiting(11);
+  capture.processBlock(input, true, -100);
+  CHECK(capture.getCapturedSampleCount() == 0);
+  capture.processBlock(input, true, -50);
+  capture.processBlock(input, true, 50);
+  NonAraCaptureController::FinalizeResult result;
+  CHECK(capture.finalizeCapture(1000.0, result));
+  CHECK(result.startSample == 0 && result.numSamples == 150);
+  CHECK(capture.takeCapturedAudio().getSample(0, 0) == 0.5f);
+
+  capture.resetToWaiting();
+  capture.processBlock(input, true, 0);
+  capture.processBlock(input, true, 0);
+  CHECK(!capture.shouldFinalize());
+  input.clear();
+  capture.processBlock(input, true, 0);
+  input.setSample(0, 0, 0.75f);
+  capture.processBlock(input, true, 100);
+  capture.processBlock(input, true, 0); // A real loop after playback advanced.
+  CHECK(capture.shouldFinalize());
+  CHECK(capture.finalizeCapture(1000.0, result));
+  CHECK(result.startSample == 0 && result.numSamples == 200);
+  const auto take = capture.takeCapturedAudio();
+  CHECK(take.getMagnitude(0, 100) == 0.0f);
+  CHECK(take.getSample(0, 100) == 0.75f);
 }
 
 void playbackHonorsSmallHostSeeks() {
@@ -140,7 +233,7 @@ void playbackHonorsSmallHostSeeks() {
   CHECK(processor.processBlock(input, output, &position));
   CHECK(std::abs(output.getSample(0, 0) - 0.132f) < 0.00001f);
   position.setTimeInSamples(228); // forward seek smaller than a block
-  CHECK(processor.processBlock(input, output, &position));
+  CHECK(processor.processBlock(output, output, &position));
   CHECK(std::abs(output.getSample(0, 0) - 0.228f) < 0.00001f);
 }
 
@@ -163,6 +256,53 @@ void expectPlayback(RealtimePitchProcessor &processor, int sample, float value) 
   CHECK(processor.processBlock(input, output, &position));
   for (int i = 0; i < 64; ++i)
     CHECK(std::abs(output.getSample(0, i) - value) < 0.001f);
+}
+
+void cacheOwnsThePublishedProject()
+{
+  auto snapshot = std::make_shared<Project>(makeConstantProject(0.375f));
+  std::weak_ptr<const Project> lifetime = snapshot;
+  RealtimePitchProcessor processor;
+  processor.prepareToPlay(44100.0, 64);
+  processor.setProjectSnapshot(snapshot);
+  snapshot.reset();
+  CHECK(!lifetime.expired());
+  expectPlayback(processor, 128, 0.375f);
+
+  processor.prepareToPlay(48000.0, 64);
+  processor.waitForPendingUpdate();
+  expectPlayback(processor, 46000, 0.375f);
+
+  processor.setProject(nullptr);
+  CHECK(lifetime.expired());
+  CHECK(!processor.isReady());
+}
+
+void playbackPublishesReplacementRangesWithAudio() {
+  RealtimePitchProcessor processor;
+  processor.prepareToPlay(48000.0, 64);
+  auto first = std::make_shared<Project>(makeConstantProject(0.25f));
+  first->getAudioData().waveform.setSize(1, 200000, true, true);
+  const ReplaceRanges::List firstRanges{{0.0, 0.5}};
+  first->setReplaceRanges(firstRanges);
+  processor.setProjectSnapshot(first);
+  processor.waitForPendingUpdate();
+
+  juce::AudioBuffer<float> block(1, 64);
+  juce::AudioPlayHead::PositionInfo pos;
+  pos.setTimeInSamples(256);
+  std::shared_ptr<const ReplaceRanges::List> ranges;
+  CHECK(processor.processBlock(block, block, &pos, &ranges));
+  CHECK(ranges != nullptr && *ranges == firstRanges);
+
+  auto second = std::make_shared<Project>(*first);
+  const ReplaceRanges::List secondRanges{{0.1, 0.75}};
+  second->setReplaceRanges(secondRanges);
+  processor.setProjectSnapshot(second); // The waveform itself did not change.
+  processor.waitForPendingUpdate();
+  CHECK(processor.processBlock(block, block, &pos, &ranges));
+  CHECK(ranges != nullptr && *ranges == secondRanges);
+  CHECK(std::abs(block.getSample(0, 0) - 0.25f) < 0.001f);
 }
 
 void lifecycleCompletesPendingCacheAndDropsDetachedAudio() {
@@ -204,6 +344,33 @@ void lifecycleCompletesPendingCacheAndDropsDetachedAudio() {
   processor.setProject(&empty);
   CHECK(!processor.isReady());
 }
+
+void localizedResamplingMatchesFullConversion() {
+  constexpr int samples = 432000;
+  juce::AudioBuffer<float> original(2, samples);
+  juce::Random random(1942);
+  for (int ch = 0; ch < original.getNumChannels(); ++ch)
+    for (int i = 0; i < samples; ++i)
+      original.setSample(ch, i, random.nextFloat() - 0.5f);
+
+  for (const auto rates : {std::pair{44100, 48000}, std::pair{48000, 44100},
+                           std::pair{96000, 44100}}) {
+    const auto [sourceRate, targetRate] = rates;
+    const auto cache = AudioResampler::resample(original, sourceRate, targetRate);
+    CHECK(!AudioResampler::updateResampled(original, original, cache, sourceRate, targetRate));
+    for (const int edit : {3, 171261, samples - 79}) {
+      juce::AudioBuffer<float> changed(original);
+      changed.clear(1, edit, 60);
+      auto localized = AudioResampler::updateResampled(changed, original, cache,
+                                                       sourceRate, targetRate);
+      const auto expected = AudioResampler::resample(changed, sourceRate, targetRate);
+      CHECK(localized && localized->getNumSamples() == expected.getNumSamples());
+      for (int ch = 0; ch < 2; ++ch)
+        for (int i = 0; i < expected.getNumSamples(); ++i)
+          CHECK(std::abs(localized->getSample(ch, i) - expected.getSample(ch, i)) < 0.000001f);
+    }
+  }
+}
 } // namespace
 
 
@@ -233,12 +400,249 @@ void punchOutKeepsTheTake() {
   CHECK(capture.getCapturedSampleCount() == 100);
 }
 
+void replacingCaptureKeepsItsTokenThroughFinalization() {
+  NonAraCaptureController capture;
+  capture.prepare(1000.0, 1, 1);
+  juce::AudioBuffer<float> input(1, 500);
+  input.clear();
+
+  capture.resetToWaiting(17);
+  capture.processBlock(input, true, 3000);
+  NonAraCaptureController::FinalizeResult result;
+  CHECK(capture.finalizeCapture(1000.0, result));
+  CHECK(result.replacementToken == 17);
+  NonAraCaptureController::FinalizeResult claimed;
+  CHECK(capture.takeCapturedAudio(std::nullopt, &claimed).getNumSamples() == 500);
+  CHECK(claimed.replacementToken == 17);
+  CHECK(claimed.startSample == 3000);
+  CHECK(claimed.sampleRate == 1000.0);
+  CHECK(capture.takeCapturedAudio(result.takeId).getNumSamples() == 0);
+
+  capture.resetToWaiting(18);
+  input.setSize(1, 100);
+  input.clear();
+  capture.processBlock(input, true, 4000);
+  NonAraCaptureController::FinalizeResult tooShort;
+  CHECK(!capture.finalizeCapture(1000.0, tooShort));
+  CHECK(tooShort.replacementToken == 18);
+  CHECK(capture.getState() == NonAraCaptureController::State::Idle);
+
+  capture.resetToWaiting(19);
+  capture.stop();
+  capture.resetToWaiting();
+  input.setSize(1, 500);
+  input.clear();
+  capture.processBlock(input, true);
+  CHECK(capture.finalizeCapture(1000.0, result));
+  CHECK(result.replacementToken == 0);
+}
+
+void replacingCaptureRejectsAnUnknownPositionOrForwardSeek() {
+  NonAraCaptureController capture;
+  capture.prepare(1000.0, 1, 2);
+  juce::AudioBuffer<float> input(1, 600);
+  input.clear();
+
+  capture.resetToWaiting(21);
+  capture.processBlock(input, true);
+  CHECK(capture.shouldFinalize());
+  NonAraCaptureController::FinalizeResult result;
+  CHECK(!capture.finalizeCapture(1000.0, result));
+  CHECK(result.replacementToken == 21);
+
+  capture.resetToWaiting(22);
+  capture.processBlock(input, true, 3000);
+  capture.processBlock(input, true, 5000);
+  CHECK(capture.shouldFinalize());
+  CHECK(!capture.finalizeCapture(1000.0, result));
+  CHECK(result.replacementToken == 22);
+
+  capture.resetToWaiting(23);
+  capture.processBlock(input, true, 3000);
+  capture.processBlock(input, true, 3000); // A DAW loop closes the contiguous take.
+  CHECK(capture.shouldFinalize());
+  CHECK(capture.finalizeCapture(1000.0, result));
+  CHECK(result.startSample == 3000);
+  CHECK(result.numSamples == 600);
+  capture.onAnalysisDispatched();
+
+  capture.prepare(1000.0, 1, 1);
+  capture.resetToWaiting(24);
+  capture.processBlock(input, true, 3000);
+  capture.processBlock(input, true, 3600); // A truncated take must not replace the old one.
+  CHECK(capture.shouldFinalize());
+  CHECK(!capture.finalizeCapture(1000.0, result));
+  CHECK(result.replacementToken == 24);
+  CHECK(result.numSamples == 0);
+}
+
+static void headlessCopyRequiresTheSamePublishedTake() {
+  auto source = std::make_shared<Project>();
+  auto &audio = source->getAudioData();
+  audio.waveform.setSize(1, 64);
+  audio.waveform.clear();
+  audio.waveform.setSample(0, 10, 0.125f);
+  audio.originalWaveform = audio.waveform;
+  audio.melSpectrogram = {{0.25f}, {0.75f}};
+  audio.f0 = {220.0f, 230.0f};
+  audio.timelineOffsetSeconds = 1.25;
+  source->addNote(Note(0, 2, 57.0f));
+  HeadlessProjectCopy copy(source);
+  copy.copyAudio();
+  // A capture or a project load can finish while the copy is in flight.
+  CHECK(!copy.takeFor(std::make_shared<Project>(*source)));
+  source->setReplaceRanges({{1.0, 2.0}});
+  auto backend = copy.takeFor(source);
+  CHECK(backend && !copy.takeFor(source));
+  CHECK(backend->getReplaceRanges() == source->getReplaceRanges());
+  CHECK(backend->getAudioData().melSpectrogram == audio.melSpectrogram);
+  CHECK(backend->getAudioData().f0 == audio.f0);
+  CHECK(backend->getAudioData().timelineOffsetSeconds == 1.25);
+  CHECK(backend->getAudioData().originalWaveform.getSample(0, 10) == 0.125f);
+  CHECK(backend->getNotes().front().getMidiNote() == 57.0f);
+  backend->getAudioData().waveform.setSample(0, 10, 0.75f);
+  CHECK(audio.waveform.getSample(0, 10) == 0.125f);
+}
+
+static void saveBeforeRenderKeepsTheLatestEditAndItsDirtyRange() {
+  constexpr int frames = 48;
+  auto source = std::make_shared<Project>();
+  source->setMacroParameters(std::make_shared<MacroParameters>());
+  source->setReplaceRanges({{0.0, 0.5}});
+  auto &audio = source->getAudioData();
+  audio.sampleRate = SAMPLE_RATE;
+  audio.waveform.setSize(1, frames * HOP_SIZE);
+  audio.waveform.clear();
+  audio.waveform.setSample(0, 100, 0.75f);
+  audio.originalWaveform = audio.waveform;
+  audio.originalWaveform.setSample(0, 100, 0.5f);
+  audio.f0.assign(frames, 220.0f);
+  audio.rawF0 = audio.cleanedF0 = audio.denseF0 = audio.baseF0 = audio.f0;
+  audio.basePitch.assign(frames, 57.0f);
+  audio.deltaPitch.assign(frames, 0.0f);
+  audio.voicedMask.assign(frames, true);
+  audio.vadMask.assign(frames, true);
+  source->addNote(Note(2, 10, 57.0f));
+
+  Project editor(*source);
+  auto &note = editor.getNotes().front();
+  note.setRenderedEdit(true);
+  note.setRenderedFrames(1, 9);
+  note.setPitchOffset(2.0f);
+  note.setDirty(true);
+  note.setSynthDirty(true);
+  editor.setF0DirtyRange(1, 12);
+  editor.getAudioData().deltaPitch[4] = 0.5f;
+  PluginRenderState renders;
+  auto waiting = renders.begin(editor, 3, {}, true, source);
+  // A range edit while waiting for the lead must survive the transition
+  // to synthesis, without replacing the request that owns the dirty flags.
+  const std::vector<std::pair<double, double>> ranges{{0.125, 0.25}, {0.375, 0.5}};
+  source->setReplaceRanges(ranges);
+  const PendingRenderArchive::Metadata rangeUpdate(waiting, source);
+  auto render = renders.begin(editor, 3, {}, false, source, waiting);
+  CHECK(!renders.finish(waiting));
+  CHECK(PendingRenderArchive::editFor(render, source) == waiting->edit);
+  CHECK(!PendingRenderArchive::editFor(render, std::make_shared<Project>(*source)));
+  const auto ranged = PendingRenderArchive::editFor(render, source, rangeUpdate);
+  CHECK(ranged && ranged->getReplaceRanges() == ranges);
+  CHECK(waiting->edit->getReplaceRanges() != ranges);
+
+  // A shared-key refresh publishes a second revision during the same job.
+  // A save that pinned either revision cannot read later live changes.
+  source->setPitchReferenceHz(442);
+  source->setProjectKey(7, ScaleMode::Minor);
+  const PendingRenderArchive::Metadata keyUpdate(render, source);
+  source->setPitchReferenceHz(435);
+  source->setProjectKey(3, ScaleMode::Major);
+  source->setReplaceRanges({});
+  const PendingRenderArchive::Metadata clearedUpdate(render, source);
+  const auto cleared = PendingRenderArchive::editFor(render, source, clearedUpdate);
+  CHECK(cleared && cleared->getReplaceRanges().empty());
+  const auto edit = PendingRenderArchive::editFor(render, source, keyUpdate);
+  CHECK(edit && edit->getReplaceRanges() == ranges);
+  CHECK(edit->getPitchReferenceHz() == 442 && edit->getProjectKeyRoot() == 7);
+  CHECK(PendingRenderArchive::editFor(render, source, rangeUpdate)->getPitchReferenceHz() == 440);
+  CHECK(renders.current() == render);
+  // The renderer may already have overwritten its own samples and cleared
+  // the flags by the time the host asks for a save.
+  editor.getAudioData().waveform.clear();
+  editor.clearAllDirty();
+  editor.getAudioData().deltaPitch[4] = 1.0f;
+  note.setPitchOffset(3.0f);
+
+  juce::MemoryOutputStream out;
+  const auto metadata = juce::JSON::toString(ProjectSerializer::toJson(*edit, false, false), false);
+  CHECK(ProjectSerializer::toBinaryArchive(*edit, out,
+      ProjectSerializer::BinaryArchiveMode::selfContained, metadata, &audio));
+  const auto archiveBytes = out.getDataSize();
+  CHECK(PendingRenderArchive::write(out, *edit));
+  Project loaded;
+  loaded.setMacroParameters(std::make_shared<MacroParameters>());
+  CHECK(ProjectSerializer::fromBinaryArchive(loaded, out.getData(), archiveBytes));
+  CHECK(loaded.getReplaceRanges() == ranges);
+  CHECK(loaded.getPitchReferenceHz() == 442 && loaded.getProjectKeyRoot() == 7);
+  CHECK(loaded.getProjectKeyMode() == ScaleMode::Minor);
+  CHECK(loaded.getAudioData().waveform.getSample(0, 100) == 0.75f);
+  CHECK(loaded.getAudioData().originalWaveform.getSample(0, 100) == 0.5f);
+  CHECK(loaded.getAudioData().deltaPitch[4] == 0.5f);
+  CHECK(loaded.getNotes().front().getPitchOffset() == 2.0f);
+  const auto *tail = static_cast<const char *>(out.getData()) + archiveBytes;
+  const auto bytes = out.getDataSize() - archiveBytes;
+  CHECK(!PendingRenderArchive::restore(nullptr, 0, loaded)); // Older archive.
+  CHECK(!PendingRenderArchive::restore(tail, bytes - 1, loaded));
+  auto malformed = juce::MemoryBlock(tail, bytes);
+  auto *data = static_cast<char *>(malformed.getData());
+  data[4] = 2; // Unknown version.
+  CHECK(!PendingRenderArchive::restore(data, bytes, loaded));
+  data[4] = 1;
+  data[PendingRenderArchive::headerBytes] = 4; // Unknown flag.
+  CHECK(!PendingRenderArchive::restore(data, bytes, loaded));
+  CHECK(!loaded.hasF0DirtyRange() && !loaded.hasDirtyNotes());
+  CHECK(PendingRenderArchive::restore(tail, bytes, loaded));
+  CHECK(loaded.getF0DirtyRange() == std::make_pair(1, 12));
+  CHECK(loaded.getNotes().front().isDirty() && loaded.getNotes().front().isSynthDirty());
+  CHECK(loaded.getNotes().front().getRenderedStartFrame() == 1);
+  CHECK(loaded.getNotes().front().getRenderedEndFrame() == 9);
+  auto outside = loaded.makeLightCopy(false, false);
+  outside->getNotes().front().setRenderedFrames(-3, 9999);
+  juce::MemoryOutputStream bounded;
+  CHECK(PendingRenderArchive::write(bounded, *outside));
+  CHECK(PendingRenderArchive::restore(bounded.getData(), bounded.getDataSize(), *outside));
+  CHECK(outside->getNotes().front().getRenderedStartFrame() == 0);
+  CHECK(outside->getNotes().front().getRenderedEndFrame() ==
+        static_cast<int>(outside->getAudioData().f0.size()));
+  CHECK(renders.finish(render));
+  CHECK(!PendingRenderArchive::editFor(renders.current(), source));
+
+  // A second host load must cancel the queued recovery before the old
+  // delivery can run, even when a backend address happens to be reused.
+  auto recovery = renders.begin(loaded, 0, {}, false, source);
+  renders.clear();
+  loaded.setReplaceRanges({});
+  loaded.setPitchReferenceHz(435);
+  auto replacement = renders.begin(loaded, 0, {}, false, source);
+  CHECK(!renders.finish(recovery) && renders.current() == replacement);
+  const auto latest = PendingRenderArchive::editFor(replacement, source, keyUpdate);
+  CHECK(latest && latest == replacement->edit && latest->getReplaceRanges().empty());
+  CHECK(latest->getPitchReferenceHz() == 435);
+}
+
 int main() {
+  saveBeforeRenderKeepsTheLatestEditAndItsDirtyRange();
+  headlessCopyRequiresTheSamePublishedTake();
   captureStorageIsAllocatedOnlyWhenArmed();
   capturePreservesTimelineAndWaitsForStop();
+  captureKeepsUnwrittenChunksSilentAcrossTakes();
   captureFinalizesWhenHostNeverSendsStoppedBlock();
+  captureStartsAtTheActualTimelineOrigin();
   playbackHonorsSmallHostSeeks();
+  cacheOwnsThePublishedProject();
+  playbackPublishesReplacementRangesWithAudio();
   lifecycleCompletesPendingCacheAndDropsDetachedAudio();
+  localizedResamplingMatchesFullConversion();
   punchOutKeepsTheTake();
+  replacingCaptureKeepsItsTokenThroughFinalization();
+  replacingCaptureRejectsAnUnknownPositionOrForwardSeek();
   std::cout << "Non-ARA lifecycle tests passed\n";
 }

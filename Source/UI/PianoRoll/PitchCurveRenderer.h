@@ -49,6 +49,7 @@ public:
   void draw(juce::Graphics &g, const Params &params);
 
   void beginMacroPreview(const std::vector<Note*>& notes);
+  void setMacroPreviewSource(const Note* display, const Note* source);
   void endMacroPreview() { macroPreview.clear(); macroNotes.clear(); }
 
   // Public to allow external invalidation (State handlers, undo operations).
@@ -69,6 +70,8 @@ private:
     std::vector<float> driftResponse;
     float displayMidi;
     float displayDrift;
+    const Note* source;
+    std::vector<float> originalDelta, displayCorrection;
   };
   std::unordered_map<const Note*, MacroPreview> macroPreview;
   std::vector<const Note*> macroNotes;

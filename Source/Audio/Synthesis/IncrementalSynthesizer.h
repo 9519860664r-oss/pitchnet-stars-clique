@@ -14,8 +14,8 @@
 /**
  * Voiced-Only Blend synthesizer.
  * Resynthesizes dirty regions using the selected engine, then blends:
- *   voiced frames  → synthesized audio
- *   unvoiced frames → original audio (preserves breathing)
+ *   voiced frames  в†’ synthesized audio
+ *   unvoiced frames в†’ original audio (preserves breathing)
  *
  * Two engines produce that synthesized audio. Vocoder regenerates the region
  * from its mel spectrogram; PsolaSynthesizer transforms the original waveform
@@ -36,9 +36,13 @@ public:
   SynthesisEngineType getSynthesisEngine() const { return synthesisEngine; }
 
   void synthesizeRegion(ProgressCallback onProgress,
-                        CompleteCallback onComplete);
+                        CompleteCallback onComplete,
+                        std::shared_ptr<PitchDrawSplices> splices = {});
 
+  // Test-only synchronization point, set on the message thread before submitting a job.
+  void setBeforePublishForTesting(std::function<void()> f) { lifetime->beforePublish = std::move(f); }
   void cancel();
+  void waitForProjectRelease();
   bool isSynthesizing() const { return isBusy.load(); }
 
 private:
@@ -71,6 +75,13 @@ private:
   std::atomic<uint64_t> jobId{0};
   std::atomic<bool> isBusy{false};
 
+  struct Lifetime {
+    std::mutex mutex;
+    std::mutex publicationGate;
+    std::function<void()> beforePublish;
+    bool alive = true;
+  };
+  std::shared_ptr<Lifetime> lifetime = std::make_shared<Lifetime>();
   std::thread applyThread;
 
   JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(IncrementalSynthesizer)

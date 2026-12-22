@@ -2,10 +2,12 @@
 
 #include "../JuceHeader.h"
 #include "../Models/Project.h"
+#include "../Utils/ReplaceRanges.h"
 #include <atomic>
 #include <cstdint>
 #include <memory>
 #include <thread>
+#include <vector>
 
 /**
  * Real-time playback of the edited waveform.
@@ -22,6 +24,8 @@ public:
     ~RealtimePitchProcessor();
 
     void setProject(Project* proj);
+    void setProjectSnapshot(std::shared_ptr<const Project> snapshot);
+    void detachProject(Project* proj);
     void prepareToPlay(double sampleRate, int samplesPerBlock);
 
     /**
@@ -30,7 +34,8 @@ public:
      */
     bool processBlock(juce::AudioBuffer<float>& input,
                       juce::AudioBuffer<float>& output,
-                      const juce::AudioPlayHead::PositionInfo* positionInfo);
+                      const juce::AudioPlayHead::PositionInfo* positionInfo,
+                      std::shared_ptr<const ReplaceRanges::List>* playedRanges = nullptr);
 
     /**
      * Trigger re-computation (call when project data changes)
@@ -41,7 +46,7 @@ public:
     // Complete pending SRC before the host can start an offline render.
     void waitForPendingUpdate();
 
-    bool isReady() const { return ready.load(); }
+    bool isReady() const { return activeCache.load() != nullptr; }
     double getPosition() const { return position.load(); }
     void setPosition(double positionSeconds) { position.store(positionSeconds); }
 
@@ -49,9 +54,11 @@ private:
     /// Install a newly built cache. Keeps the outgoing buffer alive so
     /// processBlock() can ramp between the two instead of cutting.
     /// Caller must hold bufferLock.
-    void publishProcessedBuffer(juce::AudioBuffer<float>&& buffer);
+    void publishProcessedBuffer(std::shared_ptr<const juce::AudioBuffer<float>> buffer,
+                                ReplaceRanges::List ranges = {});
 
-    Project* project = nullptr;
+    const Project* project = nullptr;
+    std::shared_ptr<const Project> projectSnapshot;
     double sampleRate = 44100.0;
 
     // Length of the ramp between an outgoing and an incoming cache. A
@@ -60,10 +67,25 @@ private:
     // two unrelated signals at both edges.
     static constexpr int kBufferSwapFadeSamples = 512;
 
-    juce::AudioBuffer<float> processedBuffer;
-    juce::AudioBuffer<float> previousProcessedBuffer;
+    struct PlaybackCache {
+        std::shared_ptr<const juce::AudioBuffer<float>> current;
+        std::shared_ptr<const juce::AudioBuffer<float>> previous;
+        std::shared_ptr<const ReplaceRanges::List> ranges;
+        std::uint64_t revision = 0;
+    };
+
+    // Publishers own every cache. A reader enters before loading the pointer
+    // so retired caches can be reclaimed by the publisher, off the audio thread.
+    std::unique_ptr<PlaybackCache> publishedCache;
+    std::shared_ptr<const juce::AudioBuffer<float>> resampledSource;
+    int resampledSourceRate = 0;
+    int resampledTargetRate = 0;
+    std::vector<std::unique_ptr<PlaybackCache>> retiredCaches;
+    std::atomic<const PlaybackCache *> activeCache{nullptr};
+    std::atomic<unsigned> cacheReaders{0};
+    std::uint64_t nextCacheRevision = 0;
+    std::uint64_t playingCacheRevision = 0;
     int swapFadeRemaining = 0;
-    std::atomic<bool> ready{false};
     std::atomic<std::uint64_t> invalidateGeneration{0};
     std::atomic<double> position{0.0};
 

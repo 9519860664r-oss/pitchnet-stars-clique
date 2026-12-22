@@ -108,6 +108,55 @@ void setNoteGradientFill(juce::Graphics &g,
   g.setGradientFill(gradient);
 }
 
+// A note's waveform outline around its centre line, starting at x = 0:
+// the envelope above and mirrored below, smoothed by Catmull-Rom where the
+// points are far enough apart for it to show.
+juce::Path buildWaveformOutline(const std::vector<float> &values, float width,
+                                float waveHeight)
+{
+  auto catmullRom = [](float t, float p0, float p1, float p2, float p3)
+  {
+    const float t2 = t * t, t3 = t2 * t;
+    return 0.5f * ((2.0f * p1) + (-p0 + p2) * t +
+                   (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3) * t2 +
+                   (-p0 + 3.0f * p1 - 3.0f * p2 + p3) * t3);
+  };
+  const size_t numPoints = values.size();
+  const float spacing = width / static_cast<float>(numPoints - 1);
+  // Finer than a pixel the smoothing adds points nobody can see.
+  const int curveSegments = spacing >= 3.0f ? 4 : spacing >= 1.5f ? 2 : 1;
+  const float half = waveHeight * 0.5f;
+  juce::Path path;
+  path.preallocateSpace(static_cast<int>(numPoints) * curveSegments * 6 + 16);
+  path.startNewSubPath(0.0f, -values[0] * half);
+  for (size_t i = 0; i + 1 < numPoints; ++i)
+  {
+    const float px1 = static_cast<float>(i) * spacing;
+    const float v0 = values[i > 0 ? i - 1 : i], v1 = values[i], v2 = values[i + 1],
+                v3 = values[i + 2 < numPoints ? i + 2 : i + 1];
+    for (int seg = 1; seg <= curveSegments; ++seg)
+    {
+      const float t = static_cast<float>(seg) / static_cast<float>(curveSegments);
+      path.lineTo(px1 + spacing * t, -catmullRom(t, v0, v1, v2, v3) * half);
+    }
+  }
+  path.lineTo(width, values[numPoints - 1] * half);
+  for (int i = static_cast<int>(numPoints) - 2; i >= 0; --i)
+  {
+    const size_t k = static_cast<size_t>(i);
+    const float px1 = static_cast<float>(i + 1) * spacing;
+    const float v0 = values[k + 2 < numPoints ? k + 2 : k + 1], v1 = values[k + 1],
+                v2 = values[k], v3 = values[k > 0 ? k - 1 : k];
+    for (int seg = 1; seg <= curveSegments; ++seg)
+    {
+      const float t = static_cast<float>(seg) / static_cast<float>(curveSegments);
+      path.lineTo(px1 - spacing * t, catmullRom(t, v0, v1, v2, v3) * half);
+    }
+  }
+  path.closeSubPath();
+  return path;
+}
+
 bool isContinuousSplitPair(const Note &left, const Note &right)
 {
   return left.getEndFrame() == right.getStartFrame() &&
@@ -138,10 +187,6 @@ void NoteRenderer::draw(juce::Graphics &g, Pass pass, bool splitModeActive,
   const double scrollX = coordMapper->getScrollX();
   const int pitchReferenceHz = project->getPitchReferenceHz();
 
-  // Pre-allocated scratch buffers to avoid per-note heap allocations
-  std::vector<float> waveValues;
-  waveValues.reserve(2048);
-
   const bool isMultiDragging = pitchEditor && pitchEditor->isDraggingMultiNotes();
   const bool isSingleDragging =
       selectHandler && selectHandler->isSingleNoteDragging();
@@ -153,17 +198,6 @@ void NoteRenderer::draw(juce::Graphics &g, Pass pass, bool splitModeActive,
       isMultiDragging ? &pitchEditor->getDraggedNotes() : nullptr;
   Note *hoveredMultiDragNote =
       isMultiDragging ? pitchEditor->getHoveredMultiDragNote() : nullptr;
-  int selectedNoteCount = 0;
-  for (const auto &note : project->getNotes())
-  {
-    if (!note.isRest() && note.isSelected())
-      ++selectedNoteCount;
-  }
-  const bool showSelectionStatus =
-      selectedNoteCount > 1 ||
-      (selectedNoteCount > 0 && boxSelector &&
-       (boxSelector->isSelecting() || boxSelector->wasLastSelectionFromBox()));
-
   const auto &audioData = project->getAudioData();
   const auto getSplitHoverLimits = [&](const Note &note)
   {
@@ -279,11 +313,21 @@ void NoteRenderer::draw(juce::Graphics &g, Pass pass, bool splitModeActive,
   const double visibleStartTime = scrollX / pixelsPerSecond;
   const double visibleEndTime = (scrollX + componentWidth) / pixelsPerSecond;
 
+  // Only notes inside the area being repainted are drawn: a playhead or
+  // hover repaint is a thin strip, and building every note's shape for it
+  // cost ~12 ms a frame.
+  const auto clip = g.getClipBounds();
+  // One renderer can draw several tracks in turn (the other tracks' layer),
+  // so the shapes are kept across projects; a shape is only reused when its
+  // audio and size match, so a recycled note address is harmless.
+  if (waveShapes.size() > 6000)
+    waveShapes.clear();
+
   for (auto &note : project->getNotes())
   {
     if (note.isRest())
       continue;
-    if (drawHoveredBody && &note != hoveredNote)
+    if ((drawHoveredBody || drawHoverShadow) && &note != hoveredNote)
       continue;
 
     // Viewport culling: skip notes outside visible area
@@ -303,6 +347,11 @@ void NoteRenderer::draw(juce::Graphics &g, Pass pass, bool splitModeActive,
         coordMapper->midiToY(note.getMidiNote()) + pixelsPerSemitone * 0.5f;
     const float pitchOffsetPixels = -note.getPitchOffset() * pixelsPerSemitone;
     const float y = baseGridCenterY + pitchOffsetPixels - h * 0.5f;
+    // The waveform reaches 1.5 note heights above and below the note.
+    if (!drawOverlays &&
+        !clip.toFloat().intersects(juce::Rectangle<float>(
+            x - 8.0f, y - h * 2.0f - 8.0f, renderedWidth + 16.0f, h * 5.0f + 16.0f)))
+      continue;
     const bool isPreviewPlaybackNote =
         previewPlaybackActive && note.getEndFrame() > previewStartFrame &&
         note.getStartFrame() < previewEndFrame;
@@ -311,14 +360,12 @@ void NoteRenderer::draw(juce::Graphics &g, Pass pass, bool splitModeActive,
 
     if (drawHoverShadow)
     {
-      if (&note != hoveredNote)
-        continue;
       if (isPreviewPlaybackNote)
         return;
 
       auto shadowBounds =
           getHighlightedShadowBounds(note, x, y, renderedWidth, w, h);
-      const float minimumHoverWidth = PitchToolHandles::buttonGroupWidth;
+      const float minimumHoverWidth = PitchToolHandles::minimumHoverWidth;
       if (shadowBounds.getWidth() < minimumHoverWidth)
       {
         const float centerX = x + renderedWidth * 0.5f;
@@ -378,7 +425,7 @@ void NoteRenderer::draw(juce::Graphics &g, Pass pass, bool splitModeActive,
           juce::PathStrokeType(1.2f).createDashedStroke(dashed, outline, dashes, 2);
           g.setColour(noteColours.centre.withAlpha(0.85f));
           g.fillPath(dashed);
-          if (showSelectionStatus && note.isSelected())
+          if (note.isSelected())
           {
             g.setColour(juce::Colours::white.withAlpha(0.72f));
             g.drawRoundedRectangle(juce::Rectangle<float>(x, y, renderedWidth, h).expanded(1.0f),
@@ -414,13 +461,35 @@ void NoteRenderer::draw(juce::Graphics &g, Pass pass, bool splitModeActive,
         const float waveHeight = h * 3.0f;
         const int pointCount =
             std::max(2, std::min(2048, static_cast<int>(std::ceil(w * 2.0f)) + 1));
-        waveValues = VisualWaveformEnvelope::build(
-            samples, totalSamples, startSample, endSample, pointCount, w,
-            audioData.sampleRate, pixelsPerSecond, true,
-            pitchToolController ? pitchToolController->getAmplitudePreviewGain(note) : 1.0f);
+        const float gain =
+            pitchToolController ? pitchToolController->getAmplitudePreviewGain(note) : 1.0f;
+        const float fingerprint = samples[startSample] + 3.0f * samples[(startSample + endSample) / 2] +
+                                  7.0f * samples[endSample - 1];
+        auto &shape = waveShapes[&note];
+        if (shape.fingerprint != fingerprint || shape.samples != samples || shape.totalSamples != totalSamples ||
+            shape.startSample != startSample || shape.endSample != endSample ||
+            shape.pointCount != pointCount || shape.width != w || shape.height != h ||
+            shape.gain != gain || shape.pixelsPerSecond != pixelsPerSecond)
+        {
+          shape.fingerprint = fingerprint;
+          shape.samples = samples;
+          shape.totalSamples = totalSamples;
+          shape.startSample = startSample;
+          shape.endSample = endSample;
+          shape.pointCount = pointCount;
+          shape.width = w;
+          shape.height = h;
+          shape.gain = gain;
+          shape.pixelsPerSecond = pixelsPerSecond;
+          shape.path.clear();
+          const auto waveValues = VisualWaveformEnvelope::build(
+              samples, totalSamples, startSample, endSample, pointCount, w,
+              audioData.sampleRate, pixelsPerSecond, true, gain);
+          if (waveValues.size() >= 2)
+            shape.path = buildWaveformOutline(waveValues, w, waveHeight);
+        }
 
-        const size_t numPoints = waveValues.size();
-        if (numPoints < 2)
+        if (shape.path.isEmpty())
         {
           if (isPreviewPlaybackNote)
             g.setColour(juce::Colours::white.withAlpha(0.20f));
@@ -453,86 +522,9 @@ void NoteRenderer::draw(juce::Graphics &g, Pass pass, bool splitModeActive,
         }
         else
         {
-          auto catmullRom = [](float t, float p0, float p1, float p2,
-                               float p3) -> float
-          {
-            const float t2 = t * t;
-            const float t3 = t2 * t;
-            return 0.5f * ((2.0f * p1) + (-p0 + p2) * t +
-                           (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3) * t2 +
-                           (-p0 + 3.0f * p1 - 3.0f * p2 + p3) * t3);
-          };
-
-          juce::Path waveformPath;
-
-          waveformPath.startNewSubPath(
-              x, centerY - waveValues[0] * waveHeight * 0.5f);
-
-          constexpr int curveSegments = 4;
-          for (size_t i = 0; i + 1 < numPoints; ++i)
-          {
-            const float px1 = (static_cast<float>(i) /
-                               static_cast<float>(numPoints - 1)) *
-                              w;
-            const float px2 = (static_cast<float>(i + 1) /
-                               static_cast<float>(numPoints - 1)) *
-                              w;
-
-            const size_t idx0 = (i > 0) ? i - 1 : i;
-            const size_t idx1 = i;
-            const size_t idx2 = i + 1;
-            const size_t idx3 = (i + 2 < numPoints) ? i + 2 : i + 1;
-
-            const float val0 = waveValues[idx0];
-            const float val1 = waveValues[idx1];
-            const float val2 = waveValues[idx2];
-            const float val3 = waveValues[idx3];
-
-            for (int seg = 1; seg <= curveSegments; ++seg)
-            {
-              const float t =
-                  static_cast<float>(seg) / static_cast<float>(curveSegments);
-              const float px = px1 + (px2 - px1) * t;
-              const float val = catmullRom(t, val0, val1, val2, val3);
-              const float yPos = centerY - val * waveHeight * 0.5f;
-              waveformPath.lineTo(x + px, yPos);
-            }
-          }
-
-          waveformPath.lineTo(x + w, centerY + waveValues[numPoints - 1] *
-                                                   waveHeight * 0.5f);
-
-          for (int i = static_cast<int>(numPoints) - 2; i >= 0; --i)
-          {
-            const float px1 = (static_cast<float>(i + 1) /
-                               static_cast<float>(numPoints - 1)) *
-                              w;
-            const float px2 =
-                (static_cast<float>(i) / static_cast<float>(numPoints - 1)) *
-                w;
-
-            const size_t idx0 = (i + 2 < numPoints) ? i + 2 : i + 1;
-            const size_t idx1 = i + 1;
-            const size_t idx2 = i;
-            const size_t idx3 = (i > 0) ? i - 1 : i;
-
-            const float val0 = waveValues[idx0];
-            const float val1 = waveValues[idx1];
-            const float val2 = waveValues[idx2];
-            const float val3 = waveValues[idx3];
-
-            for (int seg = 1; seg <= curveSegments; ++seg)
-            {
-              const float t =
-                  static_cast<float>(seg) / static_cast<float>(curveSegments);
-              const float px = px1 + (px2 - px1) * t;
-              const float val = catmullRom(t, val0, val1, val2, val3);
-              const float yPos = centerY + val * waveHeight * 0.5f;
-              waveformPath.lineTo(x + px, yPos);
-            }
-          }
-
-          waveformPath.closeSubPath();
+          // At the note's origin; moved into place where it is drawn.
+          juce::Path waveformPath(shape.path);
+          waveformPath.applyTransform(juce::AffineTransform::translation(x, centerY));
           noteVisualBounds = waveformPath.getBounds();
           bodyShape = waveformPath;
 
@@ -596,6 +588,28 @@ void NoteRenderer::draw(juce::Graphics &g, Pass pass, bool splitModeActive,
         bodyShape.addRoundedRectangle(x, y, renderedWidth, h, 2.0f);
       }
 
+      if (drawHoveredBody && !splitModeActive && !bodyShape.isEmpty() && w > 0.0f)
+      {
+        const auto& edge = note.getEdgePitch();
+        const auto tint = [&](float t) {
+          return juce::Colour(0xffb58effu).withAlpha(
+              0.81f * std::min(1.0f, edge.weight(t, true) + edge.weight(t, false)));
+        };
+        juce::ColourGradient zones(tint(0), x, y, tint(1), x + w, y, false);
+        for (bool left : {true, false})
+        {
+          const float centre = left ? edge.leftBoundary : edge.rightBoundary;
+          const float width = left ? edge.leftFade : edge.rightFade;
+          for (int i = -6; i <= 6; ++i)
+          {
+            const float t = centre + width * static_cast<float>(i) / 12.0f;
+            if (t > 0.0f && t < 1.0f) zones.addColour(t, tint(t));
+          }
+        }
+        g.setGradientFill(zones);
+        g.fillPath(bodyShape);
+      }
+
       // Sibilants ("Show Sibilants"): the unpitched start / end of
       // the note, hatched. They move with the note but keep their sound.
       if (fillBodies && !noFill.has_value() && !isPreviewPlaybackNote &&
@@ -629,7 +643,7 @@ void NoteRenderer::draw(juce::Graphics &g, Pass pass, bool splitModeActive,
         g.strokePath(bodyShape, juce::PathStrokeType(1.0f));
       }
 
-      if (showSelectionStatus && note.isSelected())
+      if (note.isSelected())
       {
         const auto outlineBounds = noteVisualBounds.expanded(1.0f);
         g.setColour(juce::Colours::white.withAlpha(0.72f));
@@ -687,13 +701,7 @@ void NoteRenderer::draw(juce::Graphics &g, Pass pass, bool splitModeActive,
       }
       else if (isTiltDragged)
       {
-        const float tilt =
-            pitchToolController->getActiveHandleType() ==
-                    PitchToolHandles::HandleType::TiltLeft
-                ? note.getTiltLeft()
-                : note.getTiltRight();
-        const juce::String prefix = tilt > 0.0f ? "+" : "";
-        label = prefix + juce::String(tilt, 1) + " st";
+        label = PitchToolHandles::valueFor(pitchToolController->getActiveHandleType(), note);
       }
       else
       {
@@ -703,27 +711,17 @@ void NoteRenderer::draw(juce::Graphics &g, Pass pass, bool splitModeActive,
         label = prefix + juce::String(deltaSemitones, 1) + " st";
       }
 
-      const auto labelFont =
-          juce::Font("Montserrat", "Regular", 11.0f).withPointHeight(11.0f);
-      const float labelWidth = std::max(
-          60.0f, static_cast<float>(juce::GlyphArrangement::getStringWidthInt(
-                     labelFont, label)) + 16.0f);
-      constexpr float labelHeight = 20.0f;
-      const float labelX = x + renderedWidth * 0.5f - labelWidth * 0.5f;
+      // A control's drag shows its name before the value, where pointing at
+      // its button showed it; a pitch drag shows the change just over the note.
       const auto shadowBounds =
-          getHighlightedShadowBounds(note, x, y, renderedWidth, w, h);
-      const float labelY =
-          shadowBounds.toFloat().getY() - labelHeight + 5.0f;
-
-      g.setColour(Skin::colour(0xFF2E2E2Du));
-      g.fillRoundedRectangle(labelX, labelY, labelWidth, labelHeight, 4.0f);
-      g.setColour(Skin::colour(0xFFEFEFEFu));
-      g.setFont(labelFont);
-      g.drawFittedText(label, static_cast<int>(labelX),
-                       static_cast<int>(labelY),
-                       static_cast<int>(labelWidth),
-                       static_cast<int>(labelHeight),
-                       juce::Justification::centred, 1);
+          getHighlightedShadowBounds(note, x, y, renderedWidth, w, h).toFloat();
+      const juce::String caption = shouldShowPitchTip
+          ? juce::String()
+          : PitchToolHandles::captionFor(pitchToolController->getActiveHandleType());
+      PitchToolHandles::drawTip(
+          g, caption, label, x + renderedWidth * 0.5f,
+          shouldShowPitchTip ? shadowBounds.getY() - PitchToolHandles::tipHeight + 5.0f
+                             : PitchToolHandles::tipTop(shadowBounds.getY()));
     }
 
     if (drawOverlays && showNoteFramesDebug && &note == hoveredNote)

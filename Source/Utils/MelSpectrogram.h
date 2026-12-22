@@ -17,9 +17,11 @@ public:
      * Compute mel spectrogram from audio.
      * @param audio Audio samples
      * @param numSamples Number of samples
+     * @param zeroPrefixFrames Number of leading frames to leave at zero
      * @return Mel spectrogram [T, numMels] in log scale
      */
-    std::vector<std::vector<float>> compute(const float* audio, int numSamples);
+    std::vector<std::vector<float>> compute(const float* audio, int numSamples,
+                                             int zeroPrefixFrames = 0);
     
 private:
     /** Sparse representation of one mel filter band. */

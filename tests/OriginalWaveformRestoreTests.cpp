@@ -1,9 +1,29 @@
 #include "../Source/Audio/Synthesis/OriginalWaveformRestore.h"
 #include "TestAssert.h"
+#include "../Source/Audio/Synthesis/PitchDrawSplices.h"
 #include <cmath>
 #include <iostream>
 
 int main() {
+  // A second preview must read both original channel edges even after
+  // another render has changed them, without rewinding the rest of the mix.
+  juce::AudioBuffer<float> preview(2, 60);
+  PitchDrawSplices edges(nullptr);
+  for (int channel = 0; channel < 2; ++channel)
+    for (int i = 0; i < 60; ++i)
+      preview.setSample(channel, i, static_cast<float>(100 * channel + i));
+  edges.remember(preview, 8, 12);
+  edges.remember(preview, 57, 12);
+  preview.clear();
+  edges.remember(preview, 8, 12);
+  for (int channel = 0; channel < 2; ++channel) {
+    for (int boundary : {8, 57})
+      edges.restore(preview.getWritePointer(channel, 3), channel, 3, 55, boundary);
+    for (int i = 0; i < 60; ++i) {
+      const bool restored = (i >= 3 && i < 20) || (i >= 45 && i < 58);
+      CHECK(preview.getSample(channel, i) == (restored ? 100 * channel + i : 0));
+    }
+  }
   std::vector<float> original(8192);
   for (int i = 0; i < static_cast<int>(original.size()); ++i)
     original[i] = 0.7f * std::sin(i * 0.13f);

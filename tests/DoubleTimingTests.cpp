@@ -1,5 +1,13 @@
 // Sibilants, a note's time map, and timing alignment of doubles.
 
+#include "../Source/Models/ProjectSerializer.h"
+#include "../Source/Undo/DoubleNoteAction.h"
+#include "../Source/Undo/DragActions.h"
+#include "../Source/Undo/PitchDrawingAction.h"
+#include "../Source/Undo/TimingAction.h"
+#if defined(PITCHNET_TEST_PLUGIN_UNISON)
+#include "../Source/Plugin/UnisonCoordinator.h"
+#endif
 #include "../Source/Utils/DoubleTuning.h"
 #include "../Source/Utils/LeadProjection.h"
 #include "../Source/Utils/NoteTimeMap.h"
@@ -50,10 +58,293 @@ std::vector<std::vector<float>> fakeMel(int frames, int delay)
     }
     return mel;
 }
+
+Project voice(float midi, int delay = 0)
+{
+    Project p;
+    auto& audio = p.getAudioData();
+    audio.melSpectrogram = fakeMel(180, delay);
+    audio.voicedMask.assign(180, true);
+    Note note(30, 150, midi);
+    note.setOriginalDeltaPitch(std::vector<float>(120, 0.0f));
+    p.addNote(note);
+    PitchCurveProcessor::rebuildBaseFromNotes(p);
+    return p;
+}
+
+void testReferenceHistoryAcrossAlignment()
+{
+    auto project = voice(60.0f);
+    auto& notes = project.getNotes();
+    auto& note = notes.front();
+    note.setStartFrame(33);
+    note.setEndFrame(148);
+    note.setUnisonSourceMidi(60.0f);
+    note.setUnisonTarget(61.0f, {});
+    note.setMidiNoteFromPitchCorrection(61.25f);
+    const auto before = TransformParams::fromNote(note);
+    auto after = before;
+    after.pitchDrift = 0.4f;
+    PitchToolAction slope(&project, {&note}, {before}, {after});
+    slope.redo();
+    ReferencePitchAction pitch(project);
+    pitch.add(note, 61.75f);
+    CHECK(!pitch.empty() && pitch.requiresAudioResynthesis());
+    pitch.redo();
+    const auto onset = NoteTimingState::capture(note);
+    auto moved = onset;
+    moved.startFrame += 2;
+    moved.endFrame -= 1;
+    TimingAction timing(project, {onset}, {moved});
+    timing.redo();
+
+    // Timing starts after the user retimed a note and aligned its pitch.
+    // A lead change and vector reallocation are outside this undo history.
+    note.setAlignSource(30, 150, {});
+    note.setAlignTarget(24, 144, {});
+    note.setStartFrame(29);
+    note.setEndFrame(141);
+    note.setUnisonTarget(62.0f, {});
+    note.setMidiNoteFromPitchCorrection(62.75f);
+    notes.reserve(notes.capacity() + 1);
+    timing.undo();
+    CHECK(notes[0].getStartFrame() == 27 && notes[0].getEndFrame() == 142);
+    pitch.undo();
+    CHECK(notes[0].getMidiNote() == 62.25f && notes[0].getLastNonMacroMidiNote() == 60.0f);
+    slope.undo();
+    CHECK(notes[0].getPitchDrift() == 1.0f && notes[0].getMidiNote() == 62.25f);
+    slope.redo();
+    pitch.redo();
+    timing.redo();
+    CHECK(notes[0].getPitchDrift() == 0.4f && notes[0].getMidiNote() == 62.75f);
+    CHECK(notes[0].getStartFrame() == 29 && notes[0].getEndFrame() == 141);
+    CHECK(notes[0].isSynthDirty() && project.hasF0DirtyRange());
+}
+
+void testLocalDoubleHistory()
+{
+    auto p = voice(60.0f);
+    auto& n = p.getNotes().front();
+    const std::vector<float> automatic(120, 0.0f);
+    n.setUnisonSourceMidi(60.0f);
+    n.setUnisonSourceDelta(automatic, false);
+    n.setUnisonTarget(61.0f, automatic);
+    n.setMidiNoteFromPitchCorrection(61.0f);
+    n.setBakedDeltaPitch(automatic);
+    n.setAlignSource(30, 150, {});
+    n.setAlignTarget(30, 150, {});
+    const auto beforeTime = NoteTimingState::capture(n);
+    auto editedTime = beforeTime;
+    editedTime.startFrame += 3;
+    editedTime.endFrame -= 4;
+    TimingAction timing(p, {beforeTime}, {editedTime});
+    NotePitchDragAction drag(p, &n, 61.0f, 61.2f, {});
+    PitchDrawingNoteState before{&n, TransformParams::fromNote(n), automatic, n.getLastNonMacroMidiNote()};
+    auto after = before;
+    after.bakedDeltaPitch[50] = 0.4f;
+    after.params.midiNote = 61.25f;
+    after.lastNonMacroMidiNote = 61.25f;
+    PitchDrawingAction draw(&p, {before}, {after});
+    auto next = automatic;
+    next[50] = -0.1f;
+    n.setUnisonTarget(62.0f, next);
+    n.setAlignTarget(25, 145, {});
+    timing.redo();
+    CHECK(n.getStartFrame() == 28 && n.getEndFrame() == 141);
+    timing.undo();
+    CHECK(n.getStartFrame() == 25 && n.getEndFrame() == 145);
+    drag.redo();
+    CHECK(std::abs(n.getMidiNote() - 62.2f) < 0.0001f);
+    drag.undo();
+    CHECK(n.getMidiNote() == 62.0f);
+    draw.redo();
+    CHECK(std::abs(n.getBakedDeltaPitch()[50] - 0.3f) < 0.0001f && n.getMidiNote() == 62.25f);
+    draw.undo();
+    CHECK(n.getBakedDeltaPitch() == next && n.getMidiNote() == 62.0f);
+    timing.redo();
+    draw.redo();
+    n.setVolumeDb(-3.0f);
+    n.setFormantShift(0.4f);
+    n.setTiltLeft(0.15f);
+    n.setVibrato(0.67f);
+    n.setPitchCenterMacro(77.0f);
+    n.rememberPitchCenterSource({}, true);
+    DoubleNoteAction pin(p, n, DoubleNoteAction::Mode::Lock, "Lock");
+    pin.redo();
+    CHECK(n.isDoubleLocked());
+    pin.undo();
+    CHECK(!n.isDoubleLocked());
+    pin.redo();
+    juce::MemoryBlock archive;
+    CHECK(ProjectSerializer::toBinaryArchive(p, archive));
+    Project restored;
+    CHECK(ProjectSerializer::fromBinaryArchive(restored, archive.getData(), archive.getSize()));
+    const auto& saved = restored.getNotes().front();
+    CHECK(saved.isDoubleLocked() && saved.hasAlignTarget() && saved.hasUnisonTarget());
+    CHECK(saved.getStartFrame() == 28 && saved.getAlignTargetStart() == 25);
+    CHECK(saved.getEndFrame() == 141 && saved.getAlignTargetEnd() == 145);
+    CHECK(!saved.hasLegacyUnisonTarget());
+    DoubleNoteAction reset(p, n, DoubleNoteAction::Mode::Reset, "Reset");
+    reset.redo();
+    CHECK(!n.isDoubleLocked() && n.getMidiNote() == 62.0f && n.getBakedDeltaPitch() == next);
+    CHECK(n.getStartFrame() == 25 && n.getEndFrame() == 145);
+    CHECK(n.getTiltLeft() == 0.0f && n.getVibrato() == 1.0f);
+    CHECK(n.getVolumeDb() == -3.0f && n.getFormantShift() == 0.4f);
+    CHECK(n.getPitchCenterMacro() < 0 && !n.getPitchCenterLayer());
+    reset.undo();
+    CHECK(n.isDoubleLocked() && n.getMidiNote() == 62.25f && n.getTiltLeft() == 0.15f);
+    CHECK(n.getPitchCenterLayer() && n.getPitchCenterMacro() == 77.0f);
+    reset.redo();
+    CHECK(n.getStartFrame() == 25 && n.getBakedDeltaPitch() == next);
+}
+
+#if defined(PITCHNET_TEST_PLUGIN_UNISON)
+void testCoordinator()
+{
+    auto lead = voice(60.0f), dub = voice(60.04f), other = voice(59.96f), harmony = voice(64.5f);
+    const auto follow = [&](Project& track) {
+        return UnisonCoordinator::applyToDouble(track, &lead, true, 1.0f, false, 0.0f);
+    };
+    auto& n = dub.getNotes().front();
+    CHECK(follow(dub) && follow(other));
+    CHECK(!follow(harmony) && !harmony.getNotes().front().hasUnisonSource());
+    const float residual = 0.06f * std::tanh(0.04f / 0.06f);
+    CHECK(std::abs(n.getMidiNote() - 60.0f - residual) < 0.0001f);
+    CHECK(std::abs(other.getNotes().front().getMidiNote() - 60.0f + residual) < 0.0001f);
+    CHECK(!follow(dub));
+    const auto moveLead = [&](float midi) {
+        lead.getNotes().front().setMidiNote(midi);
+        PitchCurveProcessor::rebuildBaseFromNotes(lead);
+    };
+    // A tilt gesture moves the centre by half the edge movement. The lead
+    // must neither cancel that shift nor reinterpret it as sung detuning.
+    n.setTiltLeft(0.2f);
+    n.setPitchOffset(0.03f);
+    n.setMidiNote(n.getMidiNote() + 0.1f);
+    auto hand = n.getBakedDeltaPitch();
+    hand[40] += 0.3f;
+    n.setBakedDeltaPitch(hand);
+    PitchCurveProcessor::rebuildBaseFromNotes(dub);
+    const float sounded = dub.getAudioData().basePitch[70] + dub.getAudioData().deltaPitch[70];
+    CHECK(!follow(dub));
+    for (const float centre : {60.01f, 59.97f, 61.0f, 60.25f})
+    {
+        moveLead(centre);
+        CHECK(follow(dub) && follow(other));
+        CHECK(!follow(dub) && !follow(harmony));
+        CHECK(std::abs(n.getMidiNote() - centre - residual - 0.1f) < 0.0002f);
+        CHECK(std::abs(n.getBakedDeltaPitch()[40] - n.getUnisonTargetDelta()[40] - 0.3f) < 0.0001f);
+        CHECK(std::abs(dub.getAudioData().basePitch[70] + dub.getAudioData().deltaPitch[70] -
+                       sounded - (centre - 60.0f)) < 0.0002f);
+        CHECK(std::abs(other.getNotes().front().getMidiNote() - centre + residual) < 0.0001f);
+    }
+    DoubleNoteAction lock(dub, n, DoubleNoteAction::Mode::Lock, "Lock");
+    lock.redo();
+    const float heldMidi = n.getMidiNote();
+    moveLead(61.5f);
+    CHECK(!follow(dub) && follow(other) && n.getMidiNote() == heldMidi);
+    DoubleNoteAction reset(dub, n, DoubleNoteAction::Mode::Reset, "Reset");
+    reset.redo();
+    CHECK(follow(dub));
+    CHECK(std::abs(n.getMidiNote() - 61.5f - residual) < 0.0001f);
+    CHECK(n.getBakedDeltaPitch() == n.getUnisonTargetDelta());
+    reset.undo();
+    CHECK(!follow(dub) && n.isDoubleLocked() && n.getMidiNote() == heldMidi);
+    lock.undo();
+    CHECK(follow(dub));
+    CHECK(std::abs(n.getMidiNote() - 61.5f - residual - 0.1f) < 0.0002f);
+
+    // An old saved render remains authoritative until the lead is edited.
+    auto old = voice(60.04f);
+    auto& saved = old.getNotes().front();
+    moveLead(60.0f);
+    const auto original = saved.getOriginalDeltaPitch();
+    saved.setUnisonSourceMidi(saved.getMidiNote());
+    saved.setUnisonSourceDelta(original, false);
+    saved.setMidiNoteFromPitchCorrection(60.0f + 0.06f * std::tanh(0.02f / 0.06f));
+    saved.setUnisonTarget(saved.getMidiNote(), original, true);
+    saved.setBakedDeltaPitch(original);
+    // A host restore can publish the double and its saved audible edits before
+    // the lead, or temporarily hand us an empty guide. Neither means Off.
+    const auto savedMidi = saved.getMidiNote();
+    const auto savedContour = saved.getBakedDeltaPitch();
+    CHECK(!UnisonCoordinator::applyToDouble(old, nullptr, true, 1.0f, false, 0.0f));
+    Project pendingGuide;
+    CHECK(!UnisonCoordinator::applyToDouble(old, &pendingGuide, true, 1.0f, false, 0.0f));
+    CHECK(saved.hasLegacyUnisonTarget() && saved.hasUnisonSource());
+    CHECK(saved.getMidiNote() == savedMidi && saved.getBakedDeltaPitch() == savedContour);
+    // Timing can be loading independently of pitch.
+    auto waitingTiming = voice(60.0f);
+    auto& waitingNote = waitingTiming.getNotes().front();
+    waitingNote.setAlignSource(waitingNote.getStartFrame(),waitingNote.getEndFrame(),{});
+    waitingNote.setStartFrame(waitingNote.getStartFrame()+2);
+    const int heldStart = waitingNote.getStartFrame();
+    CHECK(!UnisonCoordinator::applyToDouble(waitingTiming, &pendingGuide, false, 0.f, true, 1.f));
+    CHECK(waitingNote.hasAlignSource() && waitingNote.getStartFrame() == heldStart);
+    CHECK(!follow(old) && saved.hasLegacyUnisonTarget());
+    moveLead(60.1f);
+    CHECK(follow(old) && !saved.hasLegacyUnisonTarget());
+    CHECK(std::abs(saved.getMidiNote() - 60.1f - residual) < 0.0002f);
+
+    // A deliberate Off still restores the non-following source, unlike the
+    // temporary absence of the guide above.
+    CHECK(UnisonCoordinator::applyToDouble(old, nullptr, false, 1.0f, false, 0.0f));
+    CHECK(!saved.hasUnisonSource());
+    for (float sign : {-1.0f, 1.0f}) {
+        auto handTrack = voice(60.04f), control = voice(60.04f);
+        CHECK(follow(handTrack) && follow(control));
+        auto& handNote = handTrack.getNotes().front();
+        handNote.setMidiNote(handNote.getMidiNote() + sign * 0.12f);
+        for (float next : {60.4f, 59.8f, 60.2f}) {
+            moveLead(next);
+            follow(handTrack); follow(control);
+            CHECK(std::abs(handNote.getMidiNote() - control.getNotes().front().getMidiNote()
+                           - sign * 0.12f) < 0.0002f);
+            CHECK(!follow(handTrack));
+        }
+    }
+    // Timing and pitch locks are shared, while local edits to the left and
+    // right edge survive a fresh alignment, disabling timing, and redo.
+    auto timed = voice(60.0f, 6);
+    auto& beat = timed.getNotes().front();
+    auto& guide = lead.getAudioData();
+    guide.alignFeatures = TimingAligner::fromMel(guide.melSpectrogram, guide.voicedMask).data;
+    const auto align = [&](float strength) {
+        return UnisonCoordinator::applyToDouble(timed, &lead, false, 0.0f, true, strength);
+    };
+    CHECK(align(1.0f) && beat.hasAlignTarget());
+    beat.setStartFrame(beat.getStartFrame() + 3);
+    beat.setEndFrame(beat.getEndFrame() - 2);
+    CHECK(!align(1.0f));
+    beat.setDoubleLocked(true);
+    CHECK(!align(0.0f));
+    beat.setDoubleLocked(false);
+    CHECK(align(0.0f));
+    CHECK(beat.getStartFrame() == 33 && beat.getEndFrame() == 148);
+    CHECK(align(1.0f));
+    CHECK(beat.getStartFrame() - beat.getAlignTargetStart() == 3);
+    CHECK(beat.getEndFrame() - beat.getAlignTargetEnd() == -2);
+    CHECK(UnisonCoordinator::applyToDouble(timed, nullptr, false, 0.0f, false, 0.0f));
+    CHECK(beat.getStartFrame() == 33 && beat.getEndFrame() == 148 && !beat.hasAlignTarget());
+    std::printf("UnisonCoordinator pitch, edit, lock and timing integration passed\n");
+}
+#endif
 } // namespace
 
 int main()
 {
+    testReferenceHistoryAcrossAlignment();
+    testLocalDoubleHistory();
+#if defined(PITCHNET_TEST_PLUGIN_UNISON)
+    testCoordinator();
+#endif
+    {
+        TimingAligner::Features flat{100, std::vector<float>(100 * TimingAligner::kDims)};
+        const auto match = TimingAligner::matchPhrase(flat, flat, 35, 65, {});
+        for (int i = 0; i < static_cast<int>(match.size()); ++i)
+            CHECK(match[static_cast<size_t>(i)] == 35 + i);
+    }
+
     // --- Sibilant detection: unpitched frames at the ends of a note.
     {
         const auto audio = voicing(60, {{15, 36}});
@@ -214,6 +505,126 @@ int main()
         CHECK(cut.getNotes().empty());
     }
 
+    // The original soft tolerance for sung differences. Deliberate changes
+    // on the lead must pass through fully, even inside the six-cent band.
+    {
+        const std::vector<int> noteOf(40, 0);
+        const std::vector<float> own(40, 60.0f);
+        for (float pitch : {59.96f, 60.04f, 61.2f, 58.7f})
+        {
+            const auto offset = DoubleTuning::unisonOffsets(own, std::vector<float>(40, pitch), noteOf);
+            const float diff = pitch - own[20];
+            const float residual = diff - offset[20];
+            CHECK(std::abs(residual - 0.06f * std::tanh(diff / 0.06f)) < 0.00001f);
+            const auto moved = DoubleTuning::unisonOffsets(
+                own, std::vector<float>(40, pitch), noteOf, {}, std::vector<float>(40, diff));
+            CHECK(std::abs(moved[20] - diff) < 0.00001f);
+            CHECK(residual * diff > 0.0f);
+            CHECK(std::abs(residual) <= 0.0601f);
+            if (std::abs(diff) > 1.0f)
+                CHECK(std::abs(residual) > 0.059f);
+        }
+    }
+    // Opposite bends leave the note centre unchanged. Even at 100% the
+    // double follows the slow bend while retaining its own fast variation.
+    {
+        const std::vector<int> noteOf(100, 0);
+        std::vector<float> own(100), lead(100);
+        for (size_t t = 0; t < own.size(); ++t)
+        {
+            own[t] = t % 2 == 0 ? 0.08f : -0.08f;
+            lead[t] = t < 50 ? 0.04f : -0.04f;
+        }
+        const auto slow = DoubleTuning::slowWithinNotes(own, noteOf);
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            const auto slowLead = DoubleTuning::slowWithinNotes(lead, noteOf);
+            const auto offset = DoubleTuning::unisonOffsets(slow, slowLead, noteOf, {}, slowLead);
+            CHECK(offset[24] / lead[24] > 0.49f && offset[74] / lead[74] > 0.49f);
+            CHECK(std::abs(offset[24] + offset[74]) < 0.001f);
+            CHECK(own[24] + offset[24] - own[25] - offset[25] > 0.15f);
+            for (auto& v : lead)
+                v = -v;
+        }
+    }
+    {
+        auto note = noteAt(4, 7, 4, 7);
+        note.setUnisonSourceMidi(60.0f);
+        note.setUnisonTarget(61.0f, {0.0f, 0.1f, 0.2f});
+        note.setMidiNote(61.25f);
+        note.setBakedDeltaPitch({0.0f, 0.4f, 0.2f});
+        for (float target : {59.0f, 62.0f, 60.0f})
+        {
+            const auto midi = note.withUnisonMidiEdit(target);
+            std::vector<float> next{0.1f, -0.2f, 0.0f};
+            const auto automatic = next;
+            CHECK(DoubleTuning::carryContourEdits(next, note.getBakedDeltaPitch(), note.getUnisonTargetDelta()));
+            CHECK(std::abs(next[1] - 0.1f) < 1.0e-5f);
+            CHECK(next.front() == automatic.front() && next.back() == automatic.back());
+            CHECK(midi == target + 0.25f);
+            note.setUnisonTarget(target, automatic);
+            note.setMidiNoteFromPitchCorrection(midi);
+            note.setBakedDeltaPitch(next);
+        }
+        CHECK(note.getStartFrame() == 4 && note.getEndFrame() == 7);
+        Project saved, restored;
+        saved.getNotes().push_back(note);
+        CHECK(ProjectSerializer::fromJson(restored, ProjectSerializer::toJson(saved)));
+        CHECK(restored.getNotes().size() == 1);
+        const auto& loaded = restored.getNotes().front();
+        CHECK(loaded.hasUnisonTarget() && loaded.withUnisonMidiEdit(63.0f) == 63.25f);
+        // Publishing the same automatic target again must not compound
+        // the hand edit or cross the coordinator's render threshold.
+        auto repeated = loaded.getUnisonTargetDelta();
+        CHECK(DoubleTuning::carryContourEdits(repeated, loaded.getBakedDeltaPitch(), loaded.getUnisonTargetDelta()));
+        for (size_t i = 0; i < repeated.size(); ++i)
+            CHECK(std::abs(repeated[i] - loaded.getBakedDeltaPitch()[i]) < 1.0e-4f);
+        std::vector<float> stretched(5, 0.0f);
+        CHECK(DoubleTuning::carryContourEdits(stretched, loaded.getBakedDeltaPitch(), loaded.getUnisonTargetDelta()));
+        CHECK(std::abs(stretched[2] - 0.3f) < 1.0e-4f);
+        CHECK(std::abs(stretched[1] - 0.15f) < 1.0e-4f);
+        std::vector<float> fresh(3, 0.0f);
+        CHECK(DoubleTuning::carryContourEdits(fresh, loaded.getBakedDeltaPitch(), loaded.getUnisonTargetDelta()));
+        CHECK(std::abs(fresh[1] - 0.3f) < 1.0e-4f);
+        note.clearUnisonSource();
+        CHECK(!note.hasUnisonTarget() && note.getUnisonTargetDelta().empty());
+    }
+
+    // DAW reopen: the old render check failed on the last frame of a
+    // double. Its baked sample is a float, its automatic target rounds to
+    // 0.2695 in the archive. A manual bend elsewhere must also survive.
+    {
+        Project saved, restored;
+        auto note = noteAt(0, 3, 0, 3);
+        const std::vector<float> automatic{0.0f, 0.1f, 0.2695274353f};
+        const std::vector<float> baked{0.0f, 0.4f, 0.2694255114f};
+        note.setMidiNote(61.25f);
+        note.setUnisonSourceMidi(60.0f);
+        note.setUnisonTarget(61.0f, automatic);
+        note.setBakedDeltaPitch(baked);
+        saved.addNote(note);
+        juce::MemoryBlock archive;
+        CHECK(ProjectSerializer::toBinaryArchive(saved, archive));
+        CHECK(ProjectSerializer::fromBinaryArchive(restored, archive.getData(), archive.getSize()));
+        CHECK(restored.getNotes().size() == 1);
+        const auto& loaded = restored.getNotes().front();
+        const auto& current = loaded.getBakedDeltaPitch();
+        const auto& previous = loaded.getUnisonTargetDelta();
+        CHECK(current == baked && previous.size() == automatic.size());
+        CHECK(std::abs(automatic.back() - current.back()) > 1.0e-4f);
+        CHECK(!DoubleTuning::unisonContourChanged(automatic, current, previous));
+        CHECK(loaded.withUnisonMidiEdit(61.0f) == loaded.getMidiNote());
+
+        auto next = automatic;
+        next[1] -= 0.002f;
+        CHECK(DoubleTuning::unisonContourChanged(next, current, previous));
+        CHECK(DoubleTuning::carryContourEdits(next, current, previous));
+        CHECK(std::abs(next[1] - 0.398f) < 1.0e-5f);
+        CHECK(DoubleTuning::unisonContourChanged(automatic, {}, previous));
+        CHECK(DoubleTuning::unisonContourChanged({0.0f, 0.1f}, current, previous));
+        CHECK(!DoubleTuning::unisonContourChanged(baked, current, {}));
+    }
+
     // --- Natural unison: the lead's note centres, the double's own life.
     {
         const int n = 200;
@@ -235,7 +646,7 @@ int main()
         // Slow parts (notes and drift), as the coordinator passes them.
         const auto offset = DoubleTuning::unisonOffsets(DoubleTuning::slowWithinNotes(own, noteOf),
                                                         DoubleTuning::slowWithinNotes(lead, noteOf), noteOf);
-        // Centres: within the tolerance (6 cents) of the lead.
+        // Mean centres stay close to the lead despite the different vibratos.
         double c0 = 0.0, c1 = 0.0;
         for (int t = 20; t < 80; ++t)
             c0 += own[static_cast<size_t>(t)] + offset[static_cast<size_t>(t)] - 60.0f;

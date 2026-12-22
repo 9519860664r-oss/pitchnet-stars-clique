@@ -1,6 +1,8 @@
 #pragma once
 
 #include "../JuceHeader.h"
+#include <algorithm>
+#include <initializer_list>
 
 /**
  * Platform-specific path utilities.
@@ -167,17 +169,16 @@ namespace PlatformPaths
         return getModelFile("pc_nsf_hifigan.onnx");
     }
 
-    inline juce::File getModelSubDir(const juce::String &dirName,
-                                     const juce::String &verifyFile = "")
+    inline juce::File getModelSubDir(
+        const juce::String &dirName, std::initializer_list<const char *> requiredFiles)
     {
-        // Helper: check if candidate dir is valid
-        auto isValid = [&](const juce::File &candidate) -> bool
+        const auto isValid = [&](const juce::File &candidate)
         {
-            if (!candidate.isDirectory())
-                return false;
-            if (verifyFile.isEmpty())
-                return true;
-            return candidate.getChildFile(verifyFile).existsAsFile();
+            return candidate.isDirectory() &&
+                   std::all_of(requiredFiles.begin(), requiredFiles.end(),
+                               [&](const char *name) {
+                                   return candidate.getChildFile(name).existsAsFile();
+                               });
         };
 
         auto probe = getModelsDirectory().getChildFile(dirName);

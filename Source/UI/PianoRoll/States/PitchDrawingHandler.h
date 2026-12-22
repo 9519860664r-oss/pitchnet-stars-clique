@@ -3,6 +3,7 @@
 #include "InteractionHandler.h"
 #include "../../../Utils/TransformParams.h"
 
+#include <memory>
 #include <vector>
 
 class PitchDrawingHandler final : public InteractionHandler
@@ -33,6 +34,11 @@ public:
   const std::vector<float>& getPreviewMidiCurve() const { return previewMidiCurve; }
   void clearHover();
   bool apply();
+  // For the probe host: a point at `frame`, as a click there would add.
+  bool addAnchor(int frame, float midi);
+  // Undo while drawing: the point placed last goes; with none left the
+  // drawing is cancelled. False when there was nothing to remove.
+  bool removeLastAnchor();
 
 private:
   struct Anchor
@@ -47,6 +53,7 @@ private:
     Note* note = nullptr;
     TransformParams params;
     std::vector<float> bakedDeltaPitch;
+    float lastNonMacroMidiNote;
   };
 
   int frameFromWorldX(float worldX) const;
@@ -59,6 +66,8 @@ private:
   void captureOriginalCurveIfNeeded();
   void sortAnchors();
   void rebuildPreview();
+  // The note around `frame`, or nullptr.
+  const Note* noteAtFrame(int frame) const;
   void updateAffectedNotePositions();
   void applyPreviewToProject();
   void restoreOriginalNoteStates(bool requestRender);
@@ -68,6 +77,7 @@ private:
 
   std::vector<Anchor> anchors;
   std::vector<OriginalNoteState> originalNoteStates;
+  std::shared_ptr<struct PitchDrawSplices> splices;
   std::vector<float> originalMidiCurve;
   std::vector<float> previewMidiCurve;
   int nextAnchorId = 1;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../Audio/EditorController.h"
+#include "../Utils/PerfTrace.h"
 #include "../Utils/UI/Skin.h"
 #include "../Audio/ResampledLoopAudition.h"
 #include "IMainView.h"
@@ -200,6 +201,16 @@ public:
   void setRecordControlVisible(bool visible) override {
     toolbar.setRecordControlVisible(visible);
   }
+  void setOnPluginUiTick(std::function<void()> callback) override {
+    onPluginUiTick = std::move(callback);
+  }
+  void setOnCaptureReplacement(std::function<void()> callback) override {
+    toolbar.onCaptureReplacement = std::move(callback);
+  }
+  void updateCaptureReplacement(bool available, bool active,
+                                const juce::String& trackKey) override {
+    toolbar.setCaptureReplacement(available, active, trackKey);
+  }
   void updateTrackList(const std::vector<MainViewTrackEntry> &tracks,
                        const juce::String &activeKey) override;
   void setOnTrackSelected(
@@ -228,6 +239,7 @@ public:
   void setCoEditActive(bool active) override {
     pianoRoll.setCoEditInClipMode(active);
   }
+  void setCoEditPreparing(bool preparing) override;
   void setEditingMixAvailable(bool available) override {
     trackListPanel.setEditingMixAvailable(available);
   }
@@ -235,6 +247,13 @@ public:
     trackListPanel.onEditingMixChanged = std::move(callback);
   }
   double getEditingMix() const override { return trackListPanel.getEditingMix(); }
+  void setOnSynthesisEngineSwitched(std::function<void()> callback) override {
+    onSynthesisEngineSwitched = std::move(callback);
+  }
+  std::function<void()> onSynthesisEngineSwitched;
+  void refreshSynthesisEngine() override {
+    parameterPanel.setSynthesisEngine(preferredSynthesisEngine());
+  }
   void notifyProjectEditedExternally(bool render) override {
     pianoRoll.invalidateBasePitchCache();
     pianoRoll.repaint();
@@ -271,6 +290,37 @@ public:
     if (command == "replace:notes") { pianoRoll.setReplaceRangesToNotes(); return true; }
     if (command == "invertsel") { pianoRoll.invertSelection(); return true; }
     if (command == "restoresel") { pianoRoll.restoreLastSelection(); return true; }
+    // Pitch ruler, as a click or a drag would: "selpitch:<midi>:<all octaves 0/1>:<mode>",
+    // "selrange:<from>:<to>:<mode>" (mode 0 only, 1 add, 2 toggle/remove).
+    if (command.startsWith("selpitch:") || command.startsWith("selrange:")) {
+      const auto p = juce::StringArray::fromTokens(command, ":", "");
+      if (p.size() == 4) {
+        if (p[0] == "selpitch")
+          pianoRoll.selectNotesOfPitch(p[1].getIntValue(), p[2].getIntValue() != 0, p[3].getIntValue());
+        else
+          pianoRoll.selectNotesInPitchRange(p[1].getIntValue(), p[2].getIntValue(), p[3].getIntValue());
+      }
+      return true;
+    }
+    if (command == "selall") { pianoRoll.selectAllNotes(); return true; }
+    // "hoversel:<n>[:<control>]": the pointer on the n-th selected note in
+    // view, or on one of its six controls, for screenshots.
+    if (command.startsWith("hoversel:")) {
+      const auto p = juce::StringArray::fromTokens(command, ":", "");
+      pianoRoll.hoverSelectedNote(p[1].getIntValue(), p.size() > 2 ? p[2].getIntValue() : -1);
+      return true;
+    }
+    // "engine:<0 AI|1 Classic>": as the AI / Classic switch in the panel.
+    if (command.startsWith("engine:")) {
+      const auto type = static_cast<SynthesisEngineType>(
+          command.fromFirstOccurrenceOf(":", false, false).getIntValue());
+      parameterPanel.setSynthesisEngine(type);
+      if (parameterPanel.onSynthesisEngineChanged)
+        parameterPanel.onSynthesisEngineChanged(type);
+      return true;
+    }
+    // "countsel": the selection, for the probe's log.
+    if (command == "countsel") { PerfTrace::mark("selection " + pianoRoll.selectionSummary()); return true; }
     if (command.startsWith("selspecial:")) {
       pianoRoll.selectSpecial(command.fromFirstOccurrenceOf(":", false, false).getIntValue());
       return true;
@@ -326,6 +376,56 @@ public:
       const auto p = juce::StringArray::fromTokens(command, ":", "");
       pianoRollView.showPitchCenterPopup();
       QuantizePitchDialog::setAndAccept(p[1].getFloatValue(), p[2].getIntValue() != 0);
+      return true;
+    }
+    // "resetcontrol:<n>": a double-click on the n-th control of the hovered
+    // note; "notestate": that note's values, for the probe's log.
+    // hoversel:<n>:6 (left) or :7 (right), then shiftwheel:<signed delta>.
+    if (command.startsWith("shiftwheel:")) {
+      const bool changed = pianoRoll.probeShiftWheel(command.fromFirstOccurrenceOf(":", false, false).getFloatValue());
+      PerfTrace::mark(changed ? "shiftwheel passed" : "shiftwheel failed");
+      return changed;
+    }
+    if (command.startsWith("resetcontrol:"))
+      return pianoRoll.resetHoveredControl(command.fromFirstOccurrenceOf(":", false, false).getIntValue());
+    if (command == "notestate") { PerfTrace::mark("note " + pianoRoll.hoveredNoteState()); return true; }
+    if (command == "undo") { undo(); return true; }
+    if (command == "redo") { redo(); return true; }
+    // "mode:<0 select|1 split|2 pitch drawing|3 timing>", and
+    // "drawpoint:<seconds>:<midi>": a point of the pitch drawing.
+    if (command.startsWith("mode:")) {
+      const EditMode modes[] = {EditMode::Select, EditMode::Split, EditMode::PitchDrawing,
+                                EditMode::Timing};
+      setEditMode(modes[juce::jlimit(0, 3, command.fromFirstOccurrenceOf(":", false, false).getIntValue())]);
+      return true;
+    }
+    if (command.startsWith("drawpoint:")) {
+      const auto p = juce::StringArray::fromTokens(command, ":", "");
+      return pianoRoll.addPitchDrawingPoint(p[1].getDoubleValue(), p[2].getFloatValue());
+    }
+    // "noteprop:<modulation|drift|formant|amplitude|slopel|sloper>:<value>": the
+    // Note Inspector field for the selected notes (modulation, drift and slopes in %).
+    if (command.startsWith("noteprop:")) {
+      const auto p = juce::StringArray::fromTokens(command, ":", "");
+      using P = PianoRollComponent::NoteProperty;
+      const float v = p[2].getFloatValue();
+      const auto prop = p[1] == "modulation" ? P::Modulation : p[1] == "drift" ? P::Drift
+                      : p[1] == "formant" ? P::Formant : p[1] == "slopel" ? P::SlopeLeft
+                      : p[1] == "sloper" ? P::SlopeRight : P::Amplitude;
+      const float value = (prop == P::Modulation || prop == P::Drift ||
+                           prop == P::SlopeLeft || prop == P::SlopeRight) ? v / 100.0f : v;
+      return pianoRoll.setSelectedNotesProperty(prop, [value](const Note &) { return value; });
+    }
+    // "selevery:<n>": select every n-th note (neighbours left unselected).
+    if (command.startsWith("selevery:")) {
+      if (auto *p = pianoRoll.getProject()) {
+        const int n = std::max(1, command.fromFirstOccurrenceOf(":", false, false).getIntValue());
+        int i = 0;
+        for (auto &note : p->getNotes())
+          if (!note.isRest())
+            note.setSelected(i++ % n == 0);
+        pianoRoll.repaint();
+      }
       return true;
     }
     if (command == "fitall") { pianoRoll.zoomToFitAll(); return true; }
@@ -422,6 +522,7 @@ public:
                      bool hasRange)>
       onRequestHostLoopRange;
   std::function<void(bool armed)> onRecordArmChanged;
+  std::function<void()> onPluginUiTick;
 
   // Plugin mode - update playback position from host
   void updatePlaybackPosition(double timeSeconds) override;
@@ -506,6 +607,9 @@ private:
 
   std::unique_ptr<EditorController> ownedEditorController;
   EditorController *editorController = nullptr;
+  // Loads the AI model in the background when AI is the engine; never blocks
+  // or cuts short what a finished analysis or load does next.
+  void prepareVocoderForEngine();
   std::unique_ptr<PitchUndoManager> ownedUndoManager;
   PitchUndoManager *undoManager = nullptr;
   std::unique_ptr<juce::ApplicationCommandManager> commandManager;
@@ -549,6 +653,7 @@ private:
   PianoRollWorkspaceView pianoRollView;
   ParameterPanel parameterPanel;
   TrackListPanel trackListPanel; // content of the left side panel
+  bool coEditPreparing = false;
   std::function<void()> onTrackColourModeChanged;
   std::unique_ptr<UiBrightnessEffect> uiBrightnessEffect;
   AnalysisBackdrop analysisBackdrop;

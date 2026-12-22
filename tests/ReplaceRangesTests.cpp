@@ -46,6 +46,54 @@ int main() {
     CHECK(clipToNotes({}, {{1.0, 2.0}}).size() == 1);
   }
 
+
+  // The cursor is block-local (hosts can seek between blocks). It must give
+  // exactly the old coefficient for every sample, including overlapping fades.
+  {
+    constexpr double fade = 0.005;
+    const auto reference = [fade](const List& ranges, double t) {
+      double wet = 0.0;
+      for (const auto& r : ranges) {
+        if (t < r.first - fade || t >= r.second + fade)
+          continue;
+        const double in = std::clamp((t - (r.first - fade)) / fade, 0.0, 1.0);
+        const double out = std::clamp(((r.second + fade) - t) / fade, 0.0, 1.0);
+        wet = std::max(wet, std::min(in, out));
+      }
+      return wet;
+    };
+    List ranges;
+    for (int i = 0; i < 128; ++i) {
+      const double start = 10.0 + i * 0.020;
+      ranges.emplace_back(start, start + (i % 2 == 0 ? 0.017 : 0.012));
+    }
+    for (const int sr : {44100, 48000, 96000}) {
+      for (const int block : {1, 64, 512, 4096}) {
+        for (const double start : {12.47, 9.98, 10.007, 13.0}) {
+          auto first = std::lower_bound(ranges.begin(), ranges.end(), start,
+              [fade](const auto& r, double t) { return r.second + fade <= t; });
+          FadeCursor cur(first, ranges.end(), fade);
+          for (int i = 0; i < block; ++i) {
+            const double t = start + static_cast<double>(i) / sr;
+            CHECK(cur.wetAt(t) == reference(ranges, t));
+          }
+        }
+      }
+    }
+    for (const auto& r : ranges) {
+      for (const double edge : {r.first - fade, r.first, r.second, r.second + fade}) {
+        const double lo = std::nextafter(edge, 0.0);
+        const double hi = std::nextafter(edge, edge + 1.0);
+        FadeCursor cur(ranges.begin(), ranges.end(), fade);
+        for (const double t : {lo, edge, hi})
+          CHECK(cur.wetAt(t) == reference(ranges, t));
+      }
+    }
+    const List empty;
+    FadeCursor cur(empty.begin(), empty.end(), fade);
+    CHECK(cur.wetAt(1.0) == 0.0);
+  }
+
   std::printf("ReplaceRangesTests passed\n");
   return 0;
 }

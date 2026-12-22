@@ -3,7 +3,20 @@
 #include "../../Utils/PitchCurveProcessor.h"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
+
+namespace {
+bool sameParams(const TransformParams& a, const TransformParams& b)
+{
+  const auto near = [](float x, float y) { return std::abs(x - y) < 1.0e-4f; };
+  return a.edgePitch == b.edgePitch && near(a.tiltLeft, b.tiltLeft) && near(a.tiltRight, b.tiltRight) &&
+         near(a.formantShift, b.formantShift) && near(a.vibrato, b.vibrato) &&
+         near(a.pitchDrift, b.pitchDrift) && near(a.midiNote, b.midiNote) &&
+         a.smoothLeftFrames == b.smoothLeftFrames &&
+         a.smoothRightFrames == b.smoothRightFrames;
+}
+} // namespace
 
 PitchToolController::PitchToolController()
 {
@@ -19,20 +32,24 @@ float PitchToolController::getAmplitudePreviewGain(const Note& note) const
   return 1.0f;
 }
 
-bool PitchToolController::mouseDown(const juce::MouseEvent& e,
+bool PitchToolController::mouseDown(juce::Point<float> position,
                                     const PitchToolHandles& handles,
-                                    const std::vector<Note*>& selectedNotes,
-                                    const CoordinateMapper& mapper)
+                                    const std::vector<Note*>& selectedNotes)
 {
-  juce::ignoreUnused(mapper);
-
-
-  const int hitIndex = handles.hitTest(e.position.x, e.position.y);
+  const int hitIndex = handles.hitTest(position.x, position.y);
   if (hitIndex < 0) {
     return false;
   }
 
-  const auto& handle = handles.getHandle(hitIndex);
+  if (!begin(handles.getHandle(hitIndex), selectedNotes))
+    return false;
+  dragStartPos = position;
+  return true;
+}
+
+bool PitchToolController::begin(const PitchToolHandles::Handle& handle,
+                                const std::vector<Note*>& selectedNotes)
+{
   activeHandleType = handle.type;
   activeHandleNote = handle.note;
 
@@ -64,127 +81,155 @@ bool PitchToolController::mouseDown(const juce::MouseEvent& e,
   for (auto* note : affectedNotes)
   {
     if (note)
-    {
-      auto params = TransformParams::fromNote(*note);
-      
-      // Store baseline midiNote (without tilt mean shift)
-      // This ensures tilt adjustments are absolute, not cumulative
-      const float currentTiltMean = (note->getTiltLeft() + note->getTiltRight()) / 2.0f;
-      params.midiNote = note->getMidiNote() - currentTiltMean;
-      
-      originalParams.push_back(params);
-    }
+      originalParams.push_back(TransformParams::fromNote(*note));
     else
     {
       originalParams.emplace_back();
     }
   }
 
-  dragStartPos = e.position;
+  hasPitchPreview = false;
   dragging = true;
   return true;
 }
 
-bool PitchToolController::mouseDrag(const juce::MouseEvent& e,
-                                    std::vector<Note*>& selectedNotes,
+bool PitchToolController::mouseDrag(juce::Point<float> position, bool shiftHeld,
                                     const CoordinateMapper& mapper)
 {
-  juce::ignoreUnused(selectedNotes);
-
   if (!dragging)
     return false;
 
-  const float deltaX = e.position.x - dragStartPos.x;
-  const float deltaY = e.position.y - dragStartPos.y;
+  if (PitchToolHandles::isBoundary(activeHandleType) && shiftHeld)
+  {
+    // Keep the diamond anchored while Shift+wheel edits the transition.
+    dragStartPos.x = position.x;
+    return true;
+  }
+  const float deltaX = position.x - dragStartPos.x;
+  const float deltaY = position.y - dragStartPos.y;
 
   applyOperation(affectedNotes, activeHandleType, deltaX, deltaY, mapper);
+  if (PitchToolHandles::isBoundary(activeHandleType))
+    dragStartPos.x = position.x;
   return true;
 }
 
-bool PitchToolController::mouseUp(const juce::MouseEvent& e,
-                                  PitchUndoManager* undoManager,
-                                  std::function<void(int, int)> onRangeChanged)
+bool PitchToolController::isNeutralBoundaryEdit() const
 {
-  juce::ignoreUnused(e);
+  return PitchToolHandles::isBoundary(activeHandleType) && activeHandleNote &&
+         !activeHandleNote->getEdgePitch().active();
+}
 
+bool PitchToolController::resetToDefault(const PitchToolHandles::Handle& handle,
+                                         const std::vector<Note*>& selectedNotes,
+                                         PitchUndoManager* undoManager)
+{
+  if (dragging || !begin(handle, selectedNotes))
+    return false;
+  using T = PitchToolHandles::HandleType;
+  const auto type = handle.type;
+  applyValues(affectedNotes, type, [type](const TransformParams&) {
+    if (PitchToolHandles::isBoundary(type))
+      return EdgePitch{}.leftFade;
+    return type == T::Vibrato || type == T::PitchDrift ||
+           type == T::TiltLeft || type == T::TiltRight ? 1.0f : 0.0f;
+  });
+  return mouseUp(undoManager);
+}
+
+bool PitchToolController::adjustFade(const PitchToolHandles::Handle& handle, float delta,
+                                     PitchUndoManager* undoManager)
+{
+  const bool held = dragging;
+  const auto type = held ? activeHandleType : handle.type;
+  if (!PitchToolHandles::isBoundary(type) || (!held && !begin(handle, {})))
+    return false;
+  const auto edge = activeHandleNote->getEdgePitch();
+  const float width = type == PitchToolHandles::HandleType::BoundaryLeft
+                          ? edge.leftFade : edge.rightFade;
+  applyValues(affectedNotes, type, [=](const TransformParams&) { return width + delta; });
+  return held || mouseUp(undoManager);
+}
+
+bool PitchToolController::mouseUp(PitchUndoManager* undoManager)
+{
   if (!dragging)
     return false;
 
-  if (activeHandleType == PitchToolHandles::HandleType::Amplitude && project)
+  const bool layoutOnly = isNeutralBoundaryEdit();
+  const auto type = activeHandleType;
+  dragging = false;
+  activeHandleType = PitchToolHandles::HandleType::None;
+  activeHandleNote = nullptr;
+  auto notes = std::move(affectedNotes);
+  auto before = std::move(originalParams);
+
+  if (layoutOnly && project)
   {
-    std::vector<float> before, after;
-    for (size_t i = 0; i < affectedNotes.size(); ++i)
+    // Boundary gestures always target one note, including a held-wheel drag.
+    auto& note = *notes.front();
+    const auto& edge = note.getEdgePitch();
+    if (edge != before.front().edgePitch)
     {
-      before.push_back(originalParams[i].volumeDb);
-      after.push_back(affectedNotes[i] ? affectedNotes[i]->getVolumeDb() : before.back());
-    }
-    auto action = std::make_unique<AmplitudeAction>(
-        *project, affectedNotes, before, after, onAmplitudeEdited);
-    dragging = false;
-    activeHandleType = PitchToolHandles::HandleType::None;
-    activeHandleNote = nullptr;
-    affectedNotes.clear();
-    originalParams.clear();
-    if (before != after)
-    {
+      auto action = std::make_unique<EdgeLayoutAction>(
+          *project, note, before.front().edgePitch, edge, onEdgeLayoutEdited);
       action->redo();
       if (undoManager) undoManager->addAction(std::move(action));
     }
     return true;
   }
 
-  // The drag previews through rebuildDeltaForNotes(), which leaves basePitch
-  // as it was. Commit through the same full rebuild PitchToolAction's undo and
-  // redo use, so the edit renders from the curves its undo would reproduce.
+  if (type == PitchToolHandles::HandleType::Amplitude && project)
+  {
+    std::vector<float> oldGain, newGain;
+    for (size_t i = 0; i < notes.size(); ++i)
+    {
+      oldGain.push_back(before[i].volumeDb);
+      newGain.push_back(notes[i] ? notes[i]->getVolumeDb() : oldGain.back());
+    }
+    if (oldGain != newGain)
+    {
+      auto action = std::make_unique<AmplitudeAction>(
+          *project, notes, oldGain, newGain, onAmplitudeEdited);
+      action->redo();
+      if (undoManager) undoManager->addAction(std::move(action));
+    }
+    return true;
+  }
+
+  // A click, a wheel tick at a limit, or returning to the initial value must
+  // leave any pending synthesis work exactly as it was before the gesture.
+  if (!hasPitchPreview) return true;
+  hasPitchPreview = false;
+
+  int minFrame = std::numeric_limits<int>::max();
+  int maxFrame = std::numeric_limits<int>::min();
+  std::vector<TransformParams> newParams;
+  newParams.reserve(notes.size());
+  for (size_t i = 0; i < notes.size(); ++i)
+  {
+    auto* note = notes[i];
+    newParams.push_back(note ? TransformParams::fromNote(*note) : TransformParams{});
+    if (!note || sameParams(before[i], newParams.back())) continue;
+    note->markDirty();
+    note->markSynthDirty();
+    minFrame = std::min(minFrame, note->getStartFrame());
+    maxFrame = std::max(maxFrame, note->getEndFrame());
+  }
+
+  if (minFrame > maxFrame) return true;
+  // Preview recomposes delta only. Commit through the same full rebuild as
+  // PitchToolAction's undo and redo, then mark the affected render range.
   if (project)
   {
-    for (auto* note : affectedNotes)
-      if (note)
-        note->markSynthDirty();
     PitchCurveProcessor::rebuildBaseFromNotes(*project);
+    project->markNoteEditDirtyRange(minFrame, maxFrame);
   }
-
-  // Capture new transformation parameters (not curves)
-  std::vector<TransformParams> newParams;
-  newParams.reserve(affectedNotes.size());
-  for (auto* note : affectedNotes)
-  {
-    if (note)
-      newParams.push_back(TransformParams::fromNote(*note));
-    else
-      newParams.emplace_back();
-  }
-
-  // Fix oldParams to store live midiNote (with tilt mean) for correct undo/redo
-  // originalParams stores baseline midiNote (without tilt mean) for applyOperation,
-  // but undo/redo needs the live midiNote value
-  std::vector<TransformParams> undoOldParams = originalParams;
-  for (size_t i = 0; i < undoOldParams.size(); ++i)
-  {
-    const float tiltMean = (undoOldParams[i].tiltLeft + undoOldParams[i].tiltRight) / 2.0f;
-    undoOldParams[i].midiNote += tiltMean;
-  }
-
-  auto action = std::make_unique<PitchToolAction>(
-      project, affectedNotes, undoOldParams, newParams, onRangeChanged);
-
   if (undoManager)
-    undoManager->addAction(std::move(action));
+    undoManager->addAction(std::make_unique<PitchToolAction>(
+        project, notes, before, newParams));
 
-  if (onRangeChanged)
-  {
-    for (auto* note : affectedNotes)
-    {
-      if (note)
-        onRangeChanged(note->getStartFrame(), note->getEndFrame());
-    }
-  }
-
-  dragging = false;
-  activeHandleType = PitchToolHandles::HandleType::None;
-  activeHandleNote = nullptr;
-  affectedNotes.clear();
-  originalParams.clear();
+  if (onPitchEditFinished) onPitchEditFinished();
   return true;
 }
 
@@ -194,133 +239,111 @@ void PitchToolController::applyOperation(std::vector<Note*>& notes,
                                          float dragDeltaY,
                                          const CoordinateMapper& mapper)
 {
-  if (!project)
-    return;  // Cannot proceed without project reference
+  using T = PitchToolHandles::HandleType;
+  if (PitchToolHandles::isBoundary(type))
+  {
+    const float width = mapper.timeToX(mapper.framesToSeconds(
+        activeHandleNote->getEndFrame() - activeHandleNote->getStartFrame()));
+    auto edge = activeHandleNote->getEdgePitch();
+    // Keep fractional boundary adjustments possible even on a few-pixel note.
+    const float offset = dragDeltaX / std::max(48.0f, width);
+    const float gap = std::max(0.02f, (edge.leftFade + edge.rightFade) * 0.5f);
+    if (type == T::BoundaryLeft)
+      edge.leftBoundary = std::max(std::max(0.01f, edge.leftFade * 0.5f),
+                                    std::min(edge.rightBoundary - gap, edge.leftBoundary + offset));
+    else
+      edge.rightBoundary = std::min(std::min(0.99f, 1.0f - edge.rightFade * 0.5f),
+                                     std::max(edge.leftBoundary + gap, edge.rightBoundary + offset));
+    activeHandleNote->setEdgePitch(edge);
+    const auto adjusted = activeHandleNote->getEdgePitch();
+    const float fade = type == T::BoundaryLeft ? adjusted.leftFade : adjusted.rightFade;
+    applyValues(notes, type, [fade](const TransformParams&) { return fade; });
+    return;
+  }
+  // Drag up raises: the pitch axis for formant, a fixed scale for
+  // the rest so the feel does not change with the zoom.
+  const float semitoneDelta = -dragDeltaY / juce::jmax(1.0f, mapper.getPixelsPerSemitone());
+  applyValues(notes, type, [=](const TransformParams& original) -> float {
+    switch (type)
+    {
+      case T::Amplitude:
+        // Ten pixels per dB.
+        return juce::jlimit(-60.0f, 24.0f,
+                            std::round((original.volumeDb - dragDeltaY / 10.0f) * 10.0f) / 10.0f);
+      case T::TiltLeft: return original.edgePitch.leftScale - dragDeltaY / 100.0f;
+      case T::TiltRight: return original.edgePitch.rightScale - dragDeltaY / 100.0f;
+      case T::Formant: return std::round((original.formantShift + semitoneDelta) * 10.0f) / 10.0f;
+      case T::PitchDrift: return original.pitchDrift - dragDeltaY / 100.0f;
+      case T::Vibrato: return original.vibrato - dragDeltaY / 100.0f;
+      // Dragging into the note smooths more: 5 px per frame, 5 to 50 frames.
+      case T::SmoothLeft:
+        return static_cast<float>(juce::jlimit(5, 50, 5 + static_cast<int>(dragDeltaX / 5.0f)));
+      case T::SmoothRight:
+        return static_cast<float>(juce::jlimit(5, 50, 5 + static_cast<int>(-dragDeltaX / 5.0f)));
+      default: return 0.0f;
+    }
+  });
+}
 
-  const float pixelsPerSemitone = juce::jmax(1.0f, mapper.getPixelsPerSemitone());
-  const float semitoneDelta = -dragDeltaY / pixelsPerSemitone;
+void PitchToolController::applyValues(
+    std::vector<Note*>& notes, PitchToolHandles::HandleType type,
+    const std::function<float(const TransformParams&)>& valueFor)
+{
+  using T = PitchToolHandles::HandleType;
+  if (!project || type == T::None)
+    return;
 
-  // Debug logging
-
+  const bool editsPitch = type != T::Amplitude && !isNeutralBoundaryEdit();
+  bool pitchChanged = false;
   for (size_t i = 0; i < notes.size(); ++i)
   {
     auto* note = notes[i];
     if (!note || i >= originalParams.size())
       continue;
 
-    // Restore original parameters before applying new transformation
+    // Every step of the edit starts from the note as it was before it.
     const auto& origParams = originalParams[i];
-    if (type == PitchToolHandles::HandleType::Amplitude)
+    const float value = valueFor(origParams);
+    if (type == T::Amplitude)
     {
-      // Ten pixels per dB, independent of pitch zoom. Leave pitch state alone.
-      note->setVolumeDb(juce::jlimit(-60.0f, 24.0f,
-          std::round((origParams.volumeDb - dragDeltaY / 10.0f) * 10.0f) / 10.0f));
+      // A gain edit: pitch state is left alone.
+      note->setVolumeDb(value);
       continue;
     }
-    origParams.applyToNote(*note);
-
-    // Apply new transformation by updating the appropriate parameter
+    // A held diamond can move and change width in one undo gesture.
+    auto edge = note->getEdgePitch();
+    const float available = 2.0f * (edge.rightBoundary - edge.leftBoundary);
+    if (!PitchToolHandles::isBoundary(type))
+      origParams.applyToNote(*note);
     switch (type)
     {
-      case PitchToolHandles::HandleType::TiltLeft:
-      {
-        // Drag UP = positive semitoneDelta = left edge goes UP
-        const float amount = semitoneDelta;
-        note->setTiltLeft(origParams.tiltLeft + amount);
-        
-        // Calculate tilt mean shift
-        const float newTiltMean = (note->getTiltLeft() + note->getTiltRight()) / 2.0f;
-        note->setMidiNote(origParams.midiNote + newTiltMean);
+      case T::BoundaryLeft:
+        edge.leftFade = std::min(value, available - edge.rightFade);
+        note->setEdgePitch(edge);
         break;
-      }
-      case PitchToolHandles::HandleType::TiltRight:
-      {
-        const float amount = semitoneDelta;
-        note->setTiltRight(origParams.tiltRight + amount);
-        
-        // Calculate tilt mean shift
-        const float newTiltMean = (note->getTiltLeft() + note->getTiltRight()) / 2.0f;
-        note->setMidiNote(origParams.midiNote + newTiltMean);
+      case T::BoundaryRight:
+        edge.rightFade = std::min(value, available - edge.leftFade);
+        note->setEdgePitch(edge);
         break;
-      }
-      case PitchToolHandles::HandleType::Formant:
-      {
-        note->setFormantShift(std::round((origParams.formantShift + semitoneDelta) * 10.0f) / 10.0f);
-        note->setMidiNote(origParams.midiNote + (origParams.tiltLeft + origParams.tiltRight) * 0.5f);
-        break;
-      }
-      case PitchToolHandles::HandleType::PitchDrift:
-      {
-        note->setPitchDrift(origParams.pitchDrift - dragDeltaY / 100.0f);
-        note->setMidiNote(origParams.midiNote + (origParams.tiltLeft + origParams.tiltRight) * 0.5f);
-        break;
-      }
-      case PitchToolHandles::HandleType::Vibrato:
-      {
-        // Additive accumulation from original value (consistent with tilt handles)
-        // Drag UP increases modulation; drag DOWN decreases it.
-        const float dragDelta = -dragDeltaY / 100.0f;
-        const float newScale = origParams.vibrato + dragDelta;
-        note->setVibrato(newScale);
-        
-        // Preserve tilt offset when adjusting vibrato.
-        const float currentTiltMean = (note->getTiltLeft() + note->getTiltRight()) / 2.0f;
-        note->setMidiNote(origParams.midiNote + currentTiltMean);
-        break;
-      }
-      case PitchToolHandles::HandleType::SmoothLeft:
-      {
-        // Drag RIGHT (positive X) into note = more smoothing
-        // 5px per additional frame, range [5, 50]
-        const int transitionFrames = juce::jlimit(5, 50, 5 + static_cast<int>(dragDeltaX / 5.0f));
-        note->setSmoothLeftFrames(transitionFrames);
-        
-        // Preserve tilt offset when adjusting smoothing
-        const float currentTiltMean = (note->getTiltLeft() + note->getTiltRight()) / 2.0f;
-        note->setMidiNote(origParams.midiNote + currentTiltMean);
-        break;
-      }
-      case PitchToolHandles::HandleType::SmoothRight:
-      {
-        // Drag LEFT (negative X) into note = more smoothing
-        // Use -dragDeltaX so LEFT drag increases frames
-        const int transitionFrames = juce::jlimit(5, 50, 5 + static_cast<int>(-dragDeltaX / 5.0f));
-        note->setSmoothRightFrames(transitionFrames);
-        
-        // Preserve tilt offset when adjusting smoothing
-        const float currentTiltMean = (note->getTiltLeft() + note->getTiltRight()) / 2.0f;
-        note->setMidiNote(origParams.midiNote + currentTiltMean);
-        break;
-      }
-      case PitchToolHandles::HandleType::None:
-      default:
-        continue;  // Skip this note
+      case T::TiltLeft: edge.leftScale = value; note->setEdgePitch(edge); break;
+      case T::TiltRight: edge.rightScale = value; note->setEdgePitch(edge); break;
+      case T::Formant: note->setFormantShift(value); break;
+      case T::PitchDrift: note->setPitchDrift(value); break;
+      case T::Vibrato: note->setVibrato(value); break;
+      case T::SmoothLeft: note->setSmoothLeftFrames(static_cast<int>(value)); break;
+      case T::SmoothRight: note->setSmoothRightFrames(static_cast<int>(value)); break;
+      default: break;
     }
-
-    note->markDirty();
+    if (editsPitch && !pitchChanged)
+      pitchChanged = !sameParams(origParams, TransformParams::fromNote(*note));
   }
 
-  if (type == PitchToolHandles::HandleType::Amplitude)
+  // Recompose once more on returning to the starting value to remove the
+  // last preview. Only mouseUp can mark a range for synthesis.
+  if (pitchChanged || hasPitchPreview)
   {
-    if (onPitchEdited) onPitchEdited();
-    return;
-  }
-
-  // NON-DESTRUCTIVE: Recompose only the affected notes' delta + f0
-  // This is much faster than rebuildBaseFromNotes() which rebuilds everything
-  PitchCurveProcessor::rebuildDeltaForNotes(*project, notes);
-  
-  // Mark dirty range for synthesis
-  if (!notes.empty())
-  {
-    int minFrame = std::numeric_limits<int>::max();
-    int maxFrame = std::numeric_limits<int>::min();
-    for (const auto* note : notes)
-    {
-      minFrame = std::min(minFrame, note->getStartFrame());
-      maxFrame = std::max(maxFrame, note->getEndFrame());
-    }
-    project->markNoteEditDirtyRange(minFrame, maxFrame);
+    PitchCurveProcessor::rebuildDeltaForNotes(*project, notes);
+    hasPitchPreview = pitchChanged;
   }
 
   // Trigger visual update
@@ -338,15 +361,13 @@ void PitchToolController::cancel()
   {
     if (i < originalParams.size() && affectedNotes[i])
     {
-      const auto& params = originalParams[i];
-      params.applyToNote(*affectedNotes[i]);
-      
-      // Restore midiNote with tilt mean (params.midiNote is baseline without tilt)
-      const float tiltMean = (params.tiltLeft + params.tiltRight) / 2.0f;
-      affectedNotes[i]->setMidiNote(params.midiNote + tiltMean);
+      originalParams[i].applyToNote(*affectedNotes[i]);
     }
   }
 
+  if (project && hasPitchPreview)
+    PitchCurveProcessor::rebuildDeltaForNotes(*project, affectedNotes);
+  hasPitchPreview = false;
   dragging = false;
   activeHandleType = PitchToolHandles::HandleType::None;
   activeHandleNote = nullptr;

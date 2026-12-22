@@ -89,12 +89,7 @@ void SettingsManager::applySettings()
   loadConfig();
 
   if (vocoder)
-  {
-    vocoder->setExecutionDevice(device);
-    vocoder->setExecutionDeviceId(getGPUDeviceId());
-    if (vocoder->isLoaded())
-      vocoder->reloadModel();
-  }
+    vocoder->setExecutionConfigAsync(device, getGPUDeviceId());
 
   if (onSettingsChanged)
     onSettingsChanged();

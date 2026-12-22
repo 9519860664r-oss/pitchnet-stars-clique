@@ -154,8 +154,6 @@ void MainComponent::openProjectFile(const juce::File &file) {
                 }
                 if (audioData.cleanedF0.empty())
                   audioData.cleanedF0 = audioData.rawF0;
-                if (audioData.denseF0.empty())
-                  audioData.denseF0 = audioData.f0;
 
                 if (audioData.basePitch.empty() || audioData.deltaPitch.empty()) {
                   if (!audioData.f0.empty()) {
@@ -210,31 +208,7 @@ void MainComponent::openProjectFile(const juce::File &file) {
                   }
                 }
 
-                if (auto *vocoder = safeThis->editorController
-                                        ? safeThis->editorController->getVocoder()
-                                        : nullptr;
-                    vocoder && !vocoder->isLoaded()) {
-                  auto modelPath = PlatformPaths::getVocoderModelFile();
-                  if (modelPath.exists()) {
-                    if (!vocoder->loadModel(modelPath)) {
-                      juce::AlertWindow::showMessageBoxAsync(
-                          juce::AlertWindow::WarningIcon, TR("error.inference_failed"),
-                          TR("error.vocoder_load_failed") + "\n" +
-                              modelPath.getFullPathName() + "\n\n" +
-                              TR("error.check_model_install"));
-                      safeThis->isLoadingAudio = false;
-                      return;
-                    }
-                  } else {
-                    juce::AlertWindow::showMessageBoxAsync(
-                        juce::AlertWindow::WarningIcon, TR("error.missing_model"),
-                        TR("error.vocoder_not_found") + "\n" +
-                            modelPath.getFullPathName() + "\n\n" +
-                            TR("error.install_models"));
-                    safeThis->isLoadingAudio = false;
-                    return;
-                  }
-                }
+                safeThis->prepareVocoderForEngine();
 
                 // Skip full re-analysis; run vocoder from loaded edits.
                 const int totalFrames = std::max(
@@ -413,29 +387,7 @@ void MainComponent::loadAudioFile(const juce::File &file) {
 
         safeThis->fitAnalyzedPitchRangeToView(*project);
 
-        if (auto *vocoder = safeThis->editorController
-                                ? safeThis->editorController->getVocoder()
-                                : nullptr;
-            vocoder && !vocoder->isLoaded()) {
-          auto modelPath = PlatformPaths::getVocoderModelFile();
-          if (modelPath.exists()) {
-            if (!vocoder->loadModel(modelPath)) {
-              juce::AlertWindow::showMessageBoxAsync(
-                  juce::AlertWindow::WarningIcon, TR("error.inference_failed"),
-                  TR("error.vocoder_load_failed") + "\n" +
-                      modelPath.getFullPathName() + "\n\n" +
-                      TR("error.check_model_install"));
-              return;
-            }
-          } else {
-            juce::AlertWindow::showMessageBoxAsync(
-                juce::AlertWindow::WarningIcon, TR("error.missing_model"),
-                TR("error.vocoder_not_found") + "\n" +
-                    modelPath.getFullPathName() + "\n\n" +
-                    TR("error.install_models"));
-            return;
-          }
-        }
+        safeThis->prepareVocoderForEngine();
 
         safeThis->repaint();
         safeThis->isLoadingAudio = false;

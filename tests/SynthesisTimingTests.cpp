@@ -7,12 +7,15 @@
 // pin both down.
 
 #include "../Source/Utils/Constants.h"
+#include "../Source/Audio/Synthesis/LocalPitchMask.h"
 #include "../Source/Utils/MelSpectrogram.h"
 #include "../Source/Utils/TimelineFrameSnap.h"
 #include "TestAssert.h"
+#include "../Source/Utils/StereoRender.h"
 
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -61,6 +64,22 @@ void melFrameCountIsUnchanged() {
   }
 }
 
+void silentMelKeepsTheLogFloorAndQuietSignal() {
+  MelSpectrogram mel(SAMPLE_RATE, N_FFT, HOP_SIZE, NUM_MELS, FMIN, FMAX);
+  std::vector<float> audio(12 * HOP_SIZE, 0.0f);
+  const auto silence = mel.compute(audio.data(), static_cast<int>(audio.size()));
+  CHECK(silence[0][0] < 0.0f);
+  for (const auto &frame : silence)
+    CHECK(frame == silence.front());
+
+  audio[6 * HOP_SIZE + HOP_SIZE / 2] = 0.0001f;
+  const auto signal = mel.compute(audio.data(), static_cast<int>(audio.size()), 1);
+  CHECK(signal[0] == std::vector<float>(NUM_MELS, 0.0f));
+  CHECK(signal[1] == silence[1]);
+  CHECK(signal[6] != silence[6]);
+  CHECK(signal.back() == silence.back());
+}
+
 void captureOffsetSnapsToFrameGrid() {
   const double hopSeconds =
       static_cast<double>(HOP_SIZE) / static_cast<double>(SAMPLE_RATE);
@@ -85,12 +104,87 @@ void captureOffsetSnapsToFrameGrid() {
   CHECK(TimelineFrameSnap::snapToFrameGrid(-1.0, 48000.0).offsetSeconds == 0.0);
 }
 
+void neutralPitchRequiresReliableOriginalAnalysis() {
+  const std::vector<float> source{100, 200, 200, 200, 200, 0, 200};
+  const std::vector<float> target{200.001f, 200.01f, 200, 200, 0,
+                                  std::numeric_limits<float>::quiet_NaN()};
+  const std::vector<float> formants{0, 0, 0, -1, 0, 0};
+  const std::vector<bool> moved{false, false, true, false, false, false};
+  const auto neutral =
+      localPitchMask::neutralFrames(source, 1, target, formants, moved);
+  CHECK(neutral.size() == target.size());
+  CHECK(neutral[0]); // Allow pitch conversion roundoff.
+  for (size_t i = 1; i < neutral.size(); ++i)
+    CHECK(!neutral[i]); // Fine edit, retiming, formant, invalid source/target.
+  CHECK(localPitchMask::neutralFrames({}, 0, target, formants, moved).empty());
+  CHECK(localPitchMask::neutralFrames(source, 2, target, formants, moved).empty());
+  CHECK(localPitchMask::neutralFrames(source, 1, target, {}, moved).empty());
+}
+
+void localPitchMaskPreservesFlatSectionsAndProtectsEdits() {
+  constexpr int frames = 36, hop = 64;
+  std::vector<bool> neutral(frames, true);
+  neutral[8] = neutral[10] = neutral[25] = false;
+  std::vector<float> mask(frames * hop, 1.0f);
+  mask[8 * hop] = 0.0f; // Existing sibilant preservation wins.
+  mask[25 * hop] = 0.3f;
+  int searches = 0;
+  auto center = [&](int nominal, int radius, int) {
+    ++searches;
+    return nominal + (searches % 2 == 0 ? -radius : radius);
+  };
+  localPitchMask::apply(mask, neutral, hop, center);
+  CHECK(searches == 4); // The single-frame pitch crossing stays wet.
+  CHECK(mask[8 * hop] == 0.0f && mask[25 * hop] == 0.3f);
+  for (int s = 0; s < frames * hop; ++s) {
+    CHECK(mask[s] >= 0.0f && mask[s] <= 1.0f);
+    const int f = s / hop;
+    if (f < 6 || (f >= 13 && f < 23) || f >= 28)
+      CHECK(mask[s] == 0.0f);
+    if (((f >= 7 && f < 12) || (f >= 24 && f < 27)) &&
+        s != 8 * hop && s != 25 * hop)
+      CHECK(mask[s] == 1.0f);
+  }
+  for (int s = 6 * hop; s < 7 * hop; ++s)
+    CHECK(mask[s] >= mask[s - 1] && mask[s] - mask[s - 1] < 0.05f);
+
+  mask.assign(frames * hop, 1.0f);
+  localPitchMask::apply(mask, {}, hop, center);
+  CHECK(mask == std::vector<float>(frames * hop, 1.0f));
+  localPitchMask::apply(mask, std::vector<bool>(frames, true), hop, center);
+  CHECK(mask == std::vector<float>(frames * hop, 0.0f));
+  // Existing dry sibilant windows need no waveform splice search.
+  localPitchMask::apply(mask, neutral, hop, center);
+  CHECK(mask == std::vector<float>(frames * hop, 0.0f));
+  CHECK(searches == 4);
+}
+
+void stereoRenderKeepsChannelBalanceAndPolarity()
+{
+  const float reference[] = {0.5f, -0.5f, 0.5f, -0.5f};
+  const float quieter[] = {0.25f, -0.25f, 0.25f, -0.25f};
+  const float silent[] = {0.0f, 0.0f, 0.0f, 0.0f};
+  const float side[] = {0.125f, 0.125f, -0.125f, -0.125f};
+  const float inverted[] = {-0.5f, 0.5f, -0.5f, 0.5f};
+  CHECK(StereoRender::projection(reference, quieter, 4) == 0.5f);
+  CHECK(StereoRender::projection(reference, silent, 4) == 0.0f);
+  CHECK(StereoRender::projection(reference, side, 4) == 0.0f);
+  CHECK(StereoRender::projection(reference, inverted, 4) == -1.0f);
+  CHECK(StereoRender::replaceSharedSignal(quieter[0], reference[0], 0.25f, 0.5f) == 0.125f);
+  CHECK(StereoRender::replaceSharedSignal(silent[0], reference[0], 0.25f, 0.0f) == 0.0f);
+  CHECK(StereoRender::replaceSharedSignal(inverted[0], reference[0], 0.25f, -1.0f) == -0.25f);
+}
+
 } // namespace
 
 int main() {
   melFrameIsCentredOnItsVocoderOutput();
   melFrameCountIsUnchanged();
+  silentMelKeepsTheLogFloorAndQuietSignal();
   captureOffsetSnapsToFrameGrid();
+  neutralPitchRequiresReliableOriginalAnalysis();
+  localPitchMaskPreservesFlatSectionsAndProtectsEdits();
+  stereoRenderKeepsChannelBalanceAndPolarity();
   std::printf("SynthesisTimingTests passed\n");
   return 0;
 }

@@ -15,6 +15,9 @@
 #include "../Utils/PitchCurveProcessor.h"
 #include "../Utils/ScaleUtils.h"
 #include "../Utils/PitchMacroScope.h"
+#include "../Utils/NaturalPitch.h"
+#include "../Utils/DoubleTuning.h"
+#include "../Undo/PitchToolAction.h"
 #include "../Undo/UndoActions.h"
 #include <algorithm>
 #include <cmath>
@@ -333,6 +336,140 @@ void PianoRollWorkspaceView::dismissPitchCenterPopup()
   QuantizePitchDialog::dismissPopup();
 }
 
+namespace
+{
+struct PitchCenterSnapshot
+{
+  float midi, drift, amount, naturalness, linkMidi;
+  std::vector<float> baked, linkContour;
+  Note::PitchCenterLayerPtr layer;
+
+  explicit PitchCenterSnapshot(const Note& note)
+    : midi(note.getMidiNote()), drift(note.getPitchDrift()),
+      amount(note.getPitchCenterMacro()), naturalness(note.getPitchNaturalness()),
+      linkMidi(note.getUnisonTargetMidi()), baked(note.getBakedDeltaPitch()),
+      linkContour(note.getUnisonTargetDelta()), layer(note.getPitchCenterLayer()) {}
+
+  bool soundsLike(const Note& note) const
+  {
+    return std::abs(midi - note.getMidiNote()) <= 0.0001f &&
+           std::abs(drift - note.getPitchDrift()) <= 0.0001f &&
+           !DoubleTuning::unisonContourChanged(note.getBakedDeltaPitch(), baked, {});
+  }
+
+  void restore(Note& note) const
+  {
+    note.setMidiNoteFromPitchCorrection(note.rebaseUnisonMidi(midi, linkMidi));
+    note.setPitchDrift(drift);
+    note.setPitchCenterMacro(amount);
+    note.setPitchNaturalness(naturalness);
+    note.setPitchCenterLayer(layer);
+    if (note.hasUnisonTarget() && !linkContour.empty() &&
+        note.getUnisonTargetDelta() != linkContour)
+    {
+      auto rebased = note.getUnisonTargetDelta();
+      DoubleTuning::carryContourEdits(rebased, baked, linkContour);
+      note.setBakedDeltaPitch(std::move(rebased));
+    }
+    else
+      note.setBakedDeltaPitch(baked);
+  }
+};
+
+struct PitchCenterEdit
+{
+  PitchUndoTarget target;
+  PitchCenterSnapshot before, after, rendered;
+  float sourceMidi;
+  std::vector<float> sourceBaked;
+  NaturalPitch::Analysis analysis;
+  bool manual;
+
+  const std::vector<float>& sourceCurve(const Note& note) const
+  {
+    if (!sourceBaked.empty()) return sourceBaked;
+    return note.hasOriginalDeltaPitch() ? note.getOriginalDeltaPitch() : note.getDeltaPitch();
+  }
+
+  PitchCenterEdit(Project& project, const Note& note)
+    : target(&project, &note), before(note), after(note), rendered(note),
+      sourceMidi(note.hasUnisonTarget() ? note.getMidiNote() : note.getLastNonMacroMidiNote()),
+      sourceBaked(note.getBakedDeltaPitch()), manual(note.hasManualPitchEdit() ||
+          std::abs(note.getPitchOffset()) > 0.0001f || std::abs(note.getDeltaOffset()) > 0.0001f)
+  {
+    const bool linked = note.hasUnisonTarget();
+    if (note.hasActivePitchCenterLayer() && before.layer->linked == linked)
+    {
+      sourceBaked = before.layer->sourceBaked;
+      if (linked)
+      {
+        sourceMidi = before.linkMidi + before.layer->sourceMidi;
+        sourceBaked = note.relativePitchContour(std::move(sourceBaked), 1.0f);
+      }
+    }
+    if (linked)
+      manual |= std::abs(sourceMidi - before.linkMidi) > 0.0001f ||
+                DoubleTuning::unisonContourChanged(sourceBaked, before.linkContour, {});
+    else
+      manual |= !sourceBaked.empty();
+    analysis = NaturalPitch::analyse(note, project.getAudioData(), sourceCurve(note));
+  }
+
+  void preview(Note& note, const QuantizePitchDialog::Settings& settings, float destination)
+  {
+    // Return every excluded control to the popup-open state, including when
+    // Include hand-edited is turned back off during an audition.
+    before.restore(note);
+    if (manual && !settings.includeManual) return;
+    if (settings.driftEdited)
+      note.setPitchDrift(1.0f - settings.drift * 0.01f);
+    if (!settings.centerEdited && !(settings.naturalnessEdited && before.amount > 0.0f)) return;
+
+    const float amount = settings.centerEdited ? settings.center : before.amount;
+    if (amount <= 0.0f && before.amount < 0.0f) return;
+    const float strength = amount * 0.01f;
+    const float naturalness = settings.naturalnessEdited ? settings.naturalness : before.naturalness;
+    const float deviation = sourceMidi - destination;
+    const float move = NaturalPitch::preserveBase(note) ? 0.0f :
+        NaturalPitch::shift(deviation, strength, settings.snapToScale);
+    auto corrected = NaturalPitch::correct(note, sourceCurve(note), analysis, deviation,
+                                         strength, settings.snapToScale, naturalness * 0.01f);
+    const bool adjusted = !corrected.empty();
+    note.setPitchCenterMacro(amount);
+    note.setPitchNaturalness(amount > 0.0f ? naturalness : before.naturalness);
+    note.setMidiNoteFromPitchCorrection(note.rebaseUnisonMidi(sourceMidi + move, before.linkMidi));
+    if (note.hasUnisonTarget())
+    {
+      // Store only our local differences. Unison owns both its reference and
+      // its automatic target; correcting a double must never move its lead.
+      auto curve = adjusted ? std::move(corrected) : sourceBaked;
+      if (note.getUnisonTargetDelta() != before.linkContour)
+      {
+        auto rebased = note.getUnisonTargetDelta();
+        DoubleTuning::carryContourEdits(rebased, curve, before.linkContour);
+        curve = std::move(rebased);
+      }
+      note.setBakedDeltaPitch(std::move(curve));
+      if (adjusted || std::abs(move) > 0.0001f)
+      {
+        auto local = sourceBaked;
+        if (local.size() == before.linkContour.size())
+          for (size_t i = 0; i < local.size(); ++i) local[i] -= before.linkContour[i];
+        note.rememberPitchCenterSource(std::move(local), true, sourceMidi - before.linkMidi);
+      }
+      else if (before.layer && before.layer->linked)
+        note.setPitchCenterLayer({});
+    }
+    else
+    {
+      note.setBakedDeltaPitch(adjusted ? std::move(corrected) : sourceBaked);
+      if (adjusted) note.rememberPitchCenterSource(sourceBaked);
+      else note.setPitchCenterLayer({});
+    }
+  }
+};
+} // namespace
+
 void PianoRollWorkspaceView::showPitchCenterPopup()
 {
   dismissPitchCenterPopup();
@@ -343,117 +480,106 @@ void PianoRollWorkspaceView::showPitchCenterPopup()
                        : std::vector<TrackPitchMacroTarget>{{activeProject, {}, {}, {}}};
   if (targets.empty()) return;
 
-  struct NoteCenter {
-    Note* note;
-    float midiNote, sourceMidiNote, pitchDrift;
-    // Correct Pitch value the note remembered when the popup opened (-1:
-    // never corrected), and the one it keeps when the popup is accepted.
-    float macro = -1.0f;
-    float finalMidi = 0.0f, finalDrift = 1.0f, finalMacro = -1.0f;
-    float renderedMidi = midiNote, renderedDrift = pitchDrift;
-  };
   struct State {
     TrackPitchMacroTarget target;
-    float originalPitchCenter;
-    std::vector<NoteCenter> notes;
+    float originalPitchCenter, finalPitchCenter;
+    std::vector<PitchCenterEdit> notes;
+    bool changed = false;
   };
   auto states = std::make_shared<std::vector<State>>();
   bool anySelection = false;
   for (auto& target : targets)
     anySelection |= pitchMacroScopeHasSelection(*target.project, track, target.frames);
-  for (auto& target : targets) {
-    State state{target, target.project->getPitchCenter(), {}};
-    for (auto* note : collectPitchMacroEditNotes(*target.project, track, target.frames,
-                                                 anySelection))
-      if (!note->hasUnisonSource()) // doubles in unison follow their lead
-      state.notes.push_back({note, note->getMidiNote(), note->getLastNonMacroMidiNote(),
-                             note->getPitchDrift(), note->getPitchCenterMacro()});
-    states->push_back(std::move(state));
-  }
-  // The popup opens with the value the notes keep from the last applied
-  // correction when they all share one; otherwise (never corrected, or
-  // different values) with 0.
   std::vector<float> remembered;
-  for (const auto& state : *states)
-    for (const auto& center : state.notes) remembered.push_back(center.macro);
-  auto amount = std::make_shared<float>(NoteMacros::rememberedMacroValue(remembered));
+  std::vector<float> naturalness;
+  for (auto& target : targets) {
+    const float amount = target.project->getPitchCenter();
+    State state{target, amount, amount, {}};
+    for (auto* note : collectPitchMacroEditNotes(*target.project, track, target.frames, anySelection)) {
+      PitchCenterEdit edit(*target.project, *note);
+      if (!edit.analysis.voiced) continue;
+      remembered.push_back(edit.before.amount);
+      naturalness.push_back(edit.before.naturalness);
+      state.notes.push_back(std::move(edit));
+    }
+    if (!state.notes.empty()) states->push_back(std::move(state));
+  }
+  if (states->empty()) return;
+
   auto previewEdited = std::make_shared<bool>(false);
   auto safeThis = juce::Component::SafePointer<PianoRollWorkspaceView>(this);
-  const auto refreshCurves = [safeThis, states] {
+  // Compare with the last sound requested, not with the initial settings.
+  // Returning to zero after auditioning still needs an audio refresh.
+  const auto renderPreview = [safeThis, states] {
     if (!safeThis) return;
     safeThis->pianoRoll.endMacroCurvePreview();
     for (auto& state : *states) {
       if (state.target.isValid && !state.target.isValid()) continue;
-      PitchCurveProcessor::rebuildBaseFromNotes(*state.target.project);
-      if (state.target.onChanged) state.target.onChanged(false);
-    }
-    safeThis->pianoRoll.invalidateBasePitchCache();
-    safeThis->pianoRoll.repaint();
-    safeThis->refreshOverview();
-  };
-  // Track the last requested sound, rather than comparing with popup-open
-  // values: a later drag can return to the original and still need a render.
-  const auto renderPreview = [safeThis, states] {
-    if (!safeThis) return;
-    for (auto& state : *states) {
-      if (state.target.isValid && !state.target.isValid()) continue;
+      auto* project = state.target.project;
       int first = std::numeric_limits<int>::max(), last = -1;
-      for (auto& center : state.notes) {
-        const float midi = center.note->getMidiNote(), drift = center.note->getPitchDrift();
-        if (std::abs(midi - center.renderedMidi) <= 0.0001f &&
-            std::abs(drift - center.renderedDrift) <= 0.0001f) continue;
-        center.renderedMidi = midi;
-        center.renderedDrift = drift;
-        center.note->markDirty();
-        center.note->markSynthDirty();
-        first = std::min(first, center.note->getStartFrame());
-        last = std::max(last, center.note->getEndFrame());
+      for (auto& edit : state.notes) {
+        auto* note = edit.target.resolve(*project);
+        if (!note || edit.rendered.soundsLike(*note)) continue;
+        edit.rendered = PitchCenterSnapshot(*note);
+        note->markDirty();
+        note->markSynthDirty();
+        first = std::min(first, note->getStartFrame());
+        last = std::max(last, note->getEndFrame());
       }
       if (last < first) continue;
-      state.target.project->markNoteEditDirtyRange(first, last);
-      if (state.target.project == safeThis->pianoRoll.getProject()) {
+      PitchCurveProcessor::rebuildBaseFromNotes(*project);
+      project->markNoteEditDirtyRange(first, last);
+      if (project == safeThis->pianoRoll.getProject()) {
+        if (state.target.onChanged) state.target.onChanged(false);
         if (safeThis->pianoRoll.onPitchEdited) safeThis->pianoRoll.onPitchEdited();
         if (safeThis->pianoRoll.onPitchPreviewRenderRequested)
           safeThis->pianoRoll.onPitchPreviewRenderRequested();
       } else if (state.target.onChanged) state.target.onChanged(true);
     }
+    safeThis->pianoRoll.invalidateBasePitchCache();
+    safeThis->pianoRoll.repaint();
+    safeThis->refreshOverview();
   };
-  const auto apply = [safeThis, states, amount](bool redo) {
+  const auto apply = [safeThis, states](bool redo) {
     if (!safeThis) return;
     safeThis->pianoRoll.endMacroCurvePreview();
-    bool activeChanged = false;
+    bool activeChanged = false, activeAudio = false;
     for (auto& state : *states) {
-      if (state.target.isValid && !state.target.isValid()) continue;
+      if (!state.changed || (state.target.isValid && !state.target.isValid())) continue;
       auto* project = state.target.project;
       int first = std::numeric_limits<int>::max(), last = -1;
-      for (const auto& center : state.notes) {
-        // The value the note remembers follows undo and redo too.
-        center.note->setPitchCenterMacro(redo ? center.finalMacro : center.macro);
-        if (std::abs(center.finalMidi - center.midiNote) <= 0.0001f &&
-            std::abs(center.finalDrift - center.pitchDrift) <= 0.0001f) continue;
-        center.note->setMidiNoteFromPitchCorrection(redo ? center.finalMidi : center.midiNote);
-        center.note->setPitchDrift(redo ? center.finalDrift : center.pitchDrift);
-        center.note->markDirty();
-        center.note->markSynthDirty();
-        first = std::min(first, center.note->getStartFrame());
-        last = std::max(last, center.note->getEndFrame());
+      for (const auto& edit : state.notes) {
+        auto* note = edit.target.resolve(*project);
+        if (!note) continue;
+        const auto current = PitchCenterSnapshot(*note);
+        (redo ? edit.after : edit.before).restore(*note);
+        if (current.soundsLike(*note)) continue;
+        note->markDirty();
+        note->markSynthDirty();
+        first = std::min(first, note->getStartFrame());
+        last = std::max(last, note->getEndFrame());
       }
-      project->setPitchCenter(redo ? *amount : state.originalPitchCenter);
+      project->setPitchCenter(redo ? state.finalPitchCenter : state.originalPitchCenter);
       project->setModified(true);
       if (last >= first) {
         PitchCurveProcessor::rebuildBaseFromNotes(*project);
         project->markNoteEditDirtyRange(first, last);
       }
-      if (project == safeThis->pianoRoll.getProject()) activeChanged = true;
-      else if (state.target.onChanged) state.target.onChanged(true);
+      if (project == safeThis->pianoRoll.getProject()) {
+        activeChanged = true;
+        activeAudio |= last >= first;
+      } else if (last >= first && state.target.onChanged) state.target.onChanged(true);
+      else if (state.target.onCommit) state.target.onCommit();
     }
     safeThis->pianoRoll.invalidateBasePitchCache();
     safeThis->pianoRoll.repaint();
     safeThis->refreshOverview();
-    if (activeChanged && safeThis->pianoRoll.onPitchEdited)
+    if (activeAudio && safeThis->pianoRoll.onPitchEdited)
       safeThis->pianoRoll.onPitchEdited();
-    if (activeChanged && safeThis->pianoRoll.onPitchEditFinished)
+    if (activeAudio && safeThis->pianoRoll.onPitchEditFinished)
       safeThis->pianoRoll.onPitchEditFinished();
+    else if (activeChanged && safeThis->pianoRoll.onPitchEditCommitted)
+      safeThis->pianoRoll.onPitchEditCommitted();
   };
   class MacroAction final : public UndoableAction {
   public:
@@ -470,130 +596,87 @@ void PianoRollWorkspaceView::showPitchCenterPopup()
   };
   const auto activeState = std::find_if(states->begin(), states->end(),
       [activeProject](const State& state) { return state.target.project == activeProject; });
-  const float initialDrift = activeState == states->end() || activeState->notes.empty() ? 0.0f
-      : juce::jlimit(0.0f, 100.0f, (1.0f - activeState->notes.front().pitchDrift) * 100.0f);
+  const auto& initialState = activeState == states->end() ? states->front() : *activeState;
+  const float initialDrift = juce::jlimit(0.0f, 100.0f,
+      (1.0f - initialState.notes.front().before.drift) * 100.0f);
+  const bool mixed = std::any_of(naturalness.begin(), naturalness.end(),
+      [&](float value) { return value != naturalness.front(); });
+  const QuantizePitchDialog::Settings initial{
+      NoteMacros::rememberedMacroValue(remembered), initialDrift,
+      mixed ? Note::defaultPitchNaturalness : naturalness.front(),
+      pitchCenterSnapToScale, pitchCenterIncludeManual};
   const auto anchor = juce::Rectangle<int>(pianoCard.getRight(), pianoCard.getY(), 0, 0);
-  QuantizePitchDialog::showPopup(this, anchor, *amount, initialDrift, pitchCenterSnapToScale,
-      pitchCenterIncludeManual,
-      [this, states, targets, amount, previewEdited](float value, bool snapToScale, float drift,
-                                                     bool driftEdited, bool includeManual) {
+  QuantizePitchDialog::showPopup(this, anchor, initial,
+      [this, states, targets, previewEdited](const QuantizePitchDialog::Settings& settings) {
         *previewEdited = true;
-        *amount = value;
-        pitchCenterSnapToScale = snapToScale;
-        pitchCenterIncludeManual = includeManual;
+        pitchCenterSnapToScale = settings.snapToScale;
+        pitchCenterIncludeManual = settings.includeManual;
         std::vector<Note*> previewNotes;
         for (const auto& state : *states)
           if (state.target.project == pianoRoll.getProject())
-            for (const auto& center : state.notes) previewNotes.push_back(center.note);
+            for (const auto& edit : state.notes)
+              if (auto* note = edit.target.resolve(*state.target.project)) previewNotes.push_back(note);
         pianoRoll.beginMacroCurvePreview(previewNotes);
         pianoRoll.beginInactiveMacroPreview(targets);
         for (auto& state : *states) {
           if (state.target.isValid && !state.target.isValid()) continue;
-          const float amount = value;
-          const auto selectedScaleMode = state.target.project->getScaleMode();
-          const auto correctionScaleMode =
-              (selectedScaleMode == ScaleMode::None ||
-               selectedScaleMode == ScaleMode::Chromatic)
-                  ? state.target.project->getPreferredScaleMode()
-                  : selectedScaleMode;
-          // Pitch Center is a correction strength: 0% allows the maximum
-          // possible deviation (0.5 semitones), while 100% allows none. Notes
-          // already inside the remaining allowance are untouched; larger ones
-          // are brought down to it while retaining their direction.
-          const float maximumDeviation = (100.0f - amount) * 0.005f;
-          for (const auto &center : state.notes)
-          {
-            if (center.note == nullptr) continue;
-            if (!includeManual && center.note->hasManualPitchEdit())
-            {
-              // Left as it is, unless "include" is on.
-              center.note->setMidiNoteFromPitchCorrection(center.midiNote);
-              center.note->setPitchDrift(center.pitchDrift);
-              continue;
-            }
-            center.note->setPitchCenterMacro(amount);
-            if (driftEdited)
-              center.note->setPitchDrift(1.0f - drift / 100.0f);
-            // Calculate from the latest regular edit, never from an earlier
-            // macro result. This lets a lower amount restore that edit without
-            // compounding correction or discarding edits made between passes.
-            const float sourceMidi = center.sourceMidiNote;
-            // The key in force where the note is (key changes), and the
-            // custom scale's tuning when that is the key.
-            // Key markers are on the song's timeline: convert the note's time.
-            auto key = ScaleUtils::keyAt(
-                *state.target.project,
-                pianoRoll.projectToTimeline(framesToSeconds(center.note->getStartFrame())));
-            if (!ScaleUtils::hasKey(key))
-              key.mode = correctionScaleMode;
-            const int referenceHz = state.target.project->getPitchReferenceHz();
-            // "Tune to key": nearest note of the key; otherwise the nearest
-            // note, both at the A4 the user set.
-            const float corrected =
-                ScaleUtils::pitchCorrectionTarget(sourceMidi, key, snapToScale, referenceHz);
-            const float signedDeviation = sourceMidi - corrected;
-            if (snapToScale)
-            {
-              // Scale mode interpolates every note toward its closest scale tone:
-              // 100% reaches it, while lower values retain that fraction of the
-              // note's original scale-distance.
-              center.note->setMidiNoteFromPitchCorrection(
-                  corrected + signedDeviation *
-                  ((100.0f - amount) / 100.0f));
-            }
-            else if (std::abs(signedDeviation) > maximumDeviation)
-              center.note->setMidiNoteFromPitchCorrection(
-                  corrected + std::copysign(maximumDeviation, signedDeviation));
-            else
-              center.note->setMidiNoteFromPitchCorrection(sourceMidi);
+          auto& project = *state.target.project;
+          state.finalPitchCenter = settings.centerEdited ? settings.center : state.originalPitchCenter;
+          const auto mode = project.getScaleMode();
+          const auto fallback = mode == ScaleMode::None || mode == ScaleMode::Chromatic
+              ? project.getPreferredScaleMode() : mode;
+          for (auto& edit : state.notes) {
+            auto* note = edit.target.resolve(project);
+            if (!note) continue;
+            auto key = ScaleUtils::keyAt(project,
+                pianoRoll.projectToTimeline(framesToSeconds(note->getStartFrame())));
+            if (!ScaleUtils::hasKey(key)) key.mode = fallback;
+            const float target = ScaleUtils::pitchCorrectionTarget(
+                edit.sourceMidi + edit.analysis.centre, key, settings.snapToScale, project.getPitchReferenceHz());
+            edit.preview(*note, settings, target);
           }
         }
         pianoRoll.repaint();
       },
-      [safeThis, states, amount, previewEdited, refreshCurves, renderPreview, apply, track](bool accepted) {
-        if (!safeThis) return;
-        if (accepted && !*previewEdited) return;
+      [safeThis, states, previewEdited, renderPreview, apply, track](bool accepted) {
+        if (!safeThis || !*previewEdited) return;
         safeThis->pianoRoll.endMacroCurvePreview();
-        bool changed = false;
+        bool changed = false, activeChanged = false;
         for (auto& state : *states) {
           if (state.target.isValid && !state.target.isValid()) continue;
-          changed |= std::abs(*amount - state.originalPitchCenter) > 0.0001f;
-          for (auto& center : state.notes) {
-            center.finalMidi = center.note->getMidiNote();
-            center.finalDrift = center.note->getPitchDrift();
-            center.finalMacro = accepted ? center.note->getPitchCenterMacro() : center.macro;
-            if (!accepted)
-              center.note->setPitchCenterMacro(center.macro); // cancelled: nothing applied
-            changed |= std::abs(center.finalMidi - center.midiNote) > 0.0001f ||
-                       std::abs(center.finalDrift - center.pitchDrift) > 0.0001f;
-            if (!accepted) {
-              center.note->setMidiNoteFromPitchCorrection(center.midiNote);
-              center.note->setPitchDrift(center.pitchDrift);
-            }
+          auto& project = *state.target.project;
+          for (auto& edit : state.notes) {
+            auto* note = edit.target.resolve(project);
+            if (!note) continue;
+            if (!accepted) { edit.before.restore(*note); continue; }
+            edit.after = PitchCenterSnapshot(*note);
+            state.changed |= !edit.before.soundsLike(*note) ||
+                             edit.before.amount != edit.after.amount ||
+                             edit.before.naturalness != edit.after.naturalness;
+            // History needs the two endpoints, not the analysis or preview.
+            edit.analysis = {};
+            std::vector<float>().swap(edit.sourceBaked);
+            std::vector<float>().swap(edit.rendered.baked);
+            std::vector<float>().swap(edit.rendered.linkContour);
+            edit.rendered.layer.reset();
           }
+          if (!state.changed) continue;
+          changed = true;
+          activeChanged |= &project == safeThis->pianoRoll.getProject();
+          project.setPitchCenter(state.finalPitchCenter);
+          project.setModified(true);
+          if (state.target.onCommit) state.target.onCommit();
         }
         if (!accepted) {
-          refreshCurves();
-          renderPreview(); // Replace any auditioned audio with the original.
+          renderPreview();
           return;
         }
         if (!changed) return;
-        // The release callback already requested the final audio. Commit only
-        // settings/history here, without re-dirtying notes or rendering again.
-        for (auto& state : *states) {
-          if (state.target.isValid && !state.target.isValid()) continue;
-          state.target.project->setPitchCenter(*amount);
-          state.target.project->setModified(true);
-          if (state.target.onCommit) state.target.onCommit();
-        }
-        if (safeThis->pianoRoll.onPitchEditCommitted)
+        if (activeChanged && safeThis->pianoRoll.onPitchEditCommitted)
           safeThis->pianoRoll.onPitchEditCommitted();
         if (auto* undo = safeThis->pianoRoll.getUndoManager())
           undo->addAction(std::make_unique<MacroAction>(apply, track));
-      }, [refreshCurves, renderPreview] {
-        refreshCurves();
-        renderPreview();
-      });
+      }, renderPreview);
 }
 
 void PianoRollWorkspaceView::setRegionPreviews(
@@ -736,22 +819,6 @@ double framesPerBeat(const Project &project) {
   const double bpm = std::max(1.0, project.getTimelineTempoBpm());
   return 60.0 / bpm * static_cast<double>(SAMPLE_RATE) / static_cast<double>(HOP_SIZE);
 }
-
-// Undo/redo through two callbacks.
-class LambdaAction final : public UndoableAction {
-public:
-  LambdaAction(juce::String actionName, std::function<void()> undoFn,
-               std::function<void()> redoFn)
-      : name(std::move(actionName)), undoCallback(std::move(undoFn)),
-        redoCallback(std::move(redoFn)) {}
-  void undo() override { if (undoCallback) undoCallback(); }
-  void redo() override { if (redoCallback) redoCallback(); }
-  juce::String getName() const override { return name; }
-  bool requiresAudioResynthesis() const override { return false; }
-private:
-  juce::String name;
-  std::function<void()> undoCallback, redoCallback;
-};
 
 // New note spans plus the neighbours joined to them (rests included)
 // moving their shared edge along, as the Timing Tool does.
@@ -942,11 +1009,22 @@ void PianoRollWorkspaceView::showAlignPopup() {
   }
 
   auto before = std::make_shared<std::vector<NoteTimingState>>();
-  auto midiBefore = std::make_shared<std::map<Note *, float>>();
+  struct PreviewPitch { float midi, automatic; };
+  auto midiBefore = std::make_shared<std::vector<PreviewPitch>>();
   for (auto &note : project->getNotes()) {
     before->push_back(NoteTimingState::capture(note));
-    (*midiBefore)[&note] = note.getMidiNote();
+    midiBefore->push_back({note.getMidiNote(), note.getUnisonTargetMidi()});
   }
+  const auto restore = [project, before, midiBefore] {
+    for (size_t i = 0; i < before->size(); ++i) {
+      auto& state = (*before)[i];
+      state.rebase();
+      const auto& pitch = (*midiBefore)[i];
+      auto& note = project->getNotes()[i];
+      note.setMidiNoteFromPitchCorrection(note.rebaseUnisonMidi(pitch.midi, pitch.automatic));
+    }
+    restoreTiming(*before);
+  };
 
   std::vector<MacroDialog::Field> fields;
   {
@@ -979,10 +1057,9 @@ void PianoRollWorkspaceView::showAlignPopup() {
     fields.push_back(f);
   }
 
-  const auto compute = [project, notes, before, midiBefore, references](
+  const auto compute = [notes, restore, references](
                            const MacroDialog::Values &v) {
-    restoreTiming(*before);
-    for (auto &[note, midi] : *midiBefore) note->setMidiNote(midi);
+    restore();
     std::vector<NoteMacros::Span> spans;
     std::vector<float> midi;
     std::vector<std::pair<int, int>> sibilants;
@@ -1011,28 +1088,30 @@ void PianoRollWorkspaceView::showAlignPopup() {
   };
 
   auto safe = juce::Component::SafePointer<PianoRollWorkspaceView>(this);
+  const auto valid = [safe, project, before, data = project->getNotes().data()] {
+    return safe && safe->pianoRoll.getProject() == project &&
+           project->getNotes().size() == before->size() && project->getNotes().data() == data;
+  };
   MacroDialog::showPopup(
       this, juce::Rectangle<int>(pianoCard.getRight(), pianoCard.getY(), 0, 0),
       "Align to Reference", fields,
-      [safe, project, notes, compute](const MacroDialog::Values &v, bool) {
-        if (!safe) return;
+      [safe, project, notes, compute, valid](const MacroDialog::Values &v, bool) {
+        if (!valid()) return;
         const auto aligned = compute(v);
         for (size_t i = 0; i < notes.size() && i < aligned.size(); ++i) {
           notes[i]->setStartFrame(aligned[i].span.start);
           notes[i]->setEndFrame(aligned[i].span.end);
-          notes[i]->setMidiNote(aligned[i].midi);
+          notes[i]->setMidiNoteFromPitchCorrection(aligned[i].midi);
         }
         PitchCurveProcessor::rebuildBaseFromNotes(*project);
         safe->pianoRoll.invalidateBasePitchCache();
         safe->pianoRoll.repaint();
       },
-      [safe, project, notes, before, midiBefore, compute](bool accepted,
+      [safe, project, notes, before, restore, compute, valid](bool accepted,
                                                           const MacroDialog::Values &v) {
-        if (!safe) return;
+        if (!valid()) return;
         const auto aligned = accepted ? compute(v) : std::vector<NoteMacros::AlignedNote>{};
-        // compute() restored spans and pitches; on Cancel that is all.
-        restoreTiming(*before);
-        for (auto &[note, midi] : *midiBefore) note->setMidiNote(midi);
+        if (!accepted) restore();
         PitchCurveProcessor::rebuildBaseFromNotes(*project);
         if (!accepted) {
           safe->pianoRoll.invalidateBasePitchCache();
@@ -1041,31 +1120,13 @@ void PianoRollWorkspaceView::showAlignPopup() {
         }
 
         // Pitch: its own undo step.
-        auto midiNew = std::make_shared<std::map<Note *, float>>();
-        auto midiOld = std::make_shared<std::map<Note *, float>>();
+        auto pitch = std::make_unique<ReferencePitchAction>(*project);
         for (size_t i = 0; i < notes.size() && i < aligned.size(); ++i)
-          if (std::abs(notes[i]->getMidiNote() - aligned[i].midi) > 1e-4f) {
-            (*midiNew)[notes[i]] = aligned[i].midi;
-            (*midiOld)[notes[i]] = notes[i]->getMidiNote();
-          }
-        if (!midiNew->empty()) {
-          const auto setMidi = [project](const std::map<Note *, float> &values) {
-            int first = std::numeric_limits<int>::max(), last = -1;
-            for (const auto &[note, midi] : values) {
-              note->setMidiNote(midi);
-              note->markDirty();
-              note->markSynthDirty();
-              first = std::min(first, note->getStartFrame());
-              last = std::max(last, note->getEndFrame());
-            }
-            PitchCurveProcessor::rebuildBaseFromNotes(*project);
-            if (last >= first) project->markNoteEditDirtyRange(first, last);
-          };
-          setMidi(*midiNew);
+          pitch->add(*notes[i], aligned[i].midi);
+        if (!pitch->empty()) {
+          pitch->redo();
           if (auto *undo = safe->pianoRoll.getUndoManager())
-            undo->addAction(std::make_unique<LambdaAction>(
-                "Align Pitch to Reference", [setMidi, midiOld] { setMidi(*midiOld); },
-                [setMidi, midiNew] { setMidi(*midiNew); }));
+            undo->addAction(std::move(pitch));
         }
 
         // Timing: through the Timing Tool's path, neighbours following.

@@ -7,6 +7,7 @@
 #include "CoordinateMapper.h"
 #include "../../Utils/ScaleUtils.h"
 #include <functional>
+#include <unordered_map>
 
 // Forward declarations to avoid header cycles. Implementations include the
 // full handler headers in NoteRenderer.cpp.
@@ -90,4 +91,16 @@ private:
 
   JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(NoteRenderer)
   std::function<std::optional<ScaleUtils::Key>(const Note &)> keyForNote;
+
+  // Each note's waveform outline, built once at its origin and moved into
+  // place: rebuilding it on every repaint was most of the note drawing time.
+  struct WaveShape
+  {
+    const float *samples = nullptr;
+    int totalSamples = 0, startSample = 0, endSample = 0, pointCount = 0;
+    float width = 0.0f, height = 0.0f, gain = 1.0f, pixelsPerSecond = 0.0f;
+    float fingerprint = 0.0f; // a few samples: the audio itself was replaced
+    juce::Path path;
+  };
+  std::unordered_map<const Note *, WaveShape> waveShapes;
 };

@@ -48,7 +48,7 @@ Project::Project()
 {
 }
 
-std::shared_ptr<Project> Project::makeLightCopy(bool keepWaveform) const
+std::shared_ptr<Project> Project::makeLightCopy(bool keepWaveform, bool deriveAlignment) const
 {
     // Every member but the heavy audio. Keep in step with the class.
     auto copy = std::make_shared<Project>();
@@ -69,6 +69,7 @@ std::shared_ptr<Project> Project::makeLightCopy(bool keepWaveform) const
     copy->modified = modified;
     copy->loopRange = loopRange;
     copy->replaceRanges = replaceRanges;
+    copy->singleCapture = singleCapture;
     copy->doubleGroup = doubleGroup;
     copy->useProjectKey = useProjectKey;
     copy->detectedKeyRoot = detectedKeyRoot;
@@ -95,7 +96,7 @@ std::shared_ptr<Project> Project::makeLightCopy(bool keepWaveform) const
     to.vadMask = from.vadMask;
     to.segmentChunkRanges = from.segmentChunkRanges;
     // Doubles align to this track by these (the mel itself stays here).
-    to.alignFeatures = !from.alignFeatures.empty() || from.melSpectrogram.empty()
+    to.alignFeatures = !deriveAlignment || !from.alignFeatures.empty() || from.melSpectrogram.empty()
                            ? from.alignFeatures
                            : TimingAligner::fromMel(from.melSpectrogram, from.voicedMask).data;
     return copy;
@@ -205,6 +206,22 @@ bool Project::hasDirtyNotes() const
             return true;
     }
     return false;
+}
+
+bool Project::markEditedNotesForResynthesis()
+{
+    bool any = false;
+    for (auto& note : notes)
+    {
+        if (note.isRest())
+            continue;
+        if (note.hasRenderedEdit() || !note.isNeutralForOriginalWaveform())
+        {
+            note.markDirty();
+            any = true;
+        }
+    }
+    return any;
 }
 
 void Project::setF0DirtyRange(int startFrame, int endFrame)

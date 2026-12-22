@@ -181,21 +181,14 @@ void PitchEditor::endNoteDrag()
         f0Edits.push_back(edit);
       }
 
-      const int capturedStart = startFrame;
-      const int capturedEnd = endFrame;
       auto *projectPtr = project;
       auto action = std::make_unique<NotePitchDragAction>(
-          draggedNote, &audioData.f0, originalMidiNote,
+          *project, draggedNote, originalMidiNote,
           originalMidiNote + newOffset, std::move(f0Edits),
-          [projectPtr, capturedStart, capturedEnd](Note *n)
+          [projectPtr](Note *n)
           {
-            if (projectPtr)
-            {
-              PitchCurveProcessor::rebuildBaseFromNotes(*projectPtr);
-              projectPtr->markNoteEditDirtyRange(capturedStart, capturedEnd);
-              if (n)
-                n->markSynthDirty();
-            }
+            PitchCurveProcessor::rebuildBaseFromNotes(*projectPtr);
+            projectPtr->markNoteEditDirtyRange(n->getStartFrame(), n->getEndFrame());
           });
       undoManager->addAction(std::move(action));
     }
@@ -390,23 +383,21 @@ void PitchEditor::endMultiNoteDrag()
         }
       }
 
-      const int capturedStart = expandedStart;
-      const int capturedEnd = expandedEnd;
-      std::vector<Note *> capturedNotes = draggedNotes;
-      std::vector<float> capturedOriginalMidi = originalMidiNotes;
-      float capturedNewOffset = newOffset;
       auto *projectPtr = project;
 
       auto action = std::make_unique<MultiNotePitchDragAction>(
-          capturedNotes, &audioData.f0, capturedOriginalMidi, capturedNewOffset,
+          *project, draggedNotes, originalMidiNotes, newOffset,
           std::move(f0Edits),
-          [projectPtr, capturedStart, capturedEnd](const std::vector<Note *> &)
+          [projectPtr](const std::vector<Note *> &notes)
           {
-            if (projectPtr)
+            int first = std::numeric_limits<int>::max(), last = std::numeric_limits<int>::min();
+            for (const auto* note : notes)
             {
-              PitchCurveProcessor::rebuildBaseFromNotes(*projectPtr);
-              projectPtr->markNoteEditDirtyRange(capturedStart, capturedEnd);
+              first = std::min(first, note->getStartFrame());
+              last = std::max(last, note->getEndFrame());
             }
+            PitchCurveProcessor::rebuildBaseFromNotes(*projectPtr);
+            projectPtr->markNoteEditDirtyRange(first, last);
           });
       undoManager->addAction(std::move(action));
     }

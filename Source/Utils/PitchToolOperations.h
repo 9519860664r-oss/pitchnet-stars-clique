@@ -25,6 +25,14 @@ std::vector<float> scaleVibrato(const std::vector<float>& deltaPitch,
                                 float factor);
 
 /**
+ * Pitch Modulation: scales only the fast part of a note's
+ * contour (vibrato, jitter) around its slow line; the slow drift is left to
+ * scalePitchDrift. The first and last frames keep their pitch (eased over a
+ * few frames), so notes still meet their neighbours without a step.
+ */
+std::vector<float> scaleModulation(const std::vector<float>& deltaPitch, float factor);
+
+/**
  * Smooths one boundary to connect with adjacent pitch context.
  *
  * For left side, fades from `targetPitch` to the note boundary.

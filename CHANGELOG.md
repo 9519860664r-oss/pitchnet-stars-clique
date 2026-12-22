@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026.12.22-rc1
+
+Public source checkpoint for deterministic local rendering, multi-track keyboard Undo and linked-track recovery. See [release notes](docs/RELEASE-2026-12-22-rc1.md). Full FL Studio host acceptance is pending.
+
 ## 1.0.0 — Stars Clique Edition (2026-10-29)
 
 The first release of PitchNet Stars Clique Edition: changes by Goth Angel (Stars Clique) on top of

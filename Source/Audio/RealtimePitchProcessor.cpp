@@ -22,8 +22,27 @@ void RealtimePitchProcessor::setProject(Project *proj) {
   {
     const juce::ScopedLock sl(bufferLock);
     project = proj;
+    projectSnapshot.reset();
   }
   invalidate();
+}
+
+void RealtimePitchProcessor::setProjectSnapshot(std::shared_ptr<const Project> snapshot) {
+  {
+    const juce::ScopedLock sl(bufferLock);
+    projectSnapshot = std::move(snapshot);
+    project = projectSnapshot.get();
+  }
+  invalidate();
+}
+
+void RealtimePitchProcessor::detachProject(Project *proj) {
+  const juce::ScopedLock sl(bufferLock);
+  // The published cache and its in-flight replacement own their audio.
+  if (project == proj) {
+    project = nullptr;
+    projectSnapshot.reset();
+  }
 }
 
 void RealtimePitchProcessor::prepareToPlay(double sr, int) {
@@ -35,10 +54,9 @@ void RealtimePitchProcessor::prepareToPlay(double sr, int) {
     if (sampleRateChanged) {
       // A cache at the previous host rate cannot be played or crossfaded with
       // its replacement: their sample indices describe different times.
-      ready.store(false);
-      processedBuffer.setSize(0, 0);
-      previousProcessedBuffer.setSize(0, 0);
-      swapFadeRemaining = 0;
+      invalidateGeneration.fetch_add(1);
+      publishProcessedBuffer({});
+      resampledSource.reset();
     }
   }
   sampleRate = sr;
@@ -54,7 +72,10 @@ void RealtimePitchProcessor::prepareToPlay(double sr, int) {
 
 bool RealtimePitchProcessor::processBlock(
     juce::AudioBuffer<float> &input, juce::AudioBuffer<float> &output,
-    const juce::AudioPlayHead::PositionInfo *posInfo) {
+    const juce::AudioPlayHead::PositionInfo *posInfo,
+    std::shared_ptr<const ReplaceRanges::List> *playedRanges) {
+  if (playedRanges)
+    playedRanges->reset();
   // Resolve the host playback position as an exact integer sample index.
   // Do NOT round-trip through seconds (samples -> seconds -> samples): the
   // float truncation that introduces makes the read pointer advance by
@@ -80,11 +101,26 @@ bool RealtimePitchProcessor::processBlock(
   // requested position and must not consult or advance the streaming cursor.
   const bool hostPlaying = posInfo && posInfo->getIsPlaying();
 
-  // Passthrough if not ready
-  if (!ready.load()) {
-    output.makeCopyOf(input);
-    readPositionValid = false; // resync to host when playback resumes
+  struct CacheRead {
+    explicit CacheRead(std::atomic<unsigned> &readers) : count(readers) { ++count; }
+    ~CacheRead() { --count; }
+    std::atomic<unsigned> &count;
+  };
+  const CacheRead cacheRead(cacheReaders);
+  const auto *cache = activeCache.load();
+  const auto passThrough = [&] {
+    if (&input != &output)
+      output.makeCopyOf(input);
     return false;
+  };
+  if (cache == nullptr) {
+    readPositionValid = false; // resync to host when playback resumes
+    return passThrough();
+  }
+  const auto &processedBuffer = *cache->current;
+  if (playingCacheRevision != cache->revision) {
+    playingCacheRevision = cache->revision;
+    swapFadeRemaining = cache->previous ? kBufferSwapFadeSamples : 0;
   }
 
   const int numSamples = output.getNumSamples();
@@ -116,21 +152,12 @@ bool RealtimePitchProcessor::processBlock(
     readPositionValid = true;
   }
 
-  // Copy from processed buffer
+  // Read the immutable cache without taking the publisher's lock.
   {
-    const juce::ScopedLock sl(bufferLock);
-
-    if (processedBuffer.getNumSamples() == 0) {
-      output.makeCopyOf(input);
-      return false;
-    }
-
-    int available =
+    if (posSamples < 0 || posSamples >= processedBuffer.getNumSamples())
+      return passThrough();
+    const int available =
         processedBuffer.getNumSamples() - static_cast<int>(posSamples);
-    if (posSamples < 0 || available <= 0) {
-      output.makeCopyOf(input);
-      return false;
-    }
 
     int toCopy = std::min(numSamples, available);
     int channelsToCopy =
@@ -152,12 +179,14 @@ bool RealtimePitchProcessor::processBlock(
     // bit-exact; an equal-power fade would sum to sqrt(2) on correlated
     // content and add an audible level bump at every commit.
     if (swapFadeRemaining > 0) {
+      const auto &previousProcessedBuffer = *cache->previous;
       const int previousAvailable =
           previousProcessedBuffer.getNumSamples() - static_cast<int>(posSamples);
       const int fadeCount =
           std::min({swapFadeRemaining, toCopy, std::max(0, previousAvailable)});
-      const int fadeChannels =
-          std::min(channelsToCopy, previousProcessedBuffer.getNumChannels());
+      const int fadeChannels = fadeCount > 0
+                                   ? std::min(channelsToCopy, previousProcessedBuffer.getNumChannels())
+                                   : 0;
       const float fadeTotal = static_cast<float>(kBufferSwapFadeSamples);
 
       for (int ch = 0; ch < fadeChannels; ++ch) {
@@ -177,30 +206,40 @@ bool RealtimePitchProcessor::processBlock(
       }
 
       swapFadeRemaining = std::max(0, swapFadeRemaining - toCopy);
-      if (swapFadeRemaining == 0)
-        previousProcessedBuffer.setSize(0, 0, false, false, true);
     }
   }
 
+  if (playedRanges)
+    *playedRanges = cache->ranges;
   return true;
 }
 
 void RealtimePitchProcessor::publishProcessedBuffer(
-    juce::AudioBuffer<float> &&buffer) {
-  const bool canCrossfade =
-      ready.load() && processedBuffer.getNumSamples() > 0 &&
-      buffer.getNumSamples() > 0;
-
-  if (canCrossfade) {
-    previousProcessedBuffer = std::move(processedBuffer);
-    swapFadeRemaining = kBufferSwapFadeSamples;
-  } else {
-    previousProcessedBuffer.setSize(0, 0, false, false, true);
-    swapFadeRemaining = 0;
+    std::shared_ptr<const juce::AudioBuffer<float>> buffer,
+    ReplaceRanges::List ranges) {
+  std::unique_ptr<PlaybackCache> replacement;
+  if (buffer && buffer->getNumSamples() > 0 && buffer->getNumChannels() > 0) {
+    const bool sameRanges = publishedCache &&
+        (publishedCache->ranges ? *publishedCache->ranges == ranges : ranges.empty());
+    if (sameRanges && publishedCache->current == buffer)
+      return;
+    replacement = std::make_unique<PlaybackCache>();
+    replacement->current = std::move(buffer);
+    if (sameRanges) {
+      replacement->ranges = publishedCache->ranges;
+      replacement->previous = publishedCache->current;
+    } else if (!ranges.empty()) {
+      replacement->ranges =
+          std::make_shared<const ReplaceRanges::List>(std::move(ranges));
+    }
+    replacement->revision = ++nextCacheRevision;
   }
-
-  processedBuffer = std::move(buffer);
-  ready = processedBuffer.getNumSamples() > 0;
+  if (publishedCache)
+    retiredCaches.push_back(std::move(publishedCache));
+  publishedCache = std::move(replacement);
+  activeCache.store(publishedCache.get());
+  if (cacheReaders.load() == 0)
+    retiredCaches.clear();
 }
 
 void RealtimePitchProcessor::invalidate() {
@@ -211,30 +250,31 @@ void RealtimePitchProcessor::invalidate() {
   // during playback cuts to the dry input and back.
   const auto generation = invalidateGeneration.fetch_add(1) + 1;
 
-  Project *proj = nullptr;
-  juce::AudioBuffer<float> waveformSnapshot;
+  std::shared_ptr<const juce::AudioBuffer<float>> waveformSnapshot;
+  ReplaceRanges::List ranges;
   int srcSampleRate = 0;
-
   {
     const juce::ScopedLock sl(bufferLock);
-    proj = project;
-    if (proj) {
-      auto &audioData = proj->getAudioData();
-      waveformSnapshot.makeCopyOf(audioData.waveform);
+    if (project) {
+      const auto &audioData = project->getAudioData();
+      if (projectSnapshot) {
+        waveformSnapshot = std::shared_ptr<const juce::AudioBuffer<float>>(
+            projectSnapshot, &audioData.waveform);
+      } else {
+        auto owned = std::make_shared<juce::AudioBuffer<float>>();
+        owned->makeCopyOf(audioData.waveform);
+        waveformSnapshot = std::move(owned);
+      }
       srcSampleRate = audioData.sampleRate;
+      ranges = ReplaceRanges::normalize(project->getReplaceRanges());
     }
   }
 
-  // Safety check: verify waveform has valid dimensions before accessing
-  const int numSamples = waveformSnapshot.getNumSamples();
-  const int numChannels = waveformSnapshot.getNumChannels();
-
-  if (!proj || numSamples <= 0 || numChannels <= 0) {
+  if (!waveformSnapshot || waveformSnapshot->getNumSamples() <= 0 ||
+      waveformSnapshot->getNumChannels() <= 0) {
     const juce::ScopedLock sl(bufferLock);
-    ready.store(false);
-    processedBuffer.setSize(0, 0);
-    previousProcessedBuffer.setSize(0, 0);
-    swapFadeRemaining = 0;
+    publishProcessedBuffer({});
+    resampledSource.reset();
     return;
   }
 
@@ -246,28 +286,46 @@ void RealtimePitchProcessor::invalidate() {
   if (srcSampleRate == dstSampleRate || srcSampleRate <= 0) {
     // No resampling needed
     const juce::ScopedLock sl(bufferLock);
-    publishProcessedBuffer(std::move(waveformSnapshot));
+    publishProcessedBuffer(std::move(waveformSnapshot), std::move(ranges));
+    resampledSource.reset();
   } else {
     // Build the host-rate cache in the background. Chaining ownership of the
     // previous worker keeps destruction safe without blocking the caller.
     auto previousWorker = std::move(computeThread);
     computeThread = std::make_unique<std::thread>(
         [this, generation, waveform = std::move(waveformSnapshot),
-         srcSampleRate, dstSampleRate,
+         srcSampleRate, dstSampleRate, ranges = std::move(ranges),
          previous = std::move(previousWorker)]() mutable {
           if (previous && previous->joinable())
             previous->join();
           if (invalidateGeneration.load() != generation)
             return;
 
-          // r8brain's one-shot converter provides band-limited SRC without
-          // adding variable-output streaming state to processBlock().
-          auto resampled = AudioResampler::resample(
-              waveform, srcSampleRate, dstSampleRate);
+          std::shared_ptr<const juce::AudioBuffer<float>> oldSource, oldOutput;
+          {
+            const juce::ScopedLock sl(bufferLock);
+            if (resampledSource && publishedCache &&
+                resampledSourceRate == srcSampleRate && resampledTargetRate == dstSampleRate) {
+              oldSource = resampledSource;
+              oldOutput = publishedCache->current;
+            }
+          }
+          auto resampled = oldSource
+              ? AudioResampler::updateResampled(*waveform, *oldSource, *oldOutput,
+                                                 srcSampleRate, dstSampleRate)
+              : std::optional{AudioResampler::resample(*waveform, srcSampleRate, dstSampleRate)};
           const juce::ScopedLock sl(bufferLock);
           if (invalidateGeneration.load() != generation)
             return;
-          publishProcessedBuffer(std::move(resampled));
+          const auto output = resampled
+              ? std::make_shared<const juce::AudioBuffer<float>>(std::move(*resampled))
+              : oldOutput;
+          publishProcessedBuffer(output, std::move(ranges));
+          resampledSource = waveform->getNumSamples() >= 131072 && waveform->getNumChannels() <= 2
+              ? std::move(waveform)
+              : nullptr;
+          resampledSourceRate = srcSampleRate;
+          resampledTargetRate = dstSampleRate;
         });
   }
 }

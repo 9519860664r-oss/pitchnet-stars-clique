@@ -115,9 +115,11 @@ struct AraPreviewState {
  * ARA Playback Renderer
  * Reads audio from ARA sources and applies pitch correction
  */
-class PitchNetPlaybackRenderer : public juce::ARAPlaybackRenderer {
+class PitchNetPlaybackRenderer : public juce::ARAPlaybackRenderer,
+                                 private juce::ARAPlaybackRegion::Listener {
 public:
   using ARAPlaybackRenderer::ARAPlaybackRenderer;
+  ~PitchNetPlaybackRenderer() override;
 
   void prepareToPlay(double sampleRateIn, int maxBlockSize, int numChannelsIn,
                      juce::AudioProcessor::ProcessingPrecision,
@@ -179,6 +181,18 @@ private:
       ARA::PlugIn::PlaybackRegion *playbackRegion) noexcept override;
   void willRemovePlaybackRegion(
       ARA::PlugIn::PlaybackRegion *playbackRegion) noexcept override;
+  void didRemovePlaybackRegion(
+      ARA::PlugIn::PlaybackRegion *playbackRegion) noexcept override;
+  void didUpdatePlaybackRegionProperties(juce::ARAPlaybackRegion *) override;
+  void rebuildPlaybackRegionIndex();
+
+  struct PlaybackSpan {
+    juce::ARAPlaybackRegion *region;
+    double start, end, latestEnd;
+    size_t assignmentOrder;
+  };
+  std::vector<PlaybackSpan> playbackSpans;
+  std::vector<const PlaybackSpan *> matchingSpans;
 
   std::map<juce::ARAAudioSource *, std::unique_ptr<juce::ARAAudioSourceReader>>
       readers;
@@ -303,6 +317,8 @@ private:
   // Offline rendering intentionally starts with no readers and does not run on
   // a realtime thread, so it may still create one on demand mid-render.
   bool mayCreateReadersWhileRendering = false;
+  std::shared_ptr<juce::AudioBuffer<float>> regionPreviewBuffer;
+  juce::AudioBuffer<float> previewSourceScratch;
   std::shared_ptr<juce::AudioBuffer<float>> previewBuffer;
   std::shared_ptr<juce::AudioBuffer<float>> previousPreviewBuffer;
   juce::Range<juce::int64> previewLoopRange;

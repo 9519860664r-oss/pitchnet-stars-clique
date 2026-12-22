@@ -127,8 +127,11 @@ void MelSpectrogram::createMelFilterbank()
     }
 }
 
-std::vector<std::vector<float>> MelSpectrogram::compute(const float* audio, int numSamples)
+std::vector<std::vector<float>> MelSpectrogram::compute(const float* audio, int numSamples,
+                                                         int zeroPrefixFrames)
 {
+    if (audio == nullptr || numSamples <= 0)
+        return {};
     // Frame i is centred at i * hopSize + hopSize / 2, the middle of the
     // hopSize samples the vocoder writes for it. This is the framing
     // PC-NSF-HiFiGAN was trained with (reflect pad (nFft - hopSize) / 2, no
@@ -139,20 +142,19 @@ std::vector<std::vector<float>> MelSpectrogram::compute(const float* audio, int 
 
     // Frame count stays on the centred grid so every per-frame array (F0,
     // masks, notes) keeps its length.
-    int paddedLength = numSamples + nFft;
-    int numFrames = (paddedLength - nFft) / hopSize + 1;
-    if (numFrames < 1)
-    {
-        numFrames = 1;
-    }
+    const int numFrames = numSamples / hopSize + 1;
     
     std::vector<std::vector<float>> mel(numFrames);
+    const int firstFrame = juce::jlimit(0, numFrames, zeroPrefixFrames);
+    if (firstFrame > 0)
+        std::fill_n(mel.begin(), firstFrame, std::vector<float>(numMels, 0.0f));
     int numBins = nFft / 2 + 1;
     
     std::vector<float> frame(nFft * 2, 0.0f);  // Complex FFT buffer
     std::vector<float> mag(numBins);            // Reused across frames
+    std::vector<float> silentMel;
     
-    for (int i = 0; i < numFrames; ++i)
+    for (int i = firstFrame; i < numFrames; ++i)
     {
         int startSample = i * hopSize - padLeft;
         
@@ -180,6 +182,16 @@ std::vector<std::vector<float>> MelSpectrogram::compute(const float* audio, int 
             }
         }
         
+        // Reuse the exact log-mel floor of a zero window. The synthetic
+        // zero-prefix frames above use a different archive convention.
+        const bool silent = std::all_of(frame.begin(), frame.begin() + nFft,
+                                        [](float value) { return value == 0.0f; });
+        if (silent && !silentMel.empty())
+        {
+            mel[i] = silentMel;
+            continue;
+        }
+
         // Perform FFT
         fft.performRealOnlyForwardTransform(frame.data());
         
@@ -206,6 +218,8 @@ std::vector<std::vector<float>> MelSpectrogram::compute(const float* audio, int 
             // Use slightly larger epsilon to match common vocoder implementations
             mel[i][m] = std::log(std::max(sum, 1e-10f));
         }
+        if (silent)
+            silentMel = mel[i];
     }
     
     return mel;

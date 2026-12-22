@@ -145,6 +145,9 @@ Ort::SessionOptions
 GAMEDetector::createSessionOptions(GPUProvider provider, int deviceId)
 {
     Ort::SessionOptions options;
+    // Let idle inference workers sleep so the host can use the CPU.
+    options.AddConfigEntry("session.intra_op.allow_spinning", "0");
+    options.AddConfigEntry("session.inter_op.allow_spinning", "0");
 
     options.SetGraphOptimizationLevel(
         GraphOptimizationLevel::ORT_ENABLE_ALL);
@@ -348,6 +351,12 @@ std::vector<GAMEDetector::NoteEvent> GAMEDetector::detectNotesWithProgress(
     // 2. Find chunk boundaries at silence points
     auto chunks = findSilenceChunks(waveform);
     lastChunkRanges = chunks;
+    if (chunks.empty())
+    {
+        if (progressCallback)
+            progressCallback(1.0);
+        return {};
+    }
 
     LOG("GAME: split audio into " + juce::String(static_cast<int>(chunks.size())) +
         " chunks (total " + juce::String(static_cast<int>(waveform.size())) + " samples)");
@@ -459,9 +468,14 @@ GAMEDetector::findSilenceChunks(const std::vector<float> &waveform) const
             voiced.push_back({prevEnd, numHops});
     }
 
-    // No silence found → treat as single segment
+    // All hops were below the slicer threshold. Only digital silence can
+    // skip inference. Quiet vocals still need the encoder's chunk limit.
     if (voiced.empty())
-        return {{0, totalSamples}};
+    {
+        if (std::all_of(rms.begin(), rms.end(), [](float value) { return value == 0.0f; }))
+            return {};
+        voiced.push_back({0, numHops});
+    }
 
     // 4. Merge short segments with neighbours
     for (size_t vi = 0; vi + 1 < voiced.size();)

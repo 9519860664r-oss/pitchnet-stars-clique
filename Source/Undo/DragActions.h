@@ -2,72 +2,73 @@
 
 #include "UndoableAction.h"
 #include "F0FrameEdit.h"
+#include "UnisonMidiHistory.h"
+#include "PitchToolAction.h"
 #include "../Models/Note.h"
 #include <vector>
 #include <functional>
 
-/**
- * Action for dragging a note to change pitch (MIDI note + F0 values).
- */
+// A split may reallocate every note. Keep only the source identity and
+// automatic centre in history. A lead may have retimed the note separately.
+class PitchDragTarget
+{
+public:
+    PitchDragTarget(Project& project, const Note* note)
+        : target(&project, note), aligned(note && note->hasAlignSource()),
+          automatic(note ? note->getUnisonTargetMidi() : -10000.0f) {}
+
+    Note* resolve(Project& project) const
+    {
+        if (auto* note = target.resolve(project)) return note;
+        auto* note = target.resolveSource(project);
+        return note && (aligned || note->hasAlignSource()) ? note : nullptr;
+    }
+
+    float rebase(const Note& note, float pitch) const { return note.rebaseUnisonMidi(pitch, automatic); }
+
+    void apply(Note& note, float pitch) const
+    {
+        note.setMidiNote(rebase(note, pitch));
+        note.markDirty();
+        note.markSynthDirty();
+    }
+
+private:
+    PitchUndoTarget target;
+    bool aligned;
+    float automatic;
+};
+
+/** Action for dragging a note to change pitch. */
 class NotePitchDragAction : public UndoableAction
 {
 public:
-    NotePitchDragAction(Note *note, std::vector<float> *f0Array,
+    NotePitchDragAction(Project& project, Note *note,
                         float oldMidi, float newMidi,
                         std::vector<F0FrameEdit> f0Edits,
                         std::function<void(Note *)> onNoteChanged = nullptr)
-        : note(note), f0Array(f0Array), oldMidi(oldMidi), newMidi(newMidi),
+        : project(project), target(project, note), oldMidi(oldMidi), newMidi(newMidi),
           f0Edits(std::move(f0Edits)), onNoteChanged(onNoteChanged) {}
 
-    void undo() override
-    {
-        if (note)
-        {
-            note->setMidiNote(oldMidi);
-            note->markDirty();
-            note->markSynthDirty();
-        }
-        if (f0Array)
-        {
-            for (const auto &e : f0Edits)
-            {
-                if (e.idx >= 0 && e.idx < static_cast<int>(f0Array->size()))
-                    (*f0Array)[e.idx] = e.oldF0;
-            }
-        }
-        if (onNoteChanged && note)
-        {
-            onNoteChanged(note);
-        }
-    }
-
-    void redo() override
-    {
-        if (note)
-        {
-            note->setMidiNote(newMidi);
-            note->markDirty();
-            note->markSynthDirty();
-        }
-        if (f0Array)
-        {
-            for (const auto &e : f0Edits)
-            {
-                if (e.idx >= 0 && e.idx < static_cast<int>(f0Array->size()))
-                    (*f0Array)[e.idx] = e.newF0;
-            }
-        }
-        if (onNoteChanged && note)
-        {
-            onNoteChanged(note);
-        }
-    }
-
+    void undo() override { apply(false); }
+    void redo() override { apply(true); }
     juce::String getName() const override { return "Drag Note Pitch"; }
 
 private:
-    Note *note;
-    std::vector<float> *f0Array;
+    void apply(bool redo)
+    {
+        auto* note = target.resolve(project);
+        if (!note) return;
+        target.apply(*note, redo ? newMidi : oldMidi);
+        auto& f0 = project.getAudioData().f0;
+        for (const auto& e : f0Edits)
+            if (e.idx >= 0 && e.idx < static_cast<int>(f0.size()))
+                f0[static_cast<size_t>(e.idx)] = redo ? e.newF0 : e.oldF0;
+        if (onNoteChanged) onNoteChanged(note);
+    }
+
+    Project& project;
+    PitchDragTarget target;
     float oldMidi;
     float newMidi;
     std::vector<F0FrameEdit> f0Edits;
@@ -80,64 +81,47 @@ private:
 class MultiNotePitchDragAction : public UndoableAction
 {
 public:
-    MultiNotePitchDragAction(std::vector<Note *> notes, std::vector<float> *f0Array,
+    MultiNotePitchDragAction(Project& project, const std::vector<Note *>& notes,
                              std::vector<float> oldMidis, float pitchDelta,
                              std::vector<F0FrameEdit> f0Edits,
                              std::function<void(const std::vector<Note *> &)> onNotesChanged = nullptr)
-        : notes(std::move(notes)), f0Array(f0Array), oldMidis(std::move(oldMidis)),
-          pitchDelta(pitchDelta), f0Edits(std::move(f0Edits)), onNotesChanged(onNotesChanged) {}
-
-    void undo() override
+        : project(project), oldMidis(std::move(oldMidis)), pitchDelta(pitchDelta),
+          f0Edits(std::move(f0Edits)), onNotesChanged(onNotesChanged)
     {
-        for (size_t i = 0; i < notes.size() && i < oldMidis.size(); ++i)
-        {
-            if (notes[i])
-            {
-                notes[i]->setMidiNote(oldMidis[i]);
-                notes[i]->markDirty();
-                notes[i]->markSynthDirty();
-            }
-        }
-        if (f0Array)
-        {
-            for (const auto &e : f0Edits)
-            {
-                if (e.idx >= 0 && e.idx < static_cast<int>(f0Array->size()))
-                    (*f0Array)[e.idx] = e.oldF0;
-            }
-        }
-        if (onNotesChanged)
-            onNotesChanged(notes);
+        targets.reserve(notes.size());
+        for (const auto* note : notes) targets.emplace_back(project, note);
     }
 
-    void redo() override
-    {
-        for (size_t i = 0; i < notes.size() && i < oldMidis.size(); ++i)
-        {
-            if (notes[i])
-            {
-                notes[i]->setMidiNote(oldMidis[i] + pitchDelta);
-                notes[i]->markDirty();
-                notes[i]->markSynthDirty();
-            }
-        }
-        if (f0Array)
-        {
-            for (const auto &e : f0Edits)
-            {
-                if (e.idx >= 0 && e.idx < static_cast<int>(f0Array->size()))
-                    (*f0Array)[e.idx] = e.newF0;
-            }
-        }
-        if (onNotesChanged)
-            onNotesChanged(notes);
-    }
-
+    void undo() override { apply(false); }
+    void redo() override { apply(true); }
     juce::String getName() const override { return "Drag Multiple Notes"; }
 
 private:
-    std::vector<Note *> notes;
-    std::vector<float> *f0Array;
+    void apply(bool redo)
+    {
+        if (targets.empty() || targets.size() != oldMidis.size()) return;
+        // The shared F0 patch belongs to the full selection. Validate every
+        // target before applying any part of the edit.
+        std::vector<Note*> notes;
+        notes.reserve(targets.size());
+        for (const auto& target : targets)
+        {
+            auto* note = target.resolve(project);
+            if (!note) return;
+            notes.push_back(note);
+        }
+        for (size_t i = 0; i < notes.size(); ++i)
+            targets[i].apply(*notes[i], oldMidis[i] + (redo ? pitchDelta : 0.0f));
+        auto& f0 = project.getAudioData().f0;
+        for (const auto& e : f0Edits)
+            if (e.idx >= 0 && e.idx < static_cast<int>(f0.size()))
+                f0[static_cast<size_t>(e.idx)] = redo ? e.newF0 : e.oldF0;
+        if (onNotesChanged)
+            onNotesChanged(notes);
+    }
+
+    Project& project;
+    std::vector<PitchDragTarget> targets;
     std::vector<float> oldMidis;
     float pitchDelta;
     std::vector<F0FrameEdit> f0Edits;
@@ -150,49 +134,54 @@ private:
 class MultiNoteMidiNudgeAction : public UndoableAction
 {
 public:
-    MultiNoteMidiNudgeAction(std::vector<Note *> notes,
-                             std::vector<float> oldMidis,
-                             std::vector<float> newMidis,
-                             std::function<void(const std::vector<Note *> &)> onNotesChanged = nullptr)
-        : notes(std::move(notes)),
-          oldMidis(std::move(oldMidis)),
-          newMidis(std::move(newMidis)),
-          onNotesChanged(std::move(onNotesChanged)) {}
-
-    void undo() override
+    MultiNoteMidiNudgeAction(Project& owner, const std::vector<Note*>& notes,
+                             std::vector<float> before, std::vector<float> after,
+                             std::function<void(const std::vector<Note*>&)> changed = {},
+                             std::function<bool()> valid = {})
+        : project(&owner), isValid(std::move(valid)), oldMidis(std::move(before)),
+          newMidis(std::move(after)), onNotesChanged(std::move(changed))
     {
-        for (size_t i = 0; i < notes.size() && i < oldMidis.size(); ++i)
-        {
-            if (!notes[i])
-                continue;
-            notes[i]->setMidiNote(oldMidis[i]);
-            notes[i]->markDirty();
-            notes[i]->markSynthDirty();
+        for (const auto* note : notes) {
+            targets.emplace_back(owner, note);
+            oldManualCenters.push_back(note ? note->getLastNonMacroMidiNote() : 0.0f);
         }
-        if (onNotesChanged)
-            onNotesChanged(notes);
     }
 
-    void redo() override
-    {
-        for (size_t i = 0; i < notes.size() && i < newMidis.size(); ++i)
-        {
-            if (!notes[i])
-                continue;
-            notes[i]->setMidiNote(newMidis[i]);
-            notes[i]->markDirty();
-            notes[i]->markSynthDirty();
-        }
-        if (onNotesChanged)
-            onNotesChanged(notes);
-    }
-
+    void undo() override { apply(false); }
+    void redo() override { apply(true); }
     juce::String getName() const override { return "Nudge Note Pitch"; }
+    bool valid() const { return !isValid || isValid(); }
+
+    bool apply(bool forward)
+    {
+        const auto& values = forward ? newMidis : oldMidis;
+        if (!valid() || targets.size() != values.size()) return false;
+        std::vector<Note*> notes;
+        for (const auto& target : targets)
+        {
+            auto* note = target.resolve(*project);
+            if (!note) return false;
+            notes.push_back(note);
+        }
+        for (size_t i = 0; i < notes.size(); ++i) {
+            auto& note = *notes[i];
+            targets[i].apply(note, values[i]);
+            // Pitch Center may have moved the displayed MIDI without changing
+            // the singer's manual baseline. Undo must restore both values.
+            if (!forward)
+                note.setLastNonMacroMidiNote(targets[i].rebase(note, oldManualCenters[i]));
+            project->markNoteEditDirtyRange(note.getStartFrame(), note.getEndFrame());
+        }
+        project->setModified(true);
+        if (onNotesChanged) onNotesChanged(notes);
+        return true;
+    }
 
 private:
-    std::vector<Note *> notes;
-    std::vector<float> oldMidis;
-    std::vector<float> newMidis;
+    Project* project;
+    std::function<bool()> isValid;
+    std::vector<PitchDragTarget> targets;
+    std::vector<float> oldMidis, newMidis, oldManualCenters;
     std::function<void(const std::vector<Note *> &)> onNotesChanged;
 };
 

@@ -151,15 +151,46 @@ public:
   }
 
   /** Publish a light copy of `project` for the other windows. */
-  void publish(std::uint64_t id, const Project &project)
+  void publish(std::uint64_t id, const Project &project,
+               std::shared_ptr<const Project> playback = {},
+               std::uint64_t stagedRevision = 0)
   {
     PerfTrace::Scope scope("publish #" + juce::String(static_cast<juce::int64>(id)));
-    std::shared_ptr<const Project> light = project.makeLightCopy(true);
+    // A successful render of the staged pitch changes only the audition
+    // audio. Rebuilding the guide would trigger another group alignment.
+    if (playback && stagedRevision != 0)
+    {
+      bool published = false;
+      {
+        const std::lock_guard<std::mutex> lock(mutex);
+        const auto entry = find(id);
+        // A delayed completion must not replace a newer edit or its audio.
+        if (!entry || entry->notesRevision > stagedRevision)
+          return;
+        if (entry->notes && entry->notesRevision == stagedRevision)
+        {
+          entry->snapshot = std::move(playback);
+          ++entry->revision;
+          published = true;
+        }
+      }
+      if (published)
+      {
+        sendChangeMessage();
+        return;
+      }
+    }
+    // The processor already owns a stable, rendered snapshot for playback.
+    // Reuse it for audition. Alignment consumers only need a compact guide.
+    std::shared_ptr<const Project> light = project.makeLightCopy(!playback);
     {
       const std::lock_guard<std::mutex> lock(mutex);
       if (auto *entry = find(id))
       {
-        entry->snapshot = light;
+        // A new edit may have landed while building the light copy.
+        if (stagedRevision != 0 && entry->notesRevision > stagedRevision)
+          return;
+        entry->snapshot = playback ? std::move(playback) : light;
         ++entry->revision;
         entry->notes = std::move(light);
         ++entry->notesRevision;
@@ -169,19 +200,21 @@ public:
   }
 
   /** Publish just-edited notes (rendering has only started). */
-  void publishNotes(std::uint64_t id, const Project &project)
+  std::uint64_t publishNotes(std::uint64_t id, const Project &project)
   {
     PerfTrace::Scope scope("publish notes #" + juce::String(static_cast<juce::int64>(id)));
     std::shared_ptr<const Project> light = project.makeLightCopy(false);
+    std::uint64_t revision = 0;
     {
       const std::lock_guard<std::mutex> lock(mutex);
       if (auto *entry = find(id))
       {
         entry->notes = std::move(light);
-        ++entry->notesRevision;
+        revision = ++entry->notesRevision;
       }
     }
     sendChangeMessage();
+    return revision;
   }
 
   /** Copy of every entry, in load order. */

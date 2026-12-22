@@ -38,6 +38,16 @@ SynthesisEngineType defaultSynthesisEngineType();
 SynthesisEngineType synthesisEngineTypeForSavedPreference(SynthesisEngineType type);
 
 /**
+ * The engine every render in this process uses: the window's, a track whose
+ * window is closed, a double following its lead, a REAPER clip. One choice
+ * for all, so a track never changes sound when its window closes. Until a
+ * window sets it, it is read from the saved settings (config.json), else the
+ * hardware default.
+ */
+SynthesisEngineType preferredSynthesisEngine();
+void setPreferredSynthesisEngine(SynthesisEngineType type);
+
+/**
  * Convert SynthesisEngineType to string for display/storage.
  */
 inline const char* synthesisEngineTypeToString(SynthesisEngineType type)

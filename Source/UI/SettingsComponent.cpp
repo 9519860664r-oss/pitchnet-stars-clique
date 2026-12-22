@@ -3,6 +3,7 @@
 #include "../Utils/Constants.h"
 #include "../Utils/UI/Theme.h"
 #include "../Utils/Localization.h"
+#include "../Utils/PlatformPaths.h"
 
 #ifdef HAVE_ONNXRUNTIME
 #include <onnxruntime_cxx_api.h>
@@ -967,11 +968,15 @@ void SettingsComponent::loadSettings()
   gpuDeviceLabel.setVisible(showGpuDeviceList);
   gpuDeviceComboBox.setVisible(showGpuDeviceList);
 
-  // Update pitch detector combo box
-  if (pitchDetectorType == PitchDetectorType::RMVPE)
-    pitchDetectorComboBox.setSelectedId(1, juce::dontSendNotification);
-  else if (pitchDetectorType == PitchDetectorType::FCPE)
-    pitchDetectorComboBox.setSelectedId(2, juce::dontSendNotification);
+  const bool hasRmvpe = PlatformPaths::getModelFile("rmvpe.onnx").existsAsFile();
+  pitchDetectorComboBox.setItemEnabled(1, hasRmvpe);
+  pitchDetectorComboBox.setTooltip(hasRmvpe ? juce::String{}
+                                           : TR("settings.rmvpe_model_unavailable"));
+  if (!hasRmvpe && pitchDetectorType == PitchDetectorType::RMVPE)
+    pitchDetectorType = PitchDetectorType::FCPE;
+  pitchDetectorComboBox.setSelectedId(
+      pitchDetectorType == PitchDetectorType::RMVPE ? 1 : 2,
+      juce::dontSendNotification);
 
   segmentsDebugToggle.setToggleState(showSegmentsDebug,
                                      juce::dontSendNotification);

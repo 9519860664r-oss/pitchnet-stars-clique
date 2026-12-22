@@ -181,17 +181,18 @@ public:
     /**
      * Check if host is currently playing.
      */
-    bool isHostPlaying() const { return currentState.transport.isPlaying; }
+    bool isHostPlaying() const { return atomicState->isPlaying.load(std::memory_order_relaxed); }
 
     /**
      * Get current playback position in seconds.
      */
-    double getPositionSeconds() const { return currentState.position.timeInSeconds; }
+    double getPositionSeconds() const { return atomicState->positionSeconds.load(std::memory_order_relaxed); }
 
     /**
      * Get current tempo in BPM.
      */
-    double getTempoBpm() const { return currentState.tempo.bpm; }
+    double getTempoBpm() const { return atomicState->bpm.load(std::memory_order_relaxed); }
+    TempoInfo getTempoSnapshot() const;
 
     // ========== UI Thread Methods ==========
 
@@ -206,6 +207,8 @@ public:
      * Called on the message thread during playback.
      */
     void setPositionCallback(PositionCallback callback);
+    /** Deliver an explicit seek without coalescing it with host position ticks. */
+    void notifySeekPosition(double seconds);
 
     /**
      * Set callback for tempo changes.
@@ -273,7 +276,9 @@ public:
 
 private:
     // Current sync state (updated on audio thread)
-    SyncState currentState;
+    SyncState currentState; // audio thread only
+    mutable juce::SpinLock snapshotLock;
+    SyncState publishedState;
 
     // Atomic state for lock-free UI updates
     struct AtomicSyncState
@@ -290,15 +295,15 @@ private:
         std::atomic<bool> positionPending{false};
         std::atomic<bool> transportPending{false};
         std::atomic<bool> tempoPending{false};
+        // Queued notifications keep this state alive and check that their
+        // callback is still registered before invoking it.
+        std::shared_ptr<TransportCallback> transportCallback;
+        std::shared_ptr<PositionCallback> positionCallback;
+        std::shared_ptr<TempoCallback> tempoCallback;
+        std::shared_ptr<LoopCallback> loopCallback;
+        std::shared_ptr<FullSyncCallback> fullSyncCallback;
     };
     std::shared_ptr<AtomicSyncState> atomicState;
-
-    // Callbacks (stored with atomic_load/store for thread safety)
-    std::shared_ptr<TransportCallback> transportCallback;
-    std::shared_ptr<PositionCallback> positionCallback;
-    std::shared_ptr<TempoCallback> tempoCallback;
-    std::shared_ptr<LoopCallback> loopCallback;
-    std::shared_ptr<FullSyncCallback> fullSyncCallback;
 
     // Transport control requests
     std::atomic<bool> pendingPlayRequest{false};
@@ -306,8 +311,8 @@ private:
     std::atomic<bool> pendingStopRequest{false};
 
     // Configuration
-    int positionUpdateIntervalMs = 16;
-    bool positionCallbackEnabled = true;
+    std::atomic<int> positionUpdateIntervalMs{16};
+    std::atomic<bool> positionCallbackEnabled{true};
 
     // Previous state for change detection
     TransportState previousTransport;
@@ -319,7 +324,7 @@ private:
     juce::int64 lastPositionCallbackTime = 0;
 
     // Internal methods
-    void notifyTransportChange(const TransportState& state);
+    void notifyTransportChange();
     void notifyPositionUpdate(double seconds);
     void notifyTempoChange(const TempoInfo& tempo);
     void notifyLoopChange(const LoopInfo& loop);

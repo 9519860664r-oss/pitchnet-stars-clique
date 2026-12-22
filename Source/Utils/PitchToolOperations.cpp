@@ -52,6 +52,56 @@ std::vector<float> scaleVibrato(const std::vector<float>& deltaPitch,
   return result;
 }
 
+namespace {
+// The slow part of a contour: a symmetric Gaussian with its -3 dB point at
+// 2 Hz (no phase delay), normalised at the note edges instead of padded.
+std::vector<float> slowTrend(const std::vector<float>& deltaPitch) {
+  const double sigma = std::sqrt(std::log(2.0)) / (2.0 * 3.141592653589793 * 2.0)
+                     * SAMPLE_RATE / HOP_SIZE;
+  const int radius = static_cast<int>(std::ceil(3.0 * sigma));
+  std::vector<double> weights(static_cast<size_t>(radius + 1));
+  for (int j = 0; j <= radius; ++j)
+    weights[static_cast<size_t>(j)] = std::exp(-0.5 * j * j / (sigma * sigma));
+  std::vector<float> trend(deltaPitch.size());
+  for (int i = 0; i < static_cast<int>(deltaPitch.size()); ++i) {
+    double sum = 0.0, weight = 0.0;
+    for (int j = std::max(0, i - radius);
+         j <= std::min(static_cast<int>(deltaPitch.size()) - 1, i + radius); ++j) {
+      const double w = weights[static_cast<size_t>(std::abs(j - i))];
+      sum += w * deltaPitch[static_cast<size_t>(j)];
+      weight += w;
+    }
+    trend[static_cast<size_t>(i)] = static_cast<float>(sum / weight);
+  }
+  return trend;
+}
+} // namespace
+
+std::vector<float> scaleModulation(const std::vector<float>& deltaPitch, float factor) {
+  if (deltaPitch.size() < 2 || std::abs(factor - 1.0f) <= 0.001f)
+    return deltaPitch;
+  // Pitch Modulation: only the fast part - vibrato and
+  // jitter - around the note's slow line. Its drift is the Drift control's.
+  const auto trend = slowTrend(deltaPitch);
+  std::vector<float> result(deltaPitch.size());
+  for (size_t i = 0; i < result.size(); ++i)
+    result[i] = trend[i] + factor * (deltaPitch[i] - trend[i]);
+  // The first and last frames keep their pitch, eased in over ~45 ms, so a
+  // note meets its neighbour where it always did: no step between notes.
+  constexpr int kEdgeFrames = 4;
+  const int n = static_cast<int>(result.size());
+  for (int i = 0; i < n; ++i) {
+    const int edge = std::min(i, n - 1 - i);
+    if (edge >= kEdgeFrames)
+      continue;
+    const float t = static_cast<float>(edge) / static_cast<float>(kEdgeFrames);
+    const float w = t * t * (3.0f - 2.0f * t);
+    result[static_cast<size_t>(i)] =
+        deltaPitch[static_cast<size_t>(i)] + w * (result[static_cast<size_t>(i)] - deltaPitch[static_cast<size_t>(i)]);
+  }
+  return result;
+}
+
 std::vector<float> smoothBoundary(const std::vector<float>& deltaPitch,
                                   int side,
                                   int transitionFrames,
@@ -157,13 +207,11 @@ std::vector<float> applyAllTransformations(const std::vector<float>& originalDel
   // Start with the original pristine curve
   std::vector<float> result = originalDelta;
 
-  // 1. Apply modulation before tilt, preserving the tilt ramp at 0%.
-  if (std::abs(vibrato - 1.0f) > 0.001f) {
-    result = scaleVibrato(result, vibrato);
-  }
+  // 1. Pitch Modulation: the vibrato and jitter only (0% removes them, the
+  // note keeps its slow line), before tilt so the tilt ramp stays exact.
+  result = scaleModulation(result, vibrato);
 
-  // Adjust the slow trend after the existing whole-contour vibrato scaling.
-  // This retains the established 0% vibrato = flat behavior.
+  // Then Pitch Drift scales that slow line (0% with 0% modulation: flat).
   result = scalePitchDrift(result, pitchDrift);
 
   // 2. Apply tilt transformations (combined left + right)

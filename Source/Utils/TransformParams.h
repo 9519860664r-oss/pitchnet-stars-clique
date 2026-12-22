@@ -14,9 +14,12 @@ struct TransformParams
     float volumeDb = 0.0f;
     float vibrato = 1.0f;
     float pitchDrift = 1.0f;
+    EdgePitch edgePitch;
     int smoothLeftFrames = 0;
     int smoothRightFrames = 0;
     float midiNote = 0.0f;
+    float lastNonMacroMidiNote = 0.0f;
+    float unisonTargetMidi = -10000.0f;
     float deltaScale = 1.0f;
     float deltaOffset = 0.0f;
 
@@ -32,9 +35,12 @@ struct TransformParams
         p.volumeDb = note.getVolumeDb();
         p.vibrato = note.getVibrato();
         p.pitchDrift = note.getPitchDrift();
+        p.edgePitch = note.getEdgePitch();
         p.smoothLeftFrames = note.getSmoothLeftFrames();
         p.smoothRightFrames = note.getSmoothRightFrames();
         p.midiNote = note.getMidiNote();
+        p.lastNonMacroMidiNote = note.getLastNonMacroMidiNote();
+        p.unisonTargetMidi = note.getUnisonTargetMidi();
         p.deltaScale = note.getDeltaScale();
         p.deltaOffset = note.getDeltaOffset();
         return p;
@@ -43,11 +49,14 @@ struct TransformParams
     /** Apply all transformation params back to a note. */
     void applyToNote(Note& note) const
     {
-        note.setMidiNote(midiNote);
+        const float midi = note.rebaseUnisonMidi(midiNote, unisonTargetMidi);
+        note.setMidiNote(midi);
+        note.setLastNonMacroMidiNote(lastNonMacroMidiNote == midiNote ? midi : lastNonMacroMidiNote);
         note.setTiltLeft(tiltLeft);
         note.setTiltRight(tiltRight);
         note.setVibrato(vibrato);
         note.setPitchDrift(pitchDrift);
+        note.setEdgePitch(edgePitch);
         note.setFormantShift(formantShift);
         note.setVolumeDb(volumeDb);
         note.setSmoothLeftFrames(smoothLeftFrames);
@@ -64,9 +73,11 @@ struct TransformParams
                volumeDb == other.volumeDb &&
                vibrato == other.vibrato &&
                pitchDrift == other.pitchDrift &&
+               edgePitch == other.edgePitch &&
                smoothLeftFrames == other.smoothLeftFrames &&
                smoothRightFrames == other.smoothRightFrames &&
                midiNote == other.midiNote &&
+               lastNonMacroMidiNote == other.lastNonMacroMidiNote &&
                deltaScale == other.deltaScale &&
                deltaOffset == other.deltaOffset;
     }
@@ -84,6 +95,7 @@ struct TransformParams
                volumeDb == 0.0f &&
                vibrato == 1.0f &&
                pitchDrift == 1.0f &&
+               !edgePitch.active() &&
                smoothLeftFrames == 0 &&
                smoothRightFrames == 0 &&
                deltaScale == 1.0f &&

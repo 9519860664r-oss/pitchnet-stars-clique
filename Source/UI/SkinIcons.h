@@ -104,6 +104,13 @@ inline juce::Path build(const juce::String& id, bool& filled, float& strokeWidth
         addRoundRect(p, 3.0f, 5.0f, 18.0f, 14.0f, 3.0f);
         p.addPath(parse("M3 14h18"));
     }
+    else if (id == "listen") {
+        p = parse("M4 14v-2a8 8 0 0 1 16 0v2");
+        addRoundRect(p, 3.0f, 13.0f, 4.5f, 7.5f, 1.8f);
+        addRoundRect(p, 16.5f, 13.0f, 4.5f, 7.5f, 1.8f);
+    }
+    else if (id == "restore")
+        p = parse("M3.5 12a8.5 8.5 0 1 0 2.6-6.1M3.5 4v5h5");
     else if (id == "star") {
         p = parse("M12 2l3 7 7 .6-5.3 4.6 1.7 7.3L12 17.8 5.6 21.5l1.7-7.3L2 9.6 9 9z");
         filled = true;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "UndoableAction.h"
+#include "UnisonMidiHistory.h"
 #include "../Models/Note.h"
 #include "../Models/Project.h"
 #include <vector>
@@ -141,7 +142,7 @@ public:
                     notes[i]->setTiltRight(oldTilts[i]);
 
                 if (i < oldMidiNotes.size())
-                    notes[i]->setMidiNote(oldMidiNotes[i]);
+                    notes[i]->setMidiNote(history.rebase(*notes[i], i, oldMidiNotes[i]));
 
                 notes[i]->markDirty();
                 notes[i]->markSynthDirty();
@@ -169,7 +170,7 @@ public:
                     const float oldTiltRight = (side == TiltSide::Right) ? oldTilts[i] : notes[i]->getTiltRight();
                     const float oldTiltMean = (oldTiltLeft + oldTiltRight) / 2.0f;
                     const float baseline = oldMidiNotes[i] - oldTiltMean;
-                    notes[i]->setMidiNote(baseline + newTiltMean);
+                    notes[i]->setMidiNote(history.rebase(*notes[i], i, baseline + newTiltMean));
                 }
 
                 notes[i]->markDirty();
@@ -187,6 +188,7 @@ public:
 
 private:
     std::vector<Note *> notes;
+    UnisonMidiHistory history{notes};
     TiltSide side;
     std::vector<float> oldTilts;
     std::vector<float> oldMidiNotes;
@@ -211,7 +213,7 @@ public:
     {
         if (note)
         {
-            note->setMidiNote(oldMidi);
+            note->setMidiNote(note->rebaseUnisonMidi(oldMidi, unisonTarget));
             note->setPitchOffset(oldOffset);
             note->markDirty();
             note->markSynthDirty();
@@ -224,7 +226,7 @@ public:
     {
         if (note)
         {
-            note->setMidiNote(newMidi);
+            note->setMidiNote(note->rebaseUnisonMidi(newMidi, unisonTarget));
             note->setPitchOffset(0.0f);
             note->markDirty();
             note->markSynthDirty();
@@ -237,6 +239,7 @@ public:
 
 private:
     Note *note;
+    float unisonTarget = note ? note->getUnisonTargetMidi() : -10000.0f;
     float oldMidi;
     float oldOffset;
     float newMidi;
@@ -267,7 +270,7 @@ public:
             auto *note = notes[i];
             if (!note)
                 continue;
-            note->setMidiNote(oldMidis[i]);
+            note->setMidiNote(history.rebase(*note, i, oldMidis[i]));
             note->setPitchOffset(oldOffsets[i]);
             note->markDirty();
             note->markSynthDirty();
@@ -283,7 +286,7 @@ public:
             auto *note = notes[i];
             if (!note)
                 continue;
-            note->setMidiNote(newMidis[i]);
+            note->setMidiNote(history.rebase(*note, i, newMidis[i]));
             note->setPitchOffset(0.0f);
             note->markDirty();
             note->markSynthDirty();
@@ -296,6 +299,7 @@ public:
 
 private:
     std::vector<Note *> notes;
+    UnisonMidiHistory history{notes};
     std::vector<float> oldMidis;
     std::vector<float> oldOffsets;
     std::vector<float> newMidis;
@@ -317,15 +321,11 @@ public:
     {
         if (!project)
             return;
-        project->removeNoteByStartFrame(secondNote.getStartFrame());
-        for (auto &note : project->getNotes())
-        {
-            if (note.getStartFrame() == firstNote.getStartFrame())
-            {
-                note = originalNote;
-                break;
-            }
-        }
+        auto& notes = project->getNotes();
+        auto left = findPart(firstNote), right = findPart(secondNote);
+        if (left == notes.end() || right == notes.end() || left == right) return;
+        *left = originalNote;
+        notes.erase(right);
         if (onChanged)
             onChanged();
     }
@@ -334,14 +334,9 @@ public:
     {
         if (!project)
             return;
-        for (auto &note : project->getNotes())
-        {
-            if (note.getStartFrame() == originalNote.getStartFrame())
-            {
-                note = firstNote;
-                break;
-            }
-        }
+        auto original = findPart(originalNote);
+        if (original == project->getNotes().end()) return;
+        *original = firstNote;
         project->addNote(secondNote);
         if (onChanged)
             onChanged();
@@ -351,6 +346,25 @@ public:
     bool requiresAudioResynthesis() const override { return false; }
 
 private:
+    // Automatic timing can move either half without changing its source.
+    // Prefer the original playback position and reject ambiguous matches.
+    std::vector<Note>::iterator findPart(const Note& saved) const
+    {
+        auto& notes = project->getNotes();
+        auto candidate = notes.end();
+        bool ambiguous = false;
+        for (auto it = notes.begin(); it != notes.end(); ++it)
+        {
+            if (it->getSrcStartFrame() != saved.getSrcStartFrame() ||
+                it->getSrcEndFrame() != saved.getSrcEndFrame()) continue;
+            if (it->getStartFrame() == saved.getStartFrame()) return it;
+            if (!it->hasAlignSource() && !saved.hasAlignSource()) continue;
+            ambiguous |= candidate != notes.end();
+            candidate = it;
+        }
+        return ambiguous ? notes.end() : candidate;
+    }
+
     Project *project;
     Note originalNote;
     Note firstNote;
@@ -366,50 +380,14 @@ class NoteMergeAction : public UndoableAction
 public:
     NoteMergeAction(Project *proj, const Note &firstPart, const Note &secondPart,
                     const Note &merged, std::function<void()> onChanged = nullptr)
-        : project(proj), firstNote(firstPart), secondNote(secondPart),
-          mergedNote(merged), onChanged(onChanged) {}
+        : split(proj, merged, firstPart, secondPart, std::move(onChanged)) {}
 
-    void undo() override
-    {
-        if (!project)
-            return;
-        for (auto &note : project->getNotes())
-        {
-            if (note.getStartFrame() == mergedNote.getStartFrame())
-            {
-                note = firstNote;
-                break;
-            }
-        }
-        project->addNote(secondNote);
-        if (onChanged)
-            onChanged();
-    }
-
-    void redo() override
-    {
-        if (!project)
-            return;
-        for (auto &note : project->getNotes())
-        {
-            if (note.getStartFrame() == firstNote.getStartFrame())
-            {
-                note = mergedNote;
-                break;
-            }
-        }
-        project->removeNoteByStartFrame(secondNote.getStartFrame());
-        if (onChanged)
-            onChanged();
-    }
+    void undo() override { split.redo(); }
+    void redo() override { split.undo(); }
 
     juce::String getName() const override { return "Merge Notes"; }
     bool requiresAudioResynthesis() const override { return false; }
 
 private:
-    Project *project;
-    Note firstNote;
-    Note secondNote;
-    Note mergedNote;
-    std::function<void()> onChanged;
+    NoteSplitAction split;
 };

@@ -6,12 +6,16 @@
 #include "../UI/IMainView.h"
 #include "../Undo/PitchUndoManager.h"
 #include "HostCompatibility.h"
+#include "PendingRenderArchive.h"
+#include "RenderedPitchHistory.h"
+#include "ProjectArchiveMetadata.h"
 #include "NonAraCaptureController.h"
 #include <atomic>
 #include <map>
 #include <set>
 #include <limits>
 #include <memory>
+#include <mutex>
 
 class EditorController;
 class Project;
@@ -66,12 +70,18 @@ public:
   void setTiming(bool on, float strength);
   /** With no window open: let `edit` change the project this track plays
       (in place, without an extra copy) and render it when it returns true. */
+  bool needsHeadlessBackend() const;
   void editAndRenderHeadless(const std::function<bool(Project &)> &edit);
+  /** The engine was switched: render this track's edited notes again. */
+  void rerenderForEngineSwitch();
   /** The full project this instance plays while no window is bound to it
       (another window may then open it for editing, Ctrl+Edit);
       nullptr while a window shows it or before anything was recorded. */
   const Project *getHeadlessProject() const {
     return mainComponent == nullptr ? araAnalysisProjectSnapshot.get() : nullptr;
+  }
+  std::shared_ptr<const Project> getHeadlessProjectSnapshot() const {
+    return mainComponent == nullptr ? araAnalysisProjectSnapshot : nullptr;
   }
   bool hasEditor() const override { return true; }
 
@@ -80,6 +90,11 @@ public:
   bool producesMidi() const override;
   bool isMidiEffect() const override;
   double getTailLengthSeconds() const override {
+    // A transferred take can play independently of the insert input.
+    // FL may suspend a silent insert between phrases, stopping its clock.
+    // Never extend an offline export for this realtime transport requirement.
+    if (flStudioVst3 && !isNonRealtime() && (isCaptureArmed() || realtimeProcessor.isReady()))
+      return std::numeric_limits<double>::infinity();
     // Keep AU processing alive across silent gaps only while capturing.
     // Arming/disarming also publishes an AU TailTime property notification.
     return wrapperType == wrapperType_AudioUnit && isCaptureArmed()
@@ -97,6 +112,7 @@ public:
 
   // Mode detection
   bool isARAModeActive() const;
+  bool bindPublishedRealtimeProject();
   HostCompatibility::HostInfo getHostInfo() const;
   juce::String getHostStatusMessage() const;
 
@@ -117,20 +133,16 @@ public:
   void bindAraUndoManager(PitchUndoManager* fallback);
   void requestPluginProjectRender(const Project &project,
                                   PitchNetAudioModification* target = nullptr);
-  void updateProjectStateFromEditor(const Project &project);
-  void requestCapturedAudioAnalysis(const juce::AudioBuffer<float> &buffer,
+  bool updateProjectStateFromEditor(const Project &project);
+  void requestCapturedAudioAnalysis(juce::AudioBuffer<float> buffer,
                                     double sampleRate,
-                                    double timelineOffsetSeconds);
+                                    double timelineOffsetSeconds,
+                                    std::uint64_t replacementToken = 0);
   /** Same archive written straight into a caller-owned stream, so the
       plug-in state path emits it once instead of staging a second full copy. */
   bool serializePersistentProjectState(juce::OutputStream &out,
                                        bool hostBackedARA = false) const;
-  /** The project the two calls above archive, and a cheap content fingerprint
-      of it used to skip re-archiving an unchanged project. The fingerprint is
-      0 when there is nothing cacheable. */
-  const Project *projectForPersistentState() const;
-  std::uint64_t computePersistentStateKey(const juce::String &parametersXml,
-                                          bool hostBackedARA) const;
+  void refreshPersistentMacroMetadata();
   const juce::String &getAraAnalysisProjectJson() const;
   void invalidateAraAnalysisProjectJson();
   void setAraAnalysisProjectJson(juce::String json);
@@ -296,6 +308,11 @@ public:
   // Non-ARA mode: capture control
   void startCapture();
   void stopCapture();
+  bool canReplaceCapture() const;
+  bool isReplacingCapture() const { return activeReplacement.load() != 0; }
+  void updateLiveCapturePreview();
+  void updateEditorAutomation();
+  void toggleCaptureReplacement();
   bool isCapturing() const {
     return captureController && captureController->getState() ==
                                     NonAraCaptureController::State::Capturing;
@@ -320,19 +337,31 @@ public:
   static constexpr const char *PARAM_FORMANT_SHIFT = "formantShift";
 
 private:
+  friend class UnisonCoordinator;
+  void requestPluginProjectRenderImpl(const Project &project,
+                                      PitchNetAudioModification *target,
+                                      PluginRenderState::Ticket staged);
+  void flushDeferredPluginRender();
+  void resumeSavedRender(const void *data, size_t bytes);
+  bool prepareHeadlessBackendAsync();
+  bool isPluginRenderBusy() const;
+  std::atomic<bool> preparingHeadlessBackend{false};
+  std::shared_ptr<juce::ThreadPool> headlessCopyPool;
+  PluginRenderState pluginRender;
+  PluginRenderSplices pluginSplices, regionCanvasSplices;
+  bool restoringPublishedSnapshot = false;
+  std::atomic<std::uint64_t> stateLoadRevision{0};
+
   void handleAsyncUpdate() override;
 
-  struct HostUiSyncState {
-    std::atomic<double> latestSeconds{0.0};
-    std::atomic<bool> posPending{false};
-    std::atomic<bool> stoppedPending{false};
-  };
-
   void processNonARAMode(juce::AudioBuffer<float> &buffer,
-                         const juce::AudioPlayHead::PositionInfo &posInfo,
-                         bool isRealtime);
+                         const juce::AudioPlayHead::PositionInfo &posInfo);
   void disarmCaptureUi();
-  void dispatchLiveCaptureUpdate();
+  void queueCaptureAnalysis();
+  void armCapture(std::uint64_t replacementToken);
+  void finishCaptureReplacement(std::uint64_t token, const juce::String &status);
+  void commitCapturedProject(std::unique_ptr<Project> project);
+  void stopCaptureDelivery();
   /** Not the audio thread: finish an in-progress take because the host
    *  deactivated the plug-in instead of sending a transport-stopped block. */
   void finalizeCaptureForHostStop();
@@ -341,10 +370,13 @@ private:
    *  is active (and produced output or intentional silence), false to let the
    *  normal stopped-transport handling proceed. Audio thread only. */
   bool processPluginPreview(juce::AudioBuffer<float> &buffer);
+  void processProjectPlayback(juce::AudioBuffer<float> &buffer,
+                              const juce::AudioPlayHead::PositionInfo &position);
 
   /** Apply bypass, dry/wet mix, and output gain to the processed buffer. */
   void applyOutputProcessing(juce::AudioBuffer<float> &processedBuffer,
-                             const juce::AudioBuffer<float> &dryBuffer);
+                             const juce::AudioBuffer<float> &dryBuffer,
+                             float dryWetPercent);
 
   /** Bind the realtime processor to the persistent backend snapshot when no
    *  editor is present (headless playback / bounce). This copies/resamples the
@@ -362,9 +394,9 @@ private:
 #endif
 
   /** Detect parameter changes on audio thread and dispatch to message thread. */
-  void checkParameterChanges();
   bool restoreProjectJsonToProcessorState(const juce::String &projectJson);
-  void publishPersistentProjectSnapshot(const Project &project);
+  void publishPersistentProjectSnapshot(const Project &project, std::uint64_t stagedRevision = 0);
+  void publishArchiveSnapshot(std::shared_ptr<const Project> project);
   void attachMacroParameters(Project &project);
   void adoptMacroParameters(Project &project);
 
@@ -382,23 +414,14 @@ private:
   std::atomic<float> *formantShiftParamValue = nullptr;
 
   // Cached parameter values for change detection (audio thread only)
-  float cachedPitchOffset = 0.0f;
-  float cachedFormantShift = 0.0f;
+  std::atomic<float> cachedPitchOffset{0.0f};
+  std::atomic<float> cachedFormantShift{0.0f};
   // Shared by every instance: one key, A4, custom scale for all tracks.
   std::shared_ptr<MacroParameters> macroParameters = sharedMacroParameters();
 
-  // Debounced parameter sync: audio thread -> message thread -> project
-  struct ParamSyncState {
-    std::atomic<bool> pending{false};
-    std::atomic<float> pitchOffset{0.0f};
-    std::atomic<float> formantShift{0.0f};
-    std::atomic<bool> needsResynth{false};
-  };
-  std::shared_ptr<ParamSyncState> paramSyncState =
-      std::make_shared<ParamSyncState>();
-
   PluginTransportController transportController;
   RealtimePitchProcessor realtimeProcessor;
+  juce::AudioBuffer<float> playbackDryScratch;
 #if JucePlugin_Enable_ARA
   PitchNetDocumentController *araDocumentController = nullptr;
 #endif
@@ -410,8 +433,12 @@ private:
   // subsequently created editor can resume at the same size.
   int lastEditorWidth = 0;
   int lastEditorHeight = 0;
-  std::shared_ptr<HostUiSyncState> hostUiSyncState =
-      std::make_shared<HostUiSyncState>();
+  const bool flStudioVst3 = wrapperType == wrapperType_VST3 && juce::PluginHostType().isFruityLoops();
+  FLStudioTimeline flTimeline;
+  // Opt-in test counters only. Never format a log or access a file in audio.
+  const bool tracePlayback;
+  std::atomic<std::uint64_t> playingBlocks{0}, cacheBlocks{0}, changedBlocks{0};
+  void reportPlayback() const;
   double hostSampleRate = 44100.0;
 
   juce::String pendingStateJson;
@@ -422,10 +449,22 @@ private:
   juce::String activeUndoTrackKey;
   MainViewViewportState viewportState;
   std::uintptr_t araAnalysisSourceKey = 0;
-  bool araAnalysisLoading = false;
+  std::atomic<bool> araAnalysisLoading{false};
   bool araAnalysisReady = false;
-  double araAnalysisTimelineOffsetSeconds = 0.0;
-  std::unique_ptr<Project> araAnalysisProjectSnapshot;
+  RenderedPitchHistory pitchHistory;
+  std::shared_ptr<Project> araAnalysisProjectSnapshot;
+  struct ArchiveSnapshot {
+    ArchiveSnapshot(std::shared_ptr<const Project> source, std::uint64_t version,
+                    const PluginRenderState::Ticket &request)
+        : project(std::move(source)), metadata(*project), pendingMetadata(request, project), revision(version) {}
+
+    std::shared_ptr<const Project> project;
+    ProjectArchiveMetadata metadata;
+    PendingRenderArchive::Metadata pendingMetadata;
+    std::uint64_t revision;
+  };
+  std::shared_ptr<const ArchiveSnapshot> archiveSnapshot;
+  std::atomic<std::uint64_t> archiveRevision{0};
   // The headless render backend holds the snapshot plus only edits made
   // through editAndRenderHeadless (so it can be edited again in place).
   bool headlessBackendCurrent = false;
@@ -436,13 +475,16 @@ private:
   // is actually used.
   mutable juce::String araAnalysisProjectJson;
   mutable bool araAnalysisProjectJsonValid = false;
-  // Last blob handed to the host, keyed by content. Costs one extra resident
-  // copy of the plug-in state in exchange for making repeat host saves free.
+  // Host saves share a cache keyed by the immutable published revision.
+  std::mutex stateSaveMutex;
   juce::MemoryBlock cachedPluginStateBlock;
-  std::uint64_t cachedPluginStateKey = 0;
+  std::uint64_t cachedArchiveRevision = 0;
+  juce::String cachedParametersXml;
+  bool cachedHostBackedARA = false;
   std::atomic<bool> araRenderPendingRerun{false};
   struct ModificationRenderState {
     std::unique_ptr<EditorController> controller;
+    PluginRenderSplices splices;
     std::atomic<bool> pending{false};
   };
   std::map<juce::String, ModificationRenderState> modificationRenders;
@@ -506,18 +548,23 @@ private:
   // Non-ARA capture (Stage 2A): decoupled controller
   std::shared_ptr<NonAraCaptureController> captureController =
       std::make_shared<NonAraCaptureController>();
-  NonAraCaptureController::State lastCaptureUiState =
-      NonAraCaptureController::State::Idle;
-  struct LiveCaptureUiState {
-    std::atomic<bool> pending{false};
-    std::atomic<int> latestSamples{0};
-    std::atomic<int> sentSamples{0};
-    std::atomic<unsigned int> generation{0};
-    std::atomic<double> timelineOffsetSeconds{0.0};
+  std::atomic<std::uint64_t> activeReplacement{0};
+  std::atomic<std::uint64_t> captureEpoch{1};
+  std::atomic<std::uint64_t> captureDeliveryPending{0};
+  std::uint64_t nextReplacementToken = 0; // message thread only
+  struct CaptureDelivery {
+    explicit CaptureDelivery(PitchNetAudioProcessor *processor) : owner(processor) {}
+    std::mutex mutex;
+    PitchNetAudioProcessor *owner;
   };
-  std::shared_ptr<LiveCaptureUiState> liveCaptureUiState =
-      std::make_shared<LiveCaptureUiState>();
-  double captureTimelineOffsetSeconds = 0.0;
+  std::shared_ptr<CaptureDelivery> captureDelivery =
+      std::make_shared<CaptureDelivery>(this);
+  std::atomic<double> liveCaptureTimelineOffsetSeconds{0.0};
+  std::atomic<double> liveCaptureSampleRate{0.0};
+  int liveCaptureSentSamples = 0;
+  juce::uint32 lastLiveCaptureUpdateMs = 0;
+  NonAraCaptureController::HoldReason liveCaptureHold =
+      NonAraCaptureController::HoldReason::None;
   static constexpr int MAX_CAPTURE_SECONDS = 300; // 5 minutes max
 
   // Non-ARA edit preview. Written from the message thread, consumed on the
@@ -533,10 +580,10 @@ private:
   // Other tracks mixed under a local preview (Editing Mix Fader),
   // at host rate, starting at the preview start. Swapped atomically.
   std::shared_ptr<const juce::AudioBuffer<float>> previewMixBed;
-  std::shared_ptr<const std::vector<std::pair<double, double>>> replaceMask;
   void applyReplaceMask(juce::AudioBuffer<float> &buffer,
                         const juce::AudioBuffer<float> &dry,
-                        const juce::AudioPlayHead::PositionInfo &pos) const;
+                        const juce::AudioPlayHead::PositionInfo &pos,
+                        const std::vector<std::pair<double, double>> &mask) const;
   std::shared_ptr<juce::AudioBuffer<float>> pluginAuditionBuffer;
   // Audio-thread-only handoff state for crossfading new audition renders.
   std::shared_ptr<juce::AudioBuffer<float>> activePluginAuditionBuffer;

@@ -44,14 +44,14 @@ NoteInspector::NoteInspector(PianoRollComponent& owner) : pianoRoll(owner)
             return NoteNameParse::parse(text, current).value_or(current);
         });
     });
-    setupField(modulation, "Modulation", " %", [this](const juce::String& text) {
-        if (auto v = NoteNameParse::parseAmount(text.upToFirstOccurrenceOf("%", false, false)))
-            pianoRoll.setSelectedNotesProperty(P::Modulation, [v](const Note&) { return *v / 100.0f; });
-    });
-    setupField(drift, "Drift", " %", [this](const juce::String& text) {
-        if (auto v = NoteNameParse::parseAmount(text.upToFirstOccurrenceOf("%", false, false)))
-            pianoRoll.setSelectedNotesProperty(P::Drift, [v](const Note&) { return *v / 100.0f; });
-    });
+    const auto percent = [this](P property) {
+        return [this, property](const juce::String& text) {
+            if (auto v = NoteNameParse::parseAmount(text.upToFirstOccurrenceOf("%", false, false)))
+                pianoRoll.setSelectedNotesProperty(property, [v](const Note&) { return *v / 100.0f; });
+        };
+    };
+    setupField(modulation, "Modulation", " %", percent(P::Modulation));
+    setupField(drift, "Drift", " %", percent(P::Drift));
     setupField(formant, "Formant", " st", [this](const juce::String& text) {
         if (auto v = NoteNameParse::parseAmount(text.upToFirstOccurrenceOf("st", false, true)))
             pianoRoll.setSelectedNotesProperty(P::Formant, [v](const Note&) { return *v; });
@@ -63,6 +63,17 @@ NoteInspector::NoteInspector(PianoRollComponent& owner) : pianoRoll(owner)
                 return juce::jlimit(-60.0f, 24.0f, *v);
             });
     });
+
+    setupField(slopeLeft, "Slope L", " %", percent(P::SlopeLeft));
+    setupField(slopeRight, "Slope R", " %", percent(P::SlopeRight));
+    modulation.defaultText = drift.defaultText = slopeLeft.defaultText = slopeRight.defaultText = "100";
+    formant.defaultText = amplitude.defaultText = "0";
+    for (auto* field : fields())
+        if (field->defaultText.isNotEmpty())
+        {
+            field->caption.addMouseListener(this, false);
+            field->caption.setTooltip("Double-click to reset");
+        }
 
     hz.setJustificationType(juce::Justification::centredLeft);
     hz.setColour(juce::Label::textColourId, APP_COLOR_TEXT_MUTED);
@@ -97,6 +108,7 @@ void NoteInspector::setupField(Field& field, const juce::String& caption,
                                std::function<void(const juce::String&)> onCommit)
 {
     field.suffix = suffix;
+    field.commit = onCommit;
     field.caption.setText(caption, juce::dontSendNotification);
     field.caption.setColour(juce::Label::textColourId, APP_COLOR_TEXT_MUTED);
     field.caption.setJustificationType(juce::Justification::centredRight);
@@ -145,7 +157,8 @@ juce::String NoteInspector::selectionSignature() const
                          reinterpret_cast<std::uintptr_t>(n)))
                   << ':' << n->getMidiNote() + n->getPitchOffset() << ':' << n->getVibrato()
                   << ':' << n->getPitchDrift() << ':' << n->getFormantShift() << ':'
-                  << n->getVolumeDb() << ';';
+                  << n->getVolumeDb() << ':' << n->getEdgePitch().leftScale << ':' << n->getEdgePitch().rightScale
+                  << ';';
     return signature;
 }
 
@@ -164,16 +177,17 @@ void NoteInspector::refresh()
     for (auto* c : std::initializer_list<juce::Component*>{
              &pitch.caption, &pitch.editor, &modulation.caption, &modulation.editor,
              &drift.caption, &drift.editor, &formant.caption, &formant.editor,
-             &amplitude.caption, &amplitude.editor, &hz, &noteOff})
+             &amplitude.caption, &amplitude.editor, &slopeLeft.caption, &slopeLeft.editor,
+             &slopeRight.caption, &slopeRight.editor, &hz, &noteOff})
         c->setVisible(any || alwaysShown);
     empty.setVisible(!any && !alwaysShown);
-    for (auto* field : {&pitch, &modulation, &drift, &formant, &amplitude})
+    for (auto* field : fields())
         field->editor.setEnabled(any);
     noteOff.setEnabled(any);
     if (!any)
     {
         const juce::String dash(juce::CharPointer_UTF8("\xe2\x80\x93"));
-        for (auto* field : {&pitch, &modulation, &drift, &formant, &amplitude})
+        for (auto* field : fields())
             field->editor.setText(dash, false);
         hz.setText({}, juce::dontSendNotification);
         noteOff.muted = false;
@@ -192,6 +206,8 @@ void NoteInspector::refresh()
     showValue(modulation, common(notes, [](const Note& n) { return n.getVibrato() * 100.0f; }, 0.05f), 0);
     showValue(drift, common(notes, [](const Note& n) { return n.getPitchDrift() * 100.0f; }, 0.05f), 0);
     showValue(formant, common(notes, [](const Note& n) { return n.getFormantShift(); }, 0.005f), 1);
+    showValue(slopeLeft, common(notes, [](const Note& n) { return n.getEdgePitch().leftScale * 100.0f; }, 0.05f), 0);
+    showValue(slopeRight, common(notes, [](const Note& n) { return n.getEdgePitch().rightScale * 100.0f; }, 0.05f), 0);
 
     bool allMuted = true;
     for (const auto* n : notes)
@@ -213,7 +229,7 @@ void NoteInspector::refresh()
 void NoteInspector::lookAndFeelChanged()
 {
     const bool sc = Skin::starsClique();
-    for (auto* field : {&pitch, &modulation, &drift, &formant, &amplitude})
+    for (auto* field : fields())
     {
         field->caption.setColour(juce::Label::textColourId,
                                  sc ? juce::Colour(0xFFB9A6DCu) : APP_COLOR_TEXT_MUTED);
@@ -234,6 +250,19 @@ void NoteInspector::lookAndFeelChanged()
     refresh();
     resized();
     repaint();
+}
+
+void NoteInspector::mouseDoubleClick(const juce::MouseEvent& e)
+{
+    // On a field's name: back to the default, for every selected note.
+    for (auto* field : fields())
+        if (e.eventComponent == &field->caption && field->defaultText.isNotEmpty() &&
+            field->editor.isEnabled() && field->commit)
+        {
+            field->commit(field->defaultText);
+            lastSignature = "<none>";
+            refresh();
+        }
 }
 
 void NoteInspector::paint(juce::Graphics& g)
@@ -283,6 +312,18 @@ void NoteInspector::resized()
         place(drift, 58);
         place(formant, 58);
         place(amplitude, 62);
+        const int slopesWidth = captionW(slopeLeft) + captionW(slopeRight) + 2 * (5 + 58) + gap;
+        if (area.getWidth() >= slopesWidth)
+        {
+            place(slopeLeft, 58);
+            place(slopeRight, 58);
+        }
+        else
+            for (auto* f : {&slopeLeft, &slopeRight})
+            {
+                f->caption.setBounds({});
+                f->editor.setBounds({});
+            }
         empty.setBounds({});
         return;
     }
@@ -302,4 +343,16 @@ void NoteInspector::resized()
     place(formant, 56, 60);
     place(amplitude, 66, 64);
     noteOff.setBounds(area.removeFromLeft(70));
+    area.removeFromLeft(10);
+    if (area.getWidth() >= 2 * (52 + 4 + 56) + 10)
+    {
+        place(slopeLeft, 52, 56);
+        place(slopeRight, 52, 56);
+    }
+    else
+        for (auto* f : {&slopeLeft, &slopeRight})
+        {
+            f->caption.setBounds({});
+            f->editor.setBounds({});
+        }
 }

@@ -370,6 +370,12 @@ void PitchNetPlaybackRenderer::prepareToPlay(
   // thread, so processBlock() never has to allocate.
   for (auto *region : getPlaybackRegions<juce::ARAPlaybackRegion>())
     ensureRenderResourcesFor(region);
+  rebuildPlaybackRegionIndex();
+}
+
+PitchNetPlaybackRenderer::~PitchNetPlaybackRenderer() {
+  for (auto *region : getPlaybackRegions<juce::ARAPlaybackRegion>())
+    region->removeListener(this);
 }
 
 void PitchNetPlaybackRenderer::releaseResources() {
@@ -405,8 +411,10 @@ void PitchNetPlaybackRenderer::ensureRenderResourcesFor(
 
 void PitchNetPlaybackRenderer::didAddPlaybackRegion(
     ARA::PlugIn::PlaybackRegion *playbackRegion) noexcept {
-  ensureRenderResourcesFor(
-      static_cast<juce::ARAPlaybackRegion *>(playbackRegion));
+  auto *region = static_cast<juce::ARAPlaybackRegion *>(playbackRegion);
+  region->addListener(this);
+  ensureRenderResourcesFor(region);
+  rebuildPlaybackRegionIndex();
 }
 
 void PitchNetPlaybackRenderer::willRemovePlaybackRegion(
@@ -415,8 +423,43 @@ void PitchNetPlaybackRenderer::willRemovePlaybackRegion(
   // the address cannot inherit it. Readers are keyed by audio source and are
   // cleared in releaseResources().
   auto *region = static_cast<juce::ARAPlaybackRegion *>(playbackRegion);
+  region->removeListener(this);
   rawResamplingStates.erase(region);
   processedResamplingStates.erase(region);
+}
+
+void PitchNetPlaybackRenderer::didRemovePlaybackRegion(
+    ARA::PlugIn::PlaybackRegion *) noexcept {
+  rebuildPlaybackRegionIndex();
+}
+
+void PitchNetPlaybackRenderer::didUpdatePlaybackRegionProperties(
+    juce::ARAPlaybackRegion *) {
+  // Host model edits hold the document's write lock while the region listener
+  // runs. Playback cannot observe an index built from half-edited properties.
+  rebuildPlaybackRegionIndex();
+}
+
+void PitchNetPlaybackRenderer::rebuildPlaybackRegionIndex() {
+  const auto &regions = getPlaybackRegions<juce::ARAPlaybackRegion>();
+  playbackSpans.clear();
+  playbackSpans.reserve(regions.size());
+  size_t order = 0;
+  for (auto *region : regions) {
+    const auto start = region->getStartInPlaybackTime();
+    const auto end = region->getEndInPlaybackTime();
+    if (end > start)
+      playbackSpans.push_back({region, start, end, end, order});
+    ++order;
+  }
+  std::sort(playbackSpans.begin(), playbackSpans.end(),
+            [](const PlaybackSpan &a, const PlaybackSpan &b) {
+              return a.start < b.start;
+            });
+  double latestEnd = -std::numeric_limits<double>::infinity();
+  for (auto &span : playbackSpans)
+    span.latestEnd = latestEnd = std::max(latestEnd, span.end);
+  matchingSpans.resize(playbackSpans.size());
 }
 
 bool PitchNetPlaybackRenderer::renderProcessedRegions(
@@ -433,15 +476,23 @@ bool PitchNetPlaybackRenderer::renderProcessedRegions(
       static_cast<double>(timeInSamples) / sampleRate,
       static_cast<double>(timeInSamples + numSamples) / sampleRate);
 
-  for (auto *region : getPlaybackRegions<juce::ARAPlaybackRegion>()) {
-    if (!region || !region->getAudioModification())
-      continue;
+  auto first = std::upper_bound(
+      playbackSpans.begin(), playbackSpans.end(), blockRange.getStart(),
+      [](double start, const PlaybackSpan &span) { return start < span.latestEnd; });
+  size_t matches = 0;
+  for (auto it = first; it != playbackSpans.end() && it->start < blockRange.getEnd(); ++it)
+    if (it->end > blockRange.getStart())
+      matchingSpans[matches++] = &*it;
+  // Preserve the former summation order for overlapping audio.
+  std::sort(matchingSpans.begin(), matchingSpans.begin() + matches,
+            [](const PlaybackSpan *a, const PlaybackSpan *b) {
+              return a->assignmentOrder < b->assignmentOrder;
+            });
 
-    const bool intersectsBlock =
-        !juce::Range<double>(region->getStartInPlaybackTime(),
-                             region->getEndInPlaybackTime())
-             .getIntersectionWith(blockRange)
-             .isEmpty();
+  for (size_t i = 0; i < matches; ++i) {
+    auto *region = matchingSpans[i]->region;
+    if (!region->getAudioModification())
+      continue;
 
     bool renderedRegion = false;
 
@@ -474,16 +525,10 @@ bool PitchNetPlaybackRenderer::renderProcessedRegions(
       }
     }
 
-    bool rawAttempted = false;
-    bool rawHadResources = false;
-
-    if (!renderedRegion && intersectsBlock) {
+    if (!renderedRegion) {
       auto *source = region->getAudioModification()->getAudioSource();
       auto it = source != nullptr ? readers.find(source) : readers.end();
       auto rawState = rawResamplingStates.find(region);
-      rawAttempted = true;
-      rawHadResources =
-          (it != readers.end() && rawState != rawResamplingStates.end());
       // Resources are created on the model thread by ensureRenderResourcesFor().
       // A missing resampler slot must not mean silence: readPlaybackRegionIntoBlock
       // accepts a null state and falls back to a fresh interpolator per call, which
@@ -503,7 +548,6 @@ bool PitchNetPlaybackRenderer::renderProcessedRegions(
         }
       }
     }
-
 
     renderedAny = renderedAny || renderedRegion;
   }
@@ -624,9 +668,9 @@ void PitchNetEditorRenderer::prepareToPlay(
     AlwaysNonRealtime alwaysNonRealtime) {
   sampleRate = sampleRateIn;
   numChannels = numChannelsIn;
-  previewBuffer = std::make_shared<juce::AudioBuffer<float>>(
+  regionPreviewBuffer = std::make_shared<juce::AudioBuffer<float>>(
       numChannels, static_cast<int>(std::ceil(sampleRate)));
-  previewBuffer->clear();
+  previewBuffer = regionPreviewBuffer;
   previousPreviewBuffer.reset();
   lastAuditionBuffer.reset();
   previousPreviewLoopPosition = 0;
@@ -661,9 +705,17 @@ void PitchNetEditorRenderer::ensureReaderFor(juce::ARAPlaybackRegion *region) {
     return;
 
   auto *source = region->getAudioModification()->getAudioSource();
-  if (source != nullptr && readers.find(source) == readers.end())
+  if (source == nullptr)
+    return;
+  if (readers.find(source) == readers.end())
     readers.emplace(source,
                     std::make_unique<juce::ARAAudioSourceReader>(source));
+
+  if (!juce::approximatelyEqual(source->getSampleRate(), sampleRate)) {
+    const int reserve = static_cast<int>(std::ceil(source->getSampleRate())) + 16;
+    if (previewSourceScratch.getNumSamples() < reserve)
+      previewSourceScratch.setSize(numChannels, reserve, false, false, true);
+  }
 }
 
 void PitchNetEditorRenderer::didAddPlaybackRegion(
@@ -723,6 +775,9 @@ void PitchNetEditorRenderer::configure() {
 void PitchNetEditorRenderer::releaseResources() {
   readers.clear();
   previewBuffer.reset();
+  previousPreviewBuffer.reset();
+  regionPreviewBuffer.reset();
+  previewSourceScratch = {};
 }
 
 bool PitchNetEditorRenderer::readPlaybackRangeIntoBuffer(
@@ -781,8 +836,10 @@ bool PitchNetEditorRenderer::readPlaybackRangeIntoBuffer(
   const double ratio = sourceSampleRate / sampleRate;
   const int sourceSamplesToRead =
       std::max(1, static_cast<int>(std::ceil(readLength * ratio)) + 16);
-  juce::AudioBuffer<float> sourceBuffer(buffer.getNumChannels(),
-                                        sourceSamplesToRead);
+  auto &sourceBuffer = previewSourceScratch;
+  sourceBuffer.setNotClear();
+  sourceBuffer.setSize(buffer.getNumChannels(), sourceSamplesToRead,
+                       false, false, true);
   sourceBuffer.clear();
   if (!it->second->read(&sourceBuffer, 0, sourceSamplesToRead, inputOffset,
                         true, sourceChannels > 1))
@@ -802,10 +859,10 @@ bool PitchNetEditorRenderer::readPlaybackRangeIntoBuffer(
 void PitchNetEditorRenderer::renderPreviewBuffer(
     juce::ARAPlaybackRegion *region, double previewStartTime,
     double previewEndTime) {
-  if (!previewBuffer) {
-    if (region == nullptr || region->getAudioModification() == nullptr)
-      return;
+  if (region == nullptr || region->getAudioModification() == nullptr)
+    return;
 
+  if (!regionPreviewBuffer) {
     if (auto *source = region->getAudioModification()->getAudioSource()) {
       if (source->getSampleRate() > 0.0)
         sampleRate = source->getSampleRate();
@@ -813,7 +870,7 @@ void PitchNetEditorRenderer::renderPreviewBuffer(
         numChannels = source->getChannelCount();
     }
 
-    previewBuffer = std::make_shared<juce::AudioBuffer<float>>(
+    regionPreviewBuffer = std::make_shared<juce::AudioBuffer<float>>(
         std::max(1, numChannels),
         static_cast<int>(std::ceil(std::max(1.0, sampleRate))));
     previewLoopRange = {};
@@ -832,11 +889,14 @@ void PitchNetEditorRenderer::renderPreviewBuffer(
   const auto previewSamples = static_cast<int>(
       std::max<juce::int64>(1, std::llround(previewRange.getLength() *
                                             sampleRate)));
+  // Region preview writes to its own storage; the audition buffer is shared
+  // with the document and may still be referenced by another renderer.
+  previewBuffer = regionPreviewBuffer;
+  lastAuditionBuffer.reset();
+  previousPreviewBuffer.reset();
+  previewTransitionRemaining = 0;
   previewBuffer->setSize(numChannels, previewSamples, false, false, true);
   previewBuffer->clear();
-
-  juce::AudioBuffer<float> input(numChannels, previewBuffer->getNumSamples());
-  input.clear();
 
   bool renderedPreview = false;
   if (auto *modification =
@@ -852,7 +912,7 @@ void PitchNetEditorRenderer::renderPreviewBuffer(
         const auto previewStartSample = static_cast<juce::int64>(
             std::llround(previewRange.getStart() * sampleRate));
         renderedPreview = mixProcessedRegionAudio(
-            input, *region, data->audio, data->sampleRate,
+            *previewBuffer, *region, data->audio, data->sampleRate,
             data->startSampleInModification, modificationRate, sampleRate,
             previewStartSample);
       }
@@ -860,12 +920,10 @@ void PitchNetEditorRenderer::renderPreviewBuffer(
   }
 
   if (!renderedPreview &&
-      !readPlaybackRangeIntoBuffer(previewRange, region, input)) {
+      !readPlaybackRangeIntoBuffer(previewRange, region, *previewBuffer)) {
     previewLoopRange = {};
     return;
   }
-
-  previewBuffer->makeCopyOf(input);
 
   previewLoopRange = juce::Range<juce::int64>::withStartAndLength(
       0, previewBuffer->getNumSamples());

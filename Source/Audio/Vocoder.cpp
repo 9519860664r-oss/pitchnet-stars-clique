@@ -1,4 +1,6 @@
 #include "Vocoder.h"
+#include "BackgroundWorkLimiter.h"
+#include "DirectMLSessionLock.h"
 #include "../Utils/GpuAdapters.h"
 #include "../Utils/PerfTrace.h"
 #include "../Utils/AppLogger.h"
@@ -10,6 +12,7 @@
 #include <iomanip>
 #include <sstream>
 #include <thread>
+#include <utility>
 
 namespace
 {
@@ -68,85 +71,58 @@ Vocoder::Vocoder()
   }
 #endif
 
-#ifdef HAVE_ONNXRUNTIME
-  // Initialize ONNX Runtime environment
-  try
-  {
-    onnxEnv =
-        std::make_unique<Ort::Env>(ORT_LOGGING_LEVEL_WARNING, "PitchNet");
-    allocator = std::make_unique<Ort::AllocatorWithDefaultOptions>();
-    log("ONNX Runtime initialized successfully");
-  }
-  catch (const Ort::Exception &e)
-  {
-    log("Failed to initialize ONNX Runtime: " + std::string(e.what()));
-  }
-#endif
+}
 
-  // Start async worker thread for inferAsync()
-  asyncWorker = std::thread([this]()
-                            {
-    for (;;) {
-      AsyncTask task;
+void Vocoder::startWorkerLocked()
+{
+  if (!asyncWorker.joinable())
+    asyncWorker = std::thread([this] { runWorker(); });
+}
+
+void Vocoder::runWorker()
+{
+  for (;;)
+  {
+    AsyncTask task;
+    bool reload = false;
+    {
+      std::unique_lock<std::mutex> lock(asyncMutex);
+      asyncCondition.wait(lock, [this] {
+        return isShuttingDown.load() || reloadPending || !asyncQueue.empty();
+      });
+      if (isShuttingDown.load())
+        return;
+
+      reload = std::exchange(reloadPending, false);
+      if (!reload)
       {
-        std::unique_lock<std::mutex> lock(asyncMutex);
-        asyncCondition.wait(lock, [this]() {
-          return isShuttingDown.load() || !asyncQueue.empty();
-        });
-
-        if (isShuttingDown.load() && asyncQueue.empty())
-          return;
-
         task = std::move(asyncQueue.front());
         asyncQueue.pop_front();
       }
+    }
 
-      // Skip work if shutting down
-      if (isShuttingDown.load()) {
-        if (activeAsyncTasks.fetch_sub(1) == 1) {
-          std::lock_guard<std::mutex> lock(asyncMutex);
-          asyncCondition.notify_all();
-        }
-        continue;
-      }
+    if (reload)
+    {
+      reloadModel();
+      continue;
+    }
 
-      // If canceled, still invoke callback (with empty result) so callers can
-      // clear state and potentially schedule a rerun.
-      if (task.cancelFlag && task.cancelFlag->load()) {
-        // Mark task done
-        if (activeAsyncTasks.fetch_sub(1) == 1) {
-          std::lock_guard<std::mutex> lock(asyncMutex);
-          asyncCondition.notify_all();
-        }
-
-        auto cb = std::move(task.callback);
-        juce::MessageManager::callAsync([cb]() mutable {
-          if (cb)
-            cb({});
-        });
-        continue;
-      }
-
-      auto result = infer(task.mel, task.f0);
-
-      // Mark task done
-      if (activeAsyncTasks.fetch_sub(1) == 1) {
-        std::lock_guard<std::mutex> lock(asyncMutex);
-        asyncCondition.notify_all();
-      }
-
-      // If shutting down, skip callback
-      if (isShuttingDown.load())
-        continue;
-
-      // Call callback on message thread
-      auto cb = std::move(task.callback);
+    // The caller also needs completion for canceled requests.
+    std::vector<float> result;
+    {
+      const BackgroundWorkLimiter::Slot slot(
+          BackgroundWorkLimiter::system(),
+          [&] { return inferenceCancelled(task.cancelFlag.get()); });
+      if (slot)
+        result = inferTask(task);
+    }
+    if (!isShuttingDown.load())
       juce::MessageManager::callAsync(
-          [cb = std::move(cb), result = std::move(result)]() mutable {
-        if (cb)
-          cb(std::move(result));
-      });
-    } });
+          [callback = std::move(task.callback), result = std::move(result)]() mutable {
+            if (callback)
+              callback(std::move(result));
+          });
+  }
 }
 
 void Vocoder::requestShutdown()
@@ -166,10 +142,6 @@ Vocoder::~Vocoder()
   if (asyncWorker.joinable())
     asyncWorker.join();
 
-#ifdef HAVE_ONNXRUNTIME
-  onnxSession.reset();
-  onnxEnv.reset();
-#endif
 #if __APPLE__
   coreMLBackend.reset();
 #endif
@@ -232,13 +204,83 @@ Vocoder::resolvePreferredModelFile(const juce::File &requestedModelPath) const
   return requestedModelPath;
 }
 
+#ifdef HAVE_ONNXRUNTIME
+struct Vocoder::SharedSession
+{
+  explicit SharedSession(std::shared_ptr<Ort::Env> environment)
+      : env(std::move(environment)) {}
+
+  std::shared_ptr<Ort::Env> env;
+  Ort::Session session{nullptr};
+  // DirectML requires only one Run at a time for a given session.
+  std::timed_mutex runMutex;
+  bool usedCpuFallback = false;
+};
+
+std::shared_ptr<Vocoder::SharedSession> Vocoder::getSharedSession(
+    const juce::File &path, const juce::String &device, int deviceId)
+{
+  using Entry = std::pair<juce::String, std::weak_ptr<SharedSession>>;
+  static std::mutex cacheMutex;
+  static std::vector<Entry> cache;
+  static const auto env =
+      std::make_shared<Ort::Env>(ORT_LOGGING_LEVEL_WARNING, "PitchNetVocoder");
+
+  if (device == "CPU")
+    deviceId = 0;
+  const auto key = path.getFullPathName() + "|" + device + "|" +
+                   juce::String(deviceId) + "|" +
+                   juce::String(path.getLastModificationTime().toMilliseconds());
+  const std::lock_guard<std::mutex> lock(cacheMutex);
+  cache.erase(std::remove_if(cache.begin(), cache.end(),
+                             [](const Entry &entry) { return entry.second.expired(); }),
+              cache.end());
+  for (const auto &entry : cache)
+    if (entry.first == key)
+      if (auto model = entry.second.lock())
+        return model;
+
+  const auto fullPath = path.getFullPathName();
+#ifdef _WIN32
+  const std::wstring modelPath(fullPath.toWideCharPointer());
+#else
+  const auto modelPath = fullPath.toStdString();
+#endif
+  auto model = std::make_shared<SharedSession>(env);
+  std::unique_lock<std::mutex> directMLLock(getDirectMLModelLoadMutex(), std::defer_lock);
+  if (device == "DirectML")
+    directMLLock.lock();
+  try
+  {
+    auto options = createSessionOptions(device, deviceId);
+    model->session = Ort::Session(*model->env, modelPath.c_str(), options);
+  }
+  catch (const Ort::Exception &error)
+  {
+    if (device == "CPU")
+      throw;
+    LOG("Vocoder: " + device + " session failed, retrying with CPU: " +
+        juce::String(error.what()));
+    auto options = createCpuFallbackSessionOptions();
+    model->session = Ort::Session(*model->env, modelPath.c_str(), options);
+    model->usedCpuFallback = true;
+  }
+  cache.emplace_back(key, model);
+  return model;
+}
+#endif
+
 bool Vocoder::loadModel(const juce::File &modelPath)
 {
-  // A background load (see EditorController::preloadVocoderAsync) and a
-  // load on demand never run at once; the second finds the model loaded.
-  std::lock_guard<std::mutex> loadLock(loadMutex);
-  if (loaded.load() && modelPath == modelFile)
+  const std::lock_guard<std::mutex> lock(inferenceMutex);
+  return loadModelLocked(modelPath);
+}
+
+bool Vocoder::loadModelLocked(const juce::File &modelPath, bool forceReload)
+{
+  if (!forceReload && loaded.load() && modelPath == modelFile)
     return true;
+  const auto [executionDevice, executionDeviceId] = getExecutionConfig();
   PerfTrace::Scope perfScope("vocoder load " + executionDevice +
                              (juce::MessageManager::getInstance()->isThisTheMessageThread() ? " ON UI THREAD" : ""));
   const auto preferredModelPath = resolvePreferredModelFile(modelPath);
@@ -246,26 +288,26 @@ bool Vocoder::loadModel(const juce::File &modelPath)
   if (preferredModelPath.hasFileExtension("mlmodelc") ||
       preferredModelPath.isDirectory())
   {
-    coreMLBackend = std::make_unique<CoreMLVocoderBackend>();
+    auto backend = std::make_unique<CoreMLVocoderBackend>();
     std::string error;
-    if (!coreMLBackend->load(preferredModelPath, error))
+    if (!backend->load(preferredModelPath, error))
     {
       log(error);
-      coreMLBackend.reset();
-      usingCoreMLModel = false;
-      loaded = false;
       return false;
     }
 
 #ifdef HAVE_ONNXRUNTIME
-    onnxSession.reset();
     ioBinding.reset();
+    inputTensorScratch.clear();
+    outputTensorScratch.clear();
+    sharedSession.reset();
     inputNames.clear();
     outputNames.clear();
     inputNameStrings.clear();
     outputNameStrings.clear();
 #endif
     modelFile = modelPath;
+    coreMLBackend = std::move(backend);
     coreMLModelFile = preferredModelPath;
     usingCoreMLModel = true;
     loaded = true;
@@ -276,12 +318,6 @@ bool Vocoder::loadModel(const juce::File &modelPath)
 #endif
 
 #ifdef HAVE_ONNXRUNTIME
-  if (!onnxEnv)
-  {
-    log("ONNX Runtime not initialized");
-    return false;
-  }
-
   if (!preferredModelPath.existsAsFile())
   {
     log("Vocoder: Model file not found: " +
@@ -291,102 +327,15 @@ bool Vocoder::loadModel(const juce::File &modelPath)
 
   try
   {
-    // Validate ONNX environment
-    if (!onnxEnv)
-    {
-      log("ONNX Runtime environment is null");
-      return false;
-    }
-
-    // Create session with current settings
-    log("Creating session options...");
-    Ort::SessionOptions sessionOptions = createSessionOptions();
-
-    // Create session
-    bool usedCpuFallback = false;
-#ifdef _WIN32
-    // Safely convert path to wide string
-    juce::String pathStr = preferredModelPath.getFullPathName();
-    if (pathStr.isEmpty())
-    {
-      log("Model path is empty");
-      return false;
-    }
-
-    // Convert to wide string safely
-    const wchar_t *pathWChar = pathStr.toWideCharPointer();
-    if (pathWChar == nullptr)
-    {
-      log("Failed to convert model path to wide string");
-      return false;
-    }
-    std::wstring modelPathW(pathWChar);
-
-    // Validate path length (Windows MAX_PATH is 260, but extended paths can be
-    // longer)
-    if (modelPathW.length() == 0 || modelPathW.length() > 32767)
-    {
-      log("Invalid model path length: " + std::to_string(modelPathW.length()));
-      return false;
-    }
-
-    log("Loading model from: " + pathStr.toStdString());
-    log("Path length: " + std::to_string(modelPathW.length()) + " characters");
-
-    try
-    {
-      onnxSession = std::make_unique<Ort::Session>(*onnxEnv, modelPathW.c_str(),
-                                                   sessionOptions);
-    }
-    catch (const Ort::Exception &e)
-    {
-      if (executionDevice == "CPU")
-        throw;
-
-      log("Failed to create session with " + executionDevice.toStdString() +
-          ": " + std::string(e.what()));
-      log("Retrying vocoder session with CPU");
-
-      auto cpuOptions = createCpuFallbackSessionOptions();
-      onnxSession = std::make_unique<Ort::Session>(*onnxEnv, modelPathW.c_str(),
-                                                   cpuOptions);
-      usedCpuFallback = true;
-    }
-#else
-    std::string modelPathStr = preferredModelPath.getFullPathName().toStdString();
-    if (modelPathStr.empty())
-    {
-      log("Model path is empty");
-      return false;
-    }
-    log("Loading model from: " + modelPathStr);
-    try
-    {
-      onnxSession = std::make_unique<Ort::Session>(*onnxEnv, modelPathStr.c_str(),
-                                                   sessionOptions);
-    }
-    catch (const Ort::Exception &e)
-    {
-      if (executionDevice == "CPU")
-        throw;
-
-      log("Failed to create session with " + executionDevice.toStdString() +
-          ": " + std::string(e.what()));
-      log("Retrying vocoder session with CPU");
-
-      auto cpuOptions = createCpuFallbackSessionOptions();
-      onnxSession = std::make_unique<Ort::Session>(*onnxEnv, modelPathStr.c_str(),
-                                                   cpuOptions);
-      usedCpuFallback = true;
-    }
-#endif
-
-    ioBinding.reset();
-    if (executionDevice != "CPU" && !usedCpuFallback)
+    auto model = getSharedSession(preferredModelPath, executionDevice,
+                                  executionDeviceId);
+    std::unique_ptr<Ort::IoBinding> binding;
+    if (executionDevice != "CPU" && !model->usedCpuFallback)
     {
       try
       {
-        ioBinding = std::make_unique<Ort::IoBinding>(*onnxSession);
+        const std::lock_guard<std::timed_mutex> lock(model->runMutex);
+        binding = std::make_unique<Ort::IoBinding>(model->session);
       }
       catch (const Ort::Exception &e)
       {
@@ -394,36 +343,35 @@ bool Vocoder::loadModel(const juce::File &modelPath)
             std::string(e.what()));
       }
     }
+    if (!allocator)
+      allocator = std::make_unique<Ort::AllocatorWithDefaultOptions>();
 
-    // Get input names
-    size_t numInputs = onnxSession->GetInputCount();
-    inputNameStrings.clear();
-    inputNames.clear();
-
+    std::vector<std::string> newInputNames, newOutputNames;
+    const auto numInputs = model->session.GetInputCount();
     for (size_t i = 0; i < numInputs; ++i)
     {
-      auto namePtr = onnxSession->GetInputNameAllocated(i, *allocator);
-      inputNameStrings.push_back(namePtr.get());
+      auto namePtr = model->session.GetInputNameAllocated(i, *allocator);
+      newInputNames.push_back(namePtr.get());
     }
-    for (auto &name : inputNameStrings)
-    {
-      inputNames.push_back(name.c_str());
-    }
-
-    // Get output names
-    size_t numOutputs = onnxSession->GetOutputCount();
-    outputNameStrings.clear();
-    outputNames.clear();
-
+    const auto numOutputs = model->session.GetOutputCount();
     for (size_t i = 0; i < numOutputs; ++i)
     {
-      auto namePtr = onnxSession->GetOutputNameAllocated(i, *allocator);
-      outputNameStrings.push_back(namePtr.get());
+      auto namePtr = model->session.GetOutputNameAllocated(i, *allocator);
+      newOutputNames.push_back(namePtr.get());
     }
-    for (auto &name : outputNameStrings)
-    {
+
+    ioBinding = std::move(binding);
+    inputTensorScratch.clear();
+    outputTensorScratch.clear();
+    sharedSession = std::move(model);
+    inputNameStrings = std::move(newInputNames);
+    outputNameStrings = std::move(newOutputNames);
+    inputNames.clear();
+    outputNames.clear();
+    for (const auto &name : inputNameStrings)
+      inputNames.push_back(name.c_str());
+    for (const auto &name : outputNameStrings)
       outputNames.push_back(name.c_str());
-    }
 
     // Pre-size scratch containers used by infer() hot path.
     melShapeScratch.resize(3);
@@ -453,7 +401,6 @@ bool Vocoder::loadModel(const juce::File &modelPath)
   catch (const Ort::Exception &e)
   {
     log("Failed to load ONNX model: " + std::string(e.what()));
-    loaded = false;
     return false;
   }
 #else
@@ -483,25 +430,37 @@ bool Vocoder::loadModel(const juce::File &modelPath)
 #endif
 }
 
-std::vector<float> Vocoder::infer(const std::vector<std::vector<float>> &mel,
-                                  const std::vector<float> &f0)
+bool Vocoder::inferenceCancelled(const std::atomic<bool> *cancelFlag) const
 {
-  if (!loaded || mel.empty() || f0.empty())
+  return isShuttingDown.load() || (cancelFlag && cancelFlag->load());
+}
+
+std::vector<float> Vocoder::infer(const std::vector<std::vector<float>> &mel,
+                                  const std::vector<float> &f0,
+                                  const std::atomic<bool> *cancelFlag)
+{
+  return inferRange(mel, f0, 0, std::min(mel.size(), f0.size()), cancelFlag);
+}
+
+std::vector<float> Vocoder::inferRange(
+    const std::vector<std::vector<float>> &mel, const std::vector<float> &f0,
+    size_t firstFrame, size_t numFrames, const std::atomic<bool> *cancelFlag)
+{
+  const auto available = std::min(mel.size(), f0.size());
+  if (!loaded || firstFrame >= available || numFrames == 0 ||
+      numFrames > available - firstFrame)
     return {};
 
   const double perfWait = PerfTrace::now();
   // Lock to ensure thread-safe access to ONNX session
   std::lock_guard<std::mutex> lock(inferenceMutex);
-  PerfTrace::Scope perfScope("infer " + executionDevice + " " + juce::String(static_cast<int>(mel.size())) +
+  PerfTrace::Scope perfScope("infer " + getExecutionDevice() + " " + juce::String(static_cast<int>(mel.size())) +
                              " frames (waited " + juce::String(PerfTrace::now() - perfWait, 1) + " ms)" +
                              (juce::MessageManager::getInstance()->isThisTheMessageThread() ? " ON UI THREAD" : ""));
 
-  if (isShuttingDown.load())
+  if (inferenceCancelled(cancelFlag))
     return {};
 
-  const size_t numFrames = std::min(mel.size(), f0.size());
-  if (numFrames == 0)
-    return {};
   const bool verboseInferLog = isVerboseInferLogEnabled();
   const auto startTotal = std::chrono::high_resolution_clock::now();
 
@@ -510,7 +469,7 @@ std::vector<float> Vocoder::infer(const std::vector<std::vector<float>> &mel,
   {
     auto inferCoreMLWithChunkSize = [&](size_t maxChunkFrames) {
       if (numFrames <= maxChunkFrames) {
-        auto result = inferCoreMLChunkLocked(mel, f0, numFrames);
+        auto result = inferCoreMLChunkLocked(mel, f0, firstFrame, numFrames);
         if (result.empty())
           log("Core ML single-chunk inference failed at " +
               std::to_string(maxChunkFrames) + " frames");
@@ -533,19 +492,13 @@ std::vector<float> Vocoder::infer(const std::vector<std::vector<float>> &mel,
       size_t waveformWriteEnd = 0;
       for (size_t chunkIdx = 0, frameOff = 0; frameOff < numFrames;
            ++chunkIdx, frameOff += step) {
-        if (isShuttingDown.load())
+        if (inferenceCancelled(cancelFlag))
           return std::vector<float>{};
         const size_t chunkEnd =
             std::min(frameOff + maxChunkFrames, numFrames);
         const size_t chunkFrames = chunkEnd - frameOff;
-        std::vector<std::vector<float>> chunkMel(
-            mel.begin() + static_cast<ptrdiff_t>(frameOff),
-            mel.begin() + static_cast<ptrdiff_t>(chunkEnd));
-        std::vector<float> chunkF0(
-            f0.begin() + static_cast<ptrdiff_t>(frameOff),
-            f0.begin() + static_cast<ptrdiff_t>(chunkEnd));
         auto chunkWav =
-            inferCoreMLChunkLocked(chunkMel, chunkF0, chunkFrames);
+            inferCoreMLChunkLocked(mel, f0, firstFrame + frameOff, chunkFrames);
         if (chunkWav.empty()) {
           log("Core ML chunk " + std::to_string(chunkIdx) +
               " inference failed at " + std::to_string(maxChunkFrames) +
@@ -592,7 +545,8 @@ std::vector<float> Vocoder::infer(const std::vector<std::vector<float>> &mel,
     };
 
     auto waveform = inferCoreMLWithChunkSize(kMaxChunkFrames);
-    if (waveform.empty() && numFrames > kCoreMLFallbackChunkFrames) {
+    if (waveform.empty() && !inferenceCancelled(cancelFlag) &&
+        numFrames > kCoreMLFallbackChunkFrames) {
       log("Core ML retrying inference with " +
           std::to_string(kCoreMLFallbackChunkFrames) + "-frame chunks");
       waveform = inferCoreMLWithChunkSize(kCoreMLFallbackChunkFrames);
@@ -616,7 +570,7 @@ std::vector<float> Vocoder::infer(const std::vector<std::vector<float>> &mel,
 #endif
 
 #ifdef HAVE_ONNXRUNTIME
-  if (!onnxSession || inputNames.empty() || outputNames.empty())
+  if (!sharedSession || inputNames.empty() || outputNames.empty())
   {
     log("ONNX session not available");
     return {};
@@ -629,7 +583,7 @@ std::vector<float> Vocoder::infer(const std::vector<std::vector<float>> &mel,
     // -----------------------------------------------------------
     if (numFrames <= kMaxChunkFrames)
     {
-      auto result = inferChunkLocked(mel, f0, numFrames);
+      auto result = inferChunkLocked(mel, f0, firstFrame, numFrames, cancelFlag);
       if (result.empty())
       {
         log("Single-chunk inference failed");
@@ -671,21 +625,14 @@ std::vector<float> Vocoder::infer(const std::vector<std::vector<float>> &mel,
     for (size_t chunkIdx = 0, frameOff = 0; frameOff < numFrames;
          ++chunkIdx, frameOff += step)
     {
-      if (isShuttingDown.load())
+      if (inferenceCancelled(cancelFlag))
         return {};
       const size_t chunkEnd =
           std::min(frameOff + kMaxChunkFrames, numFrames);
       const size_t chunkFrames = chunkEnd - frameOff;
 
-      // Build sub-ranges for this chunk
-      std::vector<std::vector<float>> chunkMel(
-          mel.begin() + static_cast<ptrdiff_t>(frameOff),
-          mel.begin() + static_cast<ptrdiff_t>(chunkEnd));
-      std::vector<float> chunkF0(
-          f0.begin() + static_cast<ptrdiff_t>(frameOff),
-          f0.begin() + static_cast<ptrdiff_t>(chunkEnd));
-
-      auto chunkWav = inferChunkLocked(chunkMel, chunkF0, chunkFrames);
+      auto chunkWav =
+          inferChunkLocked(mel, f0, firstFrame + frameOff, chunkFrames, cancelFlag);
       if (chunkWav.empty())
       {
         log("Chunk " + std::to_string(chunkIdx) + " inference failed");
@@ -778,9 +725,12 @@ std::vector<float> Vocoder::infer(const std::vector<std::vector<float>> &mel,
 #ifdef HAVE_ONNXRUNTIME
 std::vector<float>
 Vocoder::inferChunkLocked(const std::vector<std::vector<float>> &mel,
-                          const std::vector<float> &f0, size_t numFrames)
+                          const std::vector<float> &f0,
+                          size_t firstFrame, size_t numFrames,
+                          const std::atomic<bool> *cancelFlag)
 {
-  // Caller must hold inferenceMutex and have verified onnxSession is valid.
+  if (inferenceCancelled(cancelFlag))
+    return {};
   const auto startPrep = std::chrono::high_resolution_clock::now();
   const bool verboseInferLog = isVerboseInferLogEnabled();
 
@@ -795,7 +745,7 @@ Vocoder::inferChunkLocked(const std::vector<std::vector<float>> &mel,
 
   for (size_t frame = 0; frame < numFrames; ++frame)
   {
-    const auto &sourceFrame = mel[frame];
+    const auto &sourceFrame = mel[firstFrame + frame];
     const int melCount =
         juce::jmin(numMels, static_cast<int>(sourceFrame.size()));
     size_t dstIndex = frame;
@@ -818,7 +768,7 @@ Vocoder::inferChunkLocked(const std::vector<std::vector<float>> &mel,
   f0Scratch.resize(numFrames);
   for (size_t i = 0; i < numFrames; ++i)
   {
-    const float freq = f0[i];
+    const float freq = f0[firstFrame + i];
     f0Scratch[i] =
         (freq > 0.0f) ? std::clamp(freq, kF0MinValid, kF0MaxValid) : 0.0f;
   }
@@ -834,6 +784,14 @@ Vocoder::inferChunkLocked(const std::vector<std::vector<float>> &mel,
       cpuMemoryInfo, f0Scratch.data(), f0Scratch.size(),
       f0ShapeScratch.data(), f0ShapeScratch.size()));
 
+  // Scratch belongs to this instance. Only calls into the shared session
+  // and its I/O binding must serialize across tracks.
+  std::unique_lock<std::timed_mutex> lock(sharedSession->runMutex, std::defer_lock);
+  while (!inferenceCancelled(cancelFlag))
+    if (lock.try_lock_for(std::chrono::milliseconds(25)))
+      break;
+  if (!lock.owns_lock() || inferenceCancelled(cancelFlag))
+    return {};
   const auto startInfer = std::chrono::high_resolution_clock::now();
 
   Ort::Value *outputTensor = nullptr;
@@ -842,7 +800,7 @@ Vocoder::inferChunkLocked(const std::vector<std::vector<float>> &mel,
 
   bool ranWithIoBinding = false;
   const bool canUseIoBinding =
-      ioBinding && executionDevice != "CPU" &&
+      ioBinding &&
       inputTensorScratch.size() == inputNames.size() &&
       outputNames.size() == 1;
 
@@ -857,8 +815,10 @@ Vocoder::inferChunkLocked(const std::vector<std::vector<float>> &mel,
         ioBinding->BindInput(inputNames[i], inputTensorScratch[i]);
       }
       ioBinding->BindOutput(outputNames.front(), cpuMemoryInfo);
-      onnxSession->Run(runOptions, *ioBinding);
+      sharedSession->session.Run(runOptions, *ioBinding);
       ioBoundOutputs = ioBinding->GetOutputValues();
+      ioBinding->ClearBoundInputs();
+      ioBinding->ClearBoundOutputs();
       if (!ioBoundOutputs.empty())
       {
         outputTensor = &ioBoundOutputs.front();
@@ -891,7 +851,7 @@ Vocoder::inferChunkLocked(const std::vector<std::vector<float>> &mel,
       outputValue = Ort::Value{nullptr};
     }
 
-    onnxSession->Run(runOptions, inputNames.data(),
+    sharedSession->session.Run(runOptions, inputNames.data(),
                      inputTensorScratch.data(),
                      inputTensorScratch.size(), outputNames.data(),
                      outputTensorScratch.data(),
@@ -954,7 +914,7 @@ Vocoder::inferChunkLocked(const std::vector<std::vector<float>> &mel,
 std::vector<float>
 Vocoder::inferCoreMLChunkLocked(const std::vector<std::vector<float>> &mel,
                                 const std::vector<float> &f0,
-                                size_t numFrames)
+                                size_t firstFrame, size_t numFrames)
 {
   // The bundled Core ML model accepts 2..2048 frames. A chunked render can
   // leave a one-frame tail, so repeat its last frame for inference and trim
@@ -968,7 +928,7 @@ Vocoder::inferCoreMLChunkLocked(const std::vector<std::vector<float>> &mel,
   std::vector<float> melInput(static_cast<size_t>(numMels) * inputFrames);
   for (size_t frame = 0; frame < inputFrames; ++frame)
   {
-    const auto &sourceFrame = mel[std::min(frame, numFrames - 1)];
+    const auto &sourceFrame = mel[firstFrame + std::min(frame, numFrames - 1)];
     const int melCount =
         juce::jmin(numMels, static_cast<int>(sourceFrame.size()));
     size_t dstIndex = frame;
@@ -985,7 +945,7 @@ Vocoder::inferCoreMLChunkLocked(const std::vector<std::vector<float>> &mel,
   std::vector<float> f0Input(inputFrames);
   for (size_t i = 0; i < inputFrames; ++i)
   {
-    const float freq = f0[std::min(i, numFrames - 1)];
+    const float freq = f0[firstFrame + std::min(i, numFrames - 1)];
     f0Input[i] =
         (freq > 0.0f) ? std::clamp(freq, kF0MinValid, kF0MaxValid) : 0.0f;
   }
@@ -1026,7 +986,8 @@ Vocoder::inferWithPitchShift(const std::vector<std::vector<float>> &mel,
 void Vocoder::inferAsync(std::vector<std::vector<float>> mel,
                          std::vector<float> f0,
                          std::function<void(std::vector<float>)> callback,
-                         std::shared_ptr<std::atomic<bool>> cancelFlag)
+                         std::shared_ptr<std::atomic<bool>> cancelFlag,
+                         std::vector<juce::Range<int>> frameRanges)
 {
   // Check if shutting down
   if (isShuttingDown.load())
@@ -1039,65 +1000,102 @@ void Vocoder::inferAsync(std::vector<std::vector<float>> mel,
     std::lock_guard<std::mutex> lock(asyncMutex);
     if (isShuttingDown.load())
       return;
-    activeAsyncTasks.fetch_add(1);
+    startWorkerLocked();
     asyncQueue.emplace_back(
         AsyncTask{std::move(mel), std::move(f0), std::move(callback),
-                  std::move(cancelFlag)});
+                  std::move(cancelFlag), std::move(frameRanges)});
     asyncCondition.notify_one();
   }
 }
 
+std::vector<float> Vocoder::inferTask(const AsyncTask &task)
+{
+  const auto *cancel = task.cancelFlag.get();
+  if (task.frameRanges.empty())
+    return infer(task.mel, task.f0, cancel);
+
+  int frames = 0;
+  for (const auto &range : task.frameRanges)
+    frames += range.getLength();
+  PerfTrace::Scope trace("sparse vocoder " + juce::String(frames) + " of " +
+                         juce::String(static_cast<int>(task.mel.size())) + " frames");
+  const auto hop = static_cast<size_t>(getHopSize());
+  std::vector<float> result(task.mel.size() * hop);
+  for (const auto &range : task.frameRanges)
+  {
+    if (inferenceCancelled(cancel))
+      return {};
+    const auto first = range.getStart();
+    auto wav = inferRange(task.mel, task.f0, static_cast<size_t>(first),
+                          static_cast<size_t>(range.getLength()), cancel);
+    const auto needed = static_cast<size_t>(range.getLength()) * hop;
+    if (wav.size() < needed)
+      return inferenceCancelled(cancel) ? std::vector<float>{}
+                                        : infer(task.mel, task.f0, cancel);
+    std::copy_n(wav.begin(), needed, result.begin() + first * hop);
+  }
+  return result;
+}
+
+std::pair<juce::String, int> Vocoder::getExecutionConfig() const
+{
+  const std::lock_guard<std::mutex> lock(deviceMutex);
+  return {executionDevice, executionDeviceId};
+}
+
+juce::String Vocoder::getExecutionDevice() const
+{
+  return getExecutionConfig().first;
+}
+
+int Vocoder::getExecutionDeviceId() const
+{
+  return getExecutionConfig().second;
+}
+
 void Vocoder::setExecutionDevice(const juce::String &device)
 {
-  if (executionDevice != device)
-  {
-    executionDevice = device;
-    log("Execution device set to: " + device.toStdString());
-  }
+  const std::lock_guard<std::mutex> lock(deviceMutex);
+  executionDevice = device;
 }
 
 void Vocoder::setExecutionDeviceId(int deviceId)
 {
-  if (deviceId < 0)
-    deviceId = 0;
-  if (executionDeviceId != deviceId)
+  const std::lock_guard<std::mutex> lock(deviceMutex);
+  executionDeviceId = std::max(0, deviceId);
+}
+
+void Vocoder::setExecutionConfigAsync(const juce::String &device, int deviceId)
+{
+  const std::lock_guard<std::mutex> lock(asyncMutex);
+  if (isShuttingDown.load())
+    return;
   {
+    const std::lock_guard<std::mutex> deviceLock(deviceMutex);
+    deviceId = std::max(0, deviceId);
+    if (executionDevice == device && executionDeviceId == deviceId)
+      return;
+    executionDevice = device;
     executionDeviceId = deviceId;
-    log("Execution device ID set to: " + std::to_string(deviceId));
   }
+
+  startWorkerLocked();
+  reloadPending = true;
+  asyncCondition.notify_one();
 }
 
 bool Vocoder::reloadModel()
 {
+  const std::lock_guard<std::mutex> lock(inferenceMutex);
   if (!modelFile.exists())
   {
     log("Cannot reload: no model file set");
     return false;
   }
 
-  // Lock to prevent reload during inference
-  std::lock_guard<std::mutex> lock(inferenceMutex);
-
   log("Reloading model with new settings...");
 
-#ifdef HAVE_ONNXRUNTIME
-  // Release existing session
-  onnxSession.reset();
-  ioBinding.reset();
-  inputNames.clear();
-  outputNames.clear();
-  inputNameStrings.clear();
-  outputNameStrings.clear();
-  inputTensorScratch.clear();
-  outputTensorScratch.clear();
-  loaded = false;
-#endif
-#if __APPLE__
-  coreMLBackend.reset();
-  usingCoreMLModel = false;
-#endif
-
-  return loadModel(modelFile);
+  return loadModelLocked(modelFile, true);
 }
 
 #ifdef HAVE_ONNXRUNTIME
@@ -1115,7 +1113,8 @@ Ort::SessionOptions createCpuFallbackSessionOptions() {
 }
 } // namespace
 
-Ort::SessionOptions Vocoder::createSessionOptions()
+Ort::SessionOptions Vocoder::createSessionOptions(
+    const juce::String &executionDevice, int executionDeviceId)
 {
   Ort::SessionOptions sessionOptions;
 

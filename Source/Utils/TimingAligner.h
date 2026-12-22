@@ -167,11 +167,15 @@ inline std::vector<double> matchPhrase(const Features &dub, const Features &guid
     int k = band;
     float bestEnd = inf;
     for (int c = 0; c < width; ++c)
-        if (cost[static_cast<size_t>(length - 1) * width + c] < bestEnd)
+    {
+        const auto candidate = cost[static_cast<size_t>(length - 1) * width + c];
+        if (candidate < bestEnd ||
+            (candidate == bestEnd && std::abs(c - band) < std::abs(k - band)))
         {
-            bestEnd = cost[static_cast<size_t>(length - 1) * width + c];
+            bestEnd = candidate;
             k = c;
         }
+    }
     if (!std::isfinite(bestEnd))
     {
         for (int i = 0; i < length; ++i)

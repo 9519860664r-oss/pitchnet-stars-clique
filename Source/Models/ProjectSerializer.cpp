@@ -1,5 +1,6 @@
 #include "../Utils/NoteAmplitude.h"
 #include "ProjectSerializer.h"
+#include "../Utils/AnalysisChannel.h"
 #include "../Utils/Constants.h"
 #include "../Utils/MelSpectrogram.h"
 #include "../Utils/PitchCurveProcessor.h"
@@ -107,9 +108,14 @@ bool readAudioBuffer(juce::InputStream& in, juce::AudioBuffer<float>& buffer)
     if (channels < 0 || samples < 0)
         return false;
 
+    const auto bytes = static_cast<juce::int64>(samples) *
+                       static_cast<juce::int64>(sizeof(float));
+    const auto remaining = in.getTotalLength() - in.getPosition();
+    if (bytes > std::numeric_limits<int>::max() ||
+        (bytes > 0 && remaining >= 0 && channels > remaining / bytes))
+        return false;
+
     buffer.setSize(channels, samples, false, false, true);
-    buffer.clear();
-    const auto bytes = static_cast<size_t>(samples) * sizeof(float);
     for (int ch = 0; ch < channels; ++ch)
         if (bytes > 0 &&
             in.read(buffer.getWritePointer(ch), static_cast<int>(bytes)) !=
@@ -249,6 +255,8 @@ juce::var ProjectSerializer::toJson(const Project& project,
         replaceArray.add(juce::var(pair));
     }
     obj->setProperty("replaceRanges", replaceArray);
+    if (project.hasSingleCapture())
+        obj->setProperty("singleCapture", true);
 
     if (const auto& group = project.getDoubleGroup(); group.id.isNotEmpty()) {
         auto* g = new juce::DynamicObject();
@@ -478,6 +486,8 @@ bool ProjectSerializer::fromJson(Project& project, const juce::var& json) {
         project.setLoopEnabled(loopVar.getProperty("enabled", false));
     }
 
+    // Legacy replacement ranges may combine several captures into one range.
+    project.setSingleCapture(static_cast<bool>(json.getProperty("singleCapture", false)));
     {
         std::vector<std::pair<double, double>> ranges;
         if (const auto* list = json.getProperty("replaceRanges", juce::var()).getArray())
@@ -626,9 +636,20 @@ bool ProjectSerializer::toBinaryArchive(const Project& project,
                                         juce::OutputStream& out,
                                         BinaryArchiveMode mode)
 {
-    const auto metadataJson =
-        juce::JSON::toString(toJson(project, false, false), false);
+    return toBinaryArchive(project, out, mode,
+                          juce::JSON::toString(toJson(project, false, false), false));
+}
+
+bool ProjectSerializer::toBinaryArchive(const Project& project,
+                                        juce::OutputStream& out,
+                                        BinaryArchiveMode mode,
+                                        const juce::String& metadataJson,
+                                        const AudioData* waveformSource)
+{
     const auto& audioData = project.getAudioData();
+    // A plug-in save during synthesis supplies frozen edit curves plus the
+    // last complete waveform for this same take. Never read the worker's audio.
+    const auto& source = waveformSource ? *waveformSource : audioData;
     const bool includeSourceDerivedData =
         mode == BinaryArchiveMode::selfContained;
     // The mel spectrogram is a pure function of originalWaveform, so v10+
@@ -644,9 +665,9 @@ bool ProjectSerializer::toBinaryArchive(const Project& project,
         !out.writeInt(archiveFlags) ||
         !writeString(out, metadataJson) ||
         (includeSourceDerivedData &&
-         !writeAudioBuffer(out, audioData.waveform)) ||
+         !writeAudioBuffer(out, source.waveform)) ||
         (includeSourceDerivedData &&
-         !writeAudioBuffer(out, audioData.originalWaveform)) ||
+         !writeAudioBuffer(out, source.originalWaveform)) ||
         !writeFloatVector(out, audioData.f0) ||
         !writeFloatVector(out, audioData.rawF0) ||
         !writeFloatVector(out, audioData.cleanedF0) ||
@@ -659,9 +680,9 @@ bool ProjectSerializer::toBinaryArchive(const Project& project,
         return false;
 
     if (!out.writeInt64(
-            static_cast<juce::int64>(audioData.segmentDebugChunks.size())))
+            static_cast<juce::int64>(source.segmentDebugChunks.size())))
         return false;
-    for (const auto& chunk : audioData.segmentDebugChunks) {
+    for (const auto& chunk : source.segmentDebugChunks) {
         if (!out.writeInt(chunk.chunkIndex) ||
             !out.writeInt(chunk.startFrame) ||
             !out.writeInt(chunk.endFrame) ||
@@ -748,6 +769,11 @@ bool ProjectSerializer::fromBinaryArchive(Project& project, const void* data,
             !readFloatVector(in, audioData.cleanedF0) ||
             !readFloatVector(in, audioData.denseF0))
             return false;
+    } else {
+        // A reused project must not inherit another recording's analysis.
+        audioData.rawF0.clear();
+        audioData.cleanedF0.clear();
+        audioData.denseF0.clear();
     }
 
     if (!readFloatVector(in, audioData.baseF0) ||
@@ -858,6 +884,13 @@ bool ProjectSerializer::fromBinaryArchive(Project& project, const void* data,
             note.setDeltaPitch(std::move(delta));
         if (!bakedDelta.empty())
             note.setBakedDeltaPitch(std::move(bakedDelta));
+        // Older binary projects carried the unison result only as the
+        // full-precision baked contour, read after the JSON metadata.
+        if (note.hasLegacyUnisonTarget() && note.getUnisonTargetDelta().empty())
+            note.setUnisonTarget(note.getUnisonTargetMidi(), note.getBakedDeltaPitch(), true);
+        // Archive metadata loads before its full-precision contour vectors.
+        if (const auto layer = note.getPitchCenterLayer())
+            note.rememberPitchCenterSource(layer->sourceBaked, layer->linked, layer->sourceMidi);
         if (!f0Values.empty())
             note.setF0Values(std::move(f0Values));
         if (hadLegacySynthWaveform) {
@@ -878,8 +911,7 @@ bool ProjectSerializer::fromBinaryArchive(Project& project, const void* data,
     }
     if (audioData.cleanedF0.empty())
         audioData.cleanedF0 = audioData.rawF0;
-    if (audioData.denseF0.empty())
-        audioData.denseF0 = audioData.f0;
+    // Keep missing denseF0 absent. Saved f0 may already include pitch edits.
 
     // v10+ archives omit the mel spectrogram, which is a deterministic
     // function of the pristine source waveform. Rebuild it with exactly the
@@ -890,25 +922,14 @@ bool ProjectSerializer::fromBinaryArchive(Project& project, const void* data,
         audioData.originalWaveform.getNumSamples() > 0) {
         const int melSampleRate =
             audioData.sampleRate > 0 ? audioData.sampleRate : 44100;
+        // Timeline padding was stored as zero mel frames by repadMel().
+        const int offsetFrames = static_cast<int>(std::llround(
+            audioData.timelineOffsetSeconds * melSampleRate / HOP_SIZE));
         MelSpectrogram melComputer(melSampleRate, N_FFT, HOP_SIZE, NUM_MELS,
                                    FMIN, FMAX);
         audioData.melSpectrogram = melComputer.compute(
-            audioData.originalWaveform.getReadPointer(0),
-            audioData.originalWaveform.getNumSamples());
-
-        // MainComponent's repadMel() zero-fills the frames ahead of the
-        // timeline offset rather than computing them over the silent padding.
-        // Match that, or the synthesizer sees different leading frames after a
-        // save than it did before one.
-        const int offsetFrames = juce::jlimit(
-            0, static_cast<int>(audioData.melSpectrogram.size()),
-            static_cast<int>(std::llround(audioData.timelineOffsetSeconds *
-                                          melSampleRate /
-                                          static_cast<double>(HOP_SIZE))));
-        for (int i = 0; i < offsetFrames; ++i)
-            std::fill(audioData.melSpectrogram[static_cast<size_t>(i)].begin(),
-                      audioData.melSpectrogram[static_cast<size_t>(i)].end(),
-                      0.0f);
+            audioData.originalWaveform.getReadPointer(selectAnalysisChannel(audioData.originalWaveform)),
+            audioData.originalWaveform.getNumSamples(), offsetFrames);
     }
 
     project.setModified(false);
@@ -926,9 +947,18 @@ juce::var ProjectSerializer::noteToJson(const Note& note,
     obj->setProperty("srcEndFrame", note.getSrcEndFrame());
     obj->setProperty("midiNote", note.getMidiNote());
     obj->setProperty("lastNonMacroMidiNote", note.getLastNonMacroMidiNote());
+    if (note.isDoubleLocked())
+        obj->setProperty("doubleLocked", true);
     if (note.hasUnisonSource())
     {
         obj->setProperty("unisonSourceMidi", note.getUnisonSourceMidi());
+        if (note.hasUnisonTarget())
+        {
+            obj->setProperty("unisonTargetMidi", note.getUnisonTargetMidi());
+            if (!note.hasLegacyUnisonTarget())
+                obj->setProperty("naturalUnison", true);
+            obj->setProperty("unisonTargetDelta", floatArrayToString(note.getUnisonTargetDelta(), 4));
+        }
         juce::Array<juce::var> delta;
         for (float v : note.getUnisonSourceDelta())
             delta.add(v);
@@ -960,6 +990,12 @@ juce::var ProjectSerializer::noteToJson(const Note& note,
         obj->setProperty("alignSourceStart", note.getAlignSourceStart());
         obj->setProperty("alignSourceEnd", note.getAlignSourceEnd());
         obj->setProperty("alignSourceAnchors", anchorsToVar(note.getAlignSourceAnchors()));
+        if (note.hasAlignTarget())
+        {
+            obj->setProperty("alignTargetStart", note.getAlignTargetStart());
+            obj->setProperty("alignTargetEnd", note.getAlignTargetEnd());
+            obj->setProperty("alignTargetAnchors", anchorsToVar(note.getAlignTargetAnchors()));
+        }
     }
     obj->setProperty("originalMidiNote", note.getOriginalMidiNote());
     obj->setProperty("pitchOffset", note.getPitchOffset());
@@ -981,8 +1017,29 @@ juce::var ProjectSerializer::noteToJson(const Note& note,
     obj->setProperty("tiltRight", note.getTiltRight());
     obj->setProperty("vibrato", note.getVibrato());
     obj->setProperty("pitchDrift", note.getPitchDrift());
+    const auto& edge = note.getEdgePitch();
+    if (edge != EdgePitch{})
+    {
+        obj->setProperty("edgeLeftScale", edge.leftScale);
+        obj->setProperty("edgeRightScale", edge.rightScale);
+        obj->setProperty("edgeLeftBoundary", edge.leftBoundary);
+        obj->setProperty("edgeRightBoundary", edge.rightBoundary);
+        obj->setProperty("edgeLeftFade", edge.leftFade);
+        obj->setProperty("edgeRightFade", edge.rightFade);
+    }
     if (note.getPitchCenterMacro() >= 0.0f)
         obj->setProperty("pitchCenterMacro", note.getPitchCenterMacro());
+    if (note.getPitchNaturalness() != Note::defaultPitchNaturalness)
+        obj->setProperty("pitchNaturalness", note.getPitchNaturalness());
+    // The active curve is already saved in bakedDeltaPitch (or the unison
+    // source). An empty source string means the unedited analysis contour.
+    if (note.hasActivePitchCenterLayer())
+    {
+        obj->setProperty("pitchCenterSourceBaked",
+                         floatArrayToString(note.getPitchCenterLayer()->sourceBaked, 7));
+        if (note.getPitchCenterLayer()->linked)
+            obj->setProperty("pitchCenterLocalMidi", note.getPitchCenterLayer()->sourceMidi);
+    }
     obj->setProperty("smoothLeftFrames", note.getSmoothLeftFrames());
     obj->setProperty("smoothRightFrames", note.getSmoothRightFrames());
 
@@ -1031,6 +1088,7 @@ bool ProjectSerializer::noteFromJson(Note& note, const juce::var& json,
     const float legacySourceMidi = hadPitchCorrection ? originalMidiNote : midiNote;
     note.setLastNonMacroMidiNote(static_cast<float>(
         json.getProperty("lastNonMacroMidiNote", legacySourceMidi)));
+    note.setDoubleLocked(static_cast<bool>(json.getProperty("doubleLocked", false)));
     note.setPitchOffset(static_cast<float>(json.getProperty("pitchOffset", 0.0)));
     note.setVolumeDb(static_cast<float>(json.getProperty("volumeDb", 0.0)));
     note.setSourceAmplitude(static_cast<float>(json.getProperty("sourceAmplitude", 0.0)));
@@ -1051,7 +1109,17 @@ bool ProjectSerializer::noteFromJson(Note& note, const juce::var& json,
     note.setTiltRight(static_cast<float>(json.getProperty("tiltRight", 0.0)));
     note.setVibrato(static_cast<float>(json.getProperty("vibrato", 1.0)));
     note.setPitchDrift(static_cast<float>(json.getProperty("pitchDrift", 1.0)));
+    EdgePitch edge;
+    edge.leftScale = static_cast<float>(json.getProperty("edgeLeftScale", edge.leftScale));
+    edge.rightScale = static_cast<float>(json.getProperty("edgeRightScale", edge.rightScale));
+    edge.leftBoundary = static_cast<float>(json.getProperty("edgeLeftBoundary", edge.leftBoundary));
+    edge.rightBoundary = static_cast<float>(json.getProperty("edgeRightBoundary", edge.rightBoundary));
+    edge.leftFade = static_cast<float>(json.getProperty("edgeLeftFade", edge.leftFade));
+    edge.rightFade = static_cast<float>(json.getProperty("edgeRightFade", edge.rightFade));
+    note.setEdgePitch(edge);
     note.setPitchCenterMacro(static_cast<float>(json.getProperty("pitchCenterMacro", -1.0)));
+    note.setPitchNaturalness(static_cast<float>(
+        json.getProperty("pitchNaturalness", Note::defaultPitchNaturalness)));
     if (json.hasProperty("unisonSourceMidi"))
     {
         note.setUnisonSourceMidi(static_cast<float>(json.getProperty("unisonSourceMidi", 0.0)));
@@ -1079,8 +1147,17 @@ bool ProjectSerializer::noteFromJson(Note& note, const juce::var& json,
     };
     note.setWarpAnchors(varToAnchors(json.getProperty("warpAnchors", juce::var())));
     if (json.hasProperty("alignSourceStart"))
+    {
         note.setAlignSource(json.getProperty("alignSourceStart", -1), json.getProperty("alignSourceEnd", -1),
                             varToAnchors(json.getProperty("alignSourceAnchors", juce::var())));
+        // Old sessions have no separate automatic timing. Their saved
+        // position is the baseline for subsequent manual edits.
+        note.setAlignTarget(json.getProperty("alignTargetStart", startFrame),
+                            json.getProperty("alignTargetEnd", endFrame),
+                            json.hasProperty("alignTargetAnchors")
+                                ? varToAnchors(json.getProperty("alignTargetAnchors", juce::var()))
+                                : note.getWarpAnchors());
+    }
 
     // Per-note original delta pitch (pristine curve from analysis)
     auto origDeltaStr = json.getProperty("originalDeltaPitch", juce::var());
@@ -1090,6 +1167,22 @@ bool ProjectSerializer::noteFromJson(Note& note, const juce::var& json,
     auto bakedDeltaStr = json.getProperty("bakedDeltaPitch", juce::var());
     if (!bakedDeltaStr.isVoid() && bakedDeltaStr.toString().isNotEmpty())
         note.setBakedDeltaPitch(stringToFloatArray(bakedDeltaStr.toString()));
+
+    if (note.hasUnisonSource())
+    {
+        // Legacy sessions have no automatic baseline. Start tracking edits from
+        // the saved result, without treating its existing correction as manual.
+        const auto target = json.getProperty("unisonTargetDelta", juce::var());
+        note.setUnisonTarget(static_cast<float>(json.getProperty("unisonTargetMidi", midiNote)),
+                             target.isVoid() ? note.getBakedDeltaPitch() : stringToFloatArray(target.toString()),
+                             !static_cast<bool>(json.getProperty("naturalUnison", false)));
+    }
+
+    if (json.hasProperty("pitchCenterSourceBaked"))
+        note.rememberPitchCenterSource(stringToFloatArray(
+            json.getProperty("pitchCenterSourceBaked", juce::String()).toString()),
+            json.hasProperty("pitchCenterLocalMidi") && note.hasUnisonTarget(),
+            static_cast<float>(json.getProperty("pitchCenterLocalMidi", 0.0)));
 
     auto deltaStr = json.getProperty("deltaPitch", juce::var());
     if (!deltaStr.isVoid() && deltaStr.toString().isNotEmpty())
@@ -1120,7 +1213,9 @@ juce::var ProjectSerializer::pitchDataToJson(const AudioData& audioData) {
     obj->setProperty("f0", floatArrayToString(audioData.f0, 2));
     obj->setProperty("rawF0", floatArrayToString(audioData.rawF0, 2));
     obj->setProperty("cleanedF0", floatArrayToString(audioData.cleanedF0, 2));
-    obj->setProperty("denseF0", floatArrayToString(audioData.denseF0, 2));
+    // The source pitch is also the neutral-render reference. Rounding to
+    // hundredths of a Hz spuriously flags low notes as edited on reload.
+    obj->setProperty("denseF0", floatArrayToString(audioData.denseF0, 6));
     obj->setProperty("baseF0", floatArrayToString(audioData.baseF0, 2));
     obj->setProperty("basePitch", floatArrayToString(audioData.basePitch, 4));
     obj->setProperty("deltaPitch", floatArrayToString(audioData.deltaPitch, 4));
@@ -1159,8 +1254,7 @@ bool ProjectSerializer::pitchDataFromJson(AudioData& audioData, const juce::var&
     }
     if (audioData.cleanedF0.empty())
         audioData.cleanedF0 = audioData.rawF0;
-    if (audioData.denseF0.empty())
-        audioData.denseF0 = audioData.f0;
+    // As in binary archives, edited f0 cannot prove the original pitch.
 
     return true;
 }
@@ -1215,15 +1309,18 @@ bool ProjectSerializer::audioBufferFromJson(juce::AudioBuffer<float>& buffer, co
 juce::var ProjectSerializer::melSpectrogramToJson(const std::vector<std::vector<float>>& mel) {
     auto* obj = new juce::DynamicObject();
     obj->setProperty("frames", static_cast<int>(mel.size()));
-    obj->setProperty("bins", mel.empty() ? 0 : static_cast<int>(mel.front().size()));
+    const auto first = std::find_if(mel.begin(), mel.end(), [](const auto& row) { return !row.empty(); });
+    const auto bins = first == mel.end() ? size_t{0} : first->size();
+    obj->setProperty("bins", static_cast<int>(bins));
 
     std::vector<float> flat;
-    size_t total = 0;
-    for (const auto& frame : mel)
-        total += frame.size();
-    flat.reserve(total);
-    for (const auto& frame : mel)
-        flat.insert(flat.end(), frame.begin(), frame.end());
+    flat.reserve(mel.size() * bins);
+    for (const auto& frame : mel) {
+        if (frame.empty())
+            flat.insert(flat.end(), bins, 0.0f);
+        else
+            flat.insert(flat.end(), frame.begin(), frame.end());
+    }
     obj->setProperty("data", floatArrayToString(flat, 6));
     return juce::var(obj);
 }

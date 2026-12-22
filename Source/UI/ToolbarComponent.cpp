@@ -6,6 +6,30 @@
 #include "../Utils/Localization.h"
 #include "../Utils/UI/TimecodeFont.h"
 #include "BinaryData.h"
+#include <utility>
+
+void ToolbarComponent::CaptureButton::mouseDown(const juce::MouseEvent& event)
+{
+    popupGesture = event.mods.isPopupMenu();
+    if (popupGesture) {
+        if (onPopup)
+            onPopup();
+    } else {
+        ToggleButton::mouseDown(event);
+    }
+}
+
+void ToolbarComponent::CaptureButton::mouseDrag(const juce::MouseEvent& event)
+{
+    if (!popupGesture)
+        ToggleButton::mouseDrag(event);
+}
+
+void ToolbarComponent::CaptureButton::mouseUp(const juce::MouseEvent& event)
+{
+    if (!std::exchange(popupGesture, false))
+        ToggleButton::mouseUp(event);
+}
 
 ToolbarComponent::ToolbarComponent()
 {
@@ -56,6 +80,7 @@ ToolbarComponent::ToolbarComponent()
 
     // Configure buttons
     addChildComponent(recordButton);
+    recordButton.onPopup = [this] { showCaptureMenu(); };
     addAndMakeVisible(playButton);
     addAndMakeVisible(stopButton);
     addAndMakeVisible(loopButton);
@@ -544,7 +569,7 @@ void ToolbarComponent::refreshLocalisedText()
     followButton.setTooltip(TR("tooltip.auto_scroll"));
     quantizeButton.setTooltip(TR("tooltip.quantize_macro"));
     auditionButton.setTooltip(TR("tooltip.live_audition"));
-    recordButton.setTooltip(TR("tooltip.capture"));
+    updateCaptureTooltip();
     playButton.setTooltip(TR("toolbar.play"));
     stopButton.setTooltip(TR("toolbar.stop"));
     loopButton.setTooltip(TR("toolbar.loop"));
@@ -566,8 +591,12 @@ void ToolbarComponent::buttonClicked(juce::Button *button)
 {
     if (button == &recordButton)
     {
-        if (onToggleRecord)
+        if (replacementActive) {
+            if (onCaptureReplacement)
+                onCaptureReplacement();
+        } else if (onToggleRecord) {
             onToggleRecord(recordButton.getToggleState());
+        }
     }
     else if (button == &playButton)
     {
@@ -837,6 +866,8 @@ void ToolbarComponent::setStatusMessage(const juce::String &message)
 
 void ToolbarComponent::updateTimeDisplay()
 {
+    if (!timeLabel.isVisible())
+        return;
     timeLabel.setText(formatTime(currentTime) + " / " + formatTime(totalTime),
                       juce::dontSendNotification);
 }
@@ -963,13 +994,56 @@ void ToolbarComponent::setPluginMode(bool isPlugin)
 void ToolbarComponent::setRecordControlVisible(bool visible)
 {
     recordButton.setVisible(visible);
-    if (!visible)
+    if (!visible) {
+        captureAllArmed = false;
         recordButton.setToggleState(false, juce::dontSendNotification);
+        setCaptureReplacement(false, false, {});
+    }
     resized();
     repaint();
 }
 
+void ToolbarComponent::setCaptureReplacement(bool available, bool active,
+                                             const juce::String& trackKey)
+{
+    if (replacementAvailable == available && replacementActive == active &&
+        captureTrackKey == trackKey)
+        return;
+
+    captureTrackKey = trackKey;
+    replacementAvailable = available;
+    replacementActive = active;
+    setRecordArmed(captureAllArmed);
+    updateCaptureTooltip();
+}
+
 void ToolbarComponent::setRecordArmed(bool armed)
 {
-    recordButton.setToggleState(armed, juce::dontSendNotification);
+    captureAllArmed = armed;
+    recordButton.setToggleState(armed || replacementActive, juce::dontSendNotification);
+}
+
+void ToolbarComponent::updateCaptureTooltip()
+{
+    recordButton.setTooltip(TR(replacementActive ? "capture.replace_cancelled_tip"
+        : replacementAvailable ? "capture.more_options" : "tooltip.capture"));
+}
+
+void ToolbarComponent::showCaptureMenu()
+{
+    if (!recordButton.isVisible() || !onCaptureReplacement)
+        return;
+
+    juce::PopupMenu menu;
+    menu.setLookAndFeel(&getLookAndFeel());
+    menu.addItem(1, TR(replacementActive ? "capture.replace_cancel" : "capture.replace"),
+                 replacementAvailable || replacementActive);
+    menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&recordButton),
+        [safe = juce::Component::SafePointer<ToolbarComponent>(this),
+         wasReplacing = replacementActive, trackKey = captureTrackKey](int result) {
+            if (result == 1 && safe && safe->recordButton.isVisible() &&
+                safe->captureTrackKey == trackKey && safe->replacementActive == wasReplacing &&
+                (safe->replacementAvailable || wasReplacing) && safe->onCaptureReplacement)
+                safe->onCaptureReplacement();
+        });
 }

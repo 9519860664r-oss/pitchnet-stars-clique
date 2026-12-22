@@ -101,6 +101,7 @@ public:
     void setPluginMode(bool isPlugin);
     void setRecordControlVisible(bool visible);
     void setRecordArmed(bool armed);
+    void setCaptureReplacement(bool available, bool active, const juce::String& trackKey);
 
     // Progress bar control
     void showProgress(const juce::String &message);
@@ -118,6 +119,7 @@ public:
     std::function<void()> onUndo;
     std::function<void()> onRedo;
     std::function<void(bool)> onToggleRecord;
+    std::function<void()> onCaptureReplacement;
     std::function<void(bool)> onToggleAudition;
     std::function<void()> onCorrectPitchCenter;
     std::function<void(int)> onScaleRootChanged;
@@ -149,7 +151,21 @@ private:
     void updateTimeDisplay();
     juce::String formatTime(double seconds);
 
-    ToggleButton recordButton;
+    class CaptureButton : public ToggleButton
+    {
+    public:
+        void mouseDown(const juce::MouseEvent& event) override;
+        void mouseDrag(const juce::MouseEvent& event) override;
+        void mouseUp(const juce::MouseEvent& event) override;
+        std::function<void()> onPopup;
+    private:
+        bool popupGesture = false;
+    };
+    CaptureButton recordButton;
+    bool replacementAvailable = false;
+    bool replacementActive = false;
+    bool captureAllArmed = false;
+    juce::String captureTrackKey;
     ToggleButton playButton;
     Button stopButton;
     ToggleButton loopButton;
@@ -158,6 +174,8 @@ private:
     juce::Rectangle<int> skinPillBounds() const;
     void layoutStarsClique();
     void showLogoMenu();
+    void showCaptureMenu();
+    void updateCaptureTooltip();
 
     bool pluginMode = false;
     bool hostTransportAvailable = true;

@@ -25,6 +25,8 @@
 #include "Buttons.h"
 #include "RegionPreview.h"
 
+#include <cstdint>
+#include <set>
 #include <memory>
 #include <optional>
 
@@ -104,7 +106,7 @@ public:
   std::vector<Note *> getSelectedNotes() const;
 
   // Note Inspector: set one property of every selected note, with undo.
-  enum class NoteProperty { Pitch, Modulation, Drift, Formant, Amplitude };
+  enum class NoteProperty { Pitch, Modulation, Drift, Formant, Amplitude, SlopeLeft, SlopeRight };
   bool setSelectedNotesProperty(NoteProperty property,
                                 const std::function<float(const Note &)> &valueFor);
   // Note Off: mute the selection, or bring it back when all muted.
@@ -119,8 +121,38 @@ public:
   // timing), as one undo step.
   void restoreWholeTrack();
   void invertSelection();
+  /** Every note of the tracks being edited. */
+  void selectAllNotes();
+  /** "<selected> of <notes>: <pitches of the selected notes>", for tests. */
+  juce::String selectionSummary();
+  /** Select Special (adds to the selection): 0 same pitch,
+      1 same pitch in all octaves, 2 all following notes, 3 fifths above and
+      below in all octaves, 4 same beat in all bars, 5 notes in the cycle,
+      6 notes outside the key. With the cycle on, 0/1/3/4/6 stay inside it. */
   void selectSpecial(int kind);
-  void selectNotesOfPitch(int midiNote, bool allOctaves, bool additive);
+  /** The pitch ruler: mode 0 selects only these notes, 1 adds them, 2 adds
+      them or, when all are already selected, removes them. */
+  void selectNotesOfPitch(int midiNote, bool allOctaves, int mode);
+  /** Notes from lowMidi to highMidi (either order): mode 0 selects only
+      them, 1 adds them to the selection the drag started from, 2 removes
+      them from it. */
+  void selectNotesInPitchRange(int lowMidi, int highMidi, int mode);
+  // For the probe host: the pointer rests on the index-th selected note in
+  // view, in time order, and on its handle-th control (-1: on the note), so
+  // they are shown without a real mouse.
+  void hoverSelectedNote(int index, int handle = -1);
+  // For the probe host: a point of the pitch drawing at `seconds`.
+  bool addPitchDrawingPoint(double seconds, float midi);
+  // Undo while drawing: the last point goes. False with no drawing open.
+  bool removeLastPitchDrawingPoint();
+  // A double-click on the index-th control of the hovered note: its value
+  // goes back to the default. Also run by the probe host.
+  bool resetHoveredControl(int index);
+  bool probeShiftWheel(float delta);
+  // The hovered note's control values, for the probe's log.
+  juce::String hoveredNoteState() const;
+  bool probeHoverLocked = false;
+  void showSelectSpecialMenu(juce::Point<int> screenPosition);
   Note *selectionAnchor = nullptr;
   // Ctrl+C / Ctrl+X / Ctrl+V of notes with their audio (pitch-editor rules).
   bool copySelectedNotes(bool cut);
@@ -235,6 +267,7 @@ public:
   // off): its notes, curves and waveform are then hidden here and nothing
   // of it can be selected or edited. As a ghost it is drawn grey instead.
   void setOwnTrackEditable(bool editable);
+  void setActiveDouble(bool isDouble) { activeDouble = isDouble; }
   // Navigation: see every note (or the cycle range), zoom to a note
   // or the selection, go back to the previous zoom.
   void zoomToFitAll();
@@ -509,8 +542,11 @@ private:
   std::vector<InactiveMacroPreview> inactiveMacroPreviews;
   double lastInactiveMacroUpdate = 0.0;
   struct TrackGestureNote {
-    Note* note;
+    TrackGestureNote(Project& project, const Note& note)
+        : owner(&project), target(project, &note), midi(note.getMidiNote()), finalMidi(midi) {}
+    Note* resolve() const { return target.resolve(*owner); }
     Project* owner;
+    PitchDragTarget target;
     float midi, finalMidi;
   };
   bool trackGestureActive = false, trackBoxSelecting = false;
@@ -522,6 +558,12 @@ private:
   void syncTrackPreviewSelection();
   InactiveLayerKey inactiveLayerKey;
   juce::Image inactiveLayer;
+  // The layer is a strip wider than the view (world x of its first pixel),
+  // so scrolling only moves it; while zooming the old strip is stretched.
+  int inactiveStripX = 0, inactiveStripY = 0;
+  double inactiveZoomChangedAt = 0.0;
+  float inactiveSeenPixelsPerSecond = 0.0f, inactiveSeenPixelsPerSemitone = 0.0f;
+  bool inactiveSettleQueued = false;
   std::unique_ptr<ScrollZoomController> scrollZoomController;
   std::unique_ptr<PitchEditor> pitchEditor;
   std::unique_ptr<BoxSelector> boxSelector;
@@ -618,6 +660,23 @@ private:
   bool modifierPanDragActive = false;
   juce::Point<float> modifierPanLastPosition;
   bool pianoKeyAuditionMouseDown = false;
+  // A drag along the pitch ruler selects a range of pitches.
+  bool pitchRulerSelecting = false, pitchRulerRangeActive = false;
+  int pitchRulerStartMidi = 0, pitchRulerLastMidi = 0, pitchRulerMode = 0;
+  std::vector<const Note *> pitchRulerBase;
+  int pitchRulerMidiAt(float componentY) const;
+  // The pitches selected on the ruler, shown as bands across the whole
+  // timeline until the selection changes in any other way.
+  std::set<int> pitchBandRows, pitchBandBase;
+  std::uint64_t pitchBandKey = 0;
+  std::uint64_t pitchBandSelectionKey();
+  void drawPitchSelectionBands(juce::Graphics &g, juce::Rectangle<int> area, bool onKeys);
+  // The notes selection commands act on: this track's, and with several
+  // tracks open for editing theirs too, with times on this canvas.
+  struct SelectableNote { Note *note; double start, end; };
+  std::vector<SelectableNote> selectableNotes();
+  bool inSelectionScope(const SelectableNote &item) const;
+  void selectionChanged();
   bool middleButtonScrubActive = false;
   MainViewRegionPreviewList regionPreviews;
   bool trackViewMode = false;
@@ -646,6 +705,7 @@ private:
   };
   ScrollBarDoubleClick scrollBarDoubleClick{*this};
   bool ownTrackEditable = true;
+  bool activeDouble = false;
   bool pitchLinesBackground = false;
   std::vector<std::pair<int, int>> lastSelectionKeys;
   bool replaceRangesAvailable = false;

@@ -20,22 +20,20 @@ void WaveformBackgroundRenderer::beginLiveWaveform(
 void WaveformBackgroundRenderer::appendLiveWaveform(
     const juce::AudioBuffer<float> &buffer)
 {
-  if (buffer.getNumSamples() <= 0 || liveSampleRate <= 0.0)
+  if (buffer.getNumSamples() <= 0 || buffer.getNumChannels() == 0 ||
+      liveSampleRate <= 0.0)
     return;
 
   const int required = liveNumSamples + buffer.getNumSamples();
   const int capacity = liveWaveform.getNumSamples();
   if (capacity < required) {
     const int newCapacity = std::max(required, std::max(32768, capacity * 2));
-    liveWaveform.setSize(buffer.getNumChannels(), newCapacity, true, true,
-                         false);
+    liveWaveform.setSize(1, newCapacity, true, false, false);
   }
 
-  const int channels = std::min(liveWaveform.getNumChannels(),
-                                buffer.getNumChannels());
-  for (int ch = 0; ch < channels; ++ch)
-    liveWaveform.copyFrom(ch, liveNumSamples, buffer, ch, 0,
-                          buffer.getNumSamples());
+  // The live renderer displays channel zero. The take itself stays stereo.
+  liveWaveform.copyFrom(0, liveNumSamples, buffer, 0, 0,
+                        buffer.getNumSamples());
   liveNumSamples = required;
   invalidateCache();
 }

@@ -58,8 +58,24 @@ public:
   }
   void setRegionPreviews(MainViewRegionPreviewList previews)
   {
+    // The previews are republished on every edit of any track; only a
+    // change of the audio drawn (or where) needs the strip rebuilt.
+    const bool sameAudio = [&] {
+      if (!previews || !regionPreviews || previews->size() != regionPreviews->size())
+        return !previews && !regionPreviews;
+      for (size_t i = 0; i < previews->size(); ++i)
+      {
+        const auto &a = (*previews)[i], &b = (*regionPreviews)[i];
+        if (a.active != b.active || a.waveformSamples != b.waveformSamples ||
+            a.waveformSampleRate != b.waveformSampleRate ||
+            a.waveformStartSeconds != b.waveformStartSeconds)
+          return false;
+      }
+      return true;
+    }();
     regionPreviews = std::move(previews);
-    invalidateCache();
+    if (!sameAudio)
+      invalidateCache();
   }
   void beginLiveWaveform(double sampleRate, double timelineOffsetSeconds);
   void appendLiveWaveform(const juce::AudioBuffer<float> &buffer);

@@ -182,9 +182,44 @@ int main(int argc, char **argv) {
     juce::AudioProcessor::TrackProperties properties;
     properties.name = "Probe Track " + juce::String(i + 1);
     plugin->updateTrackProperties(properties);
+    // PITCHNET_PROBE_LOAD_STATE="<prefix>": give instance i the state saved
+    // in <prefix>_<i>.bin before its window opens, as a host does on project
+    // load.
+    const auto loadPrefix =
+        juce::SystemStats::getEnvironmentVariable("PITCHNET_PROBE_LOAD_STATE", {});
+    if (loadPrefix.isNotEmpty()) {
+      juce::MemoryBlock state;
+      if (juce::File(loadPrefix + "_" + juce::String(i) + ".bin").loadFileAsData(state)) {
+        plugin->setStateInformation(state.getData(), static_cast<int>(state.getSize()));
+        std::printf("instance %d loaded state, %d bytes\n", i, static_cast<int>(state.getSize()));
+      }
+    }
     plugins.push_back(std::move(plugin));
   }
   pump(500);
+
+  // Optional regression check. Choose a block inside a voiced, saved capture.
+  // Opening the first editor must not drop that take to dry passthrough.
+  const auto verifyAt = juce::SystemStats::getEnvironmentVariable(
+      "PITCHNET_PROBE_VERIFY_OPEN_SAMPLE", {});
+  const auto playSavedBlock = [&] {
+    juce::AudioBuffer<float> block(2, 512);
+    juce::MidiBuffer midi;
+    block.clear();
+    playHead.samples = verifyAt.getLargeIntValue();
+    playHead.playing = true;
+    plugins.front()->processBlock(block, midi);
+    playHead.playing = false;
+    return block;
+  };
+  juce::AudioBuffer<float> beforeOpen;
+  if (verifyAt.isNotEmpty()) {
+    beforeOpen = playSavedBlock();
+    if (!(beforeOpen.getMagnitude(0, 512) > 1.0e-5f)) {
+      std::fprintf(stderr, "Expected an audible saved capture before opening editor.\n");
+      return 4;
+    }
+  }
 
   std::unique_ptr<juce::AudioProcessorEditor> editor(
       plugins[0]->createEditorIfNeeded());
@@ -205,6 +240,16 @@ int main(int argc, char **argv) {
   window.setTopLeftPosition(40, 40);
   window.setVisible(true);
   pump(2500);
+  if (verifyAt.isNotEmpty()) {
+    auto afterOpen = playSavedBlock();
+    for (int ch = 0; ch < 2; ++ch)
+      afterOpen.addFrom(ch, 0, beforeOpen, ch, 0, 512, -1.0f);
+    const float error = afterOpen.getMagnitude(0, 512);
+    std::printf("Editor open captured peak %.7f, error %.7f\n",
+                beforeOpen.getMagnitude(0, 512), error);
+    if (!(error <= 1.0e-6f))
+      return 5;
+  }
   {
     // The editor may restore its saved size once it opens: size it again.
     const auto size = juce::SystemStats::getEnvironmentVariable("PITCHNET_PROBE_SIZE", {});
@@ -348,8 +393,28 @@ int main(int argc, char **argv) {
 #endif
     std::printf("second editor closed\n");
   }
+  // PITCHNET_PROBE_SAVE_STATE="<prefix>": every instance's state as a host
+  // saves it, with the window open (<prefix>_open_<i>.bin) and after it is
+  // closed (<prefix>_closed_<i>.bin).
+  const auto savePrefix =
+      juce::SystemStats::getEnvironmentVariable("PITCHNET_PROBE_SAVE_STATE", {});
+  const auto saveStates = [&](const juce::String &tag) {
+    if (savePrefix.isEmpty())
+      return;
+    for (size_t i = 0; i < plugins.size(); ++i) {
+      juce::MemoryBlock state;
+      plugins[i]->getStateInformation(state);
+      juce::File(savePrefix + "_" + tag + "_" + juce::String(static_cast<int>(i)) + ".bin")
+          .replaceWithData(state.getData(), state.getSize());
+      std::printf("instance %d state (%s) %d bytes\n", static_cast<int>(i),
+                  tag.toRawUTF8(), static_cast<int>(state.getSize()));
+    }
+  };
+  saveStates("open");
   window.clearContentComponent();
   editor.reset();
+  pump(500);
+  saveStates("closed");
   for (auto &plugin : plugins)
     plugin->releaseResources();
   plugins.clear();

@@ -1,17 +1,184 @@
 #include "../Source/UI/PianoRollComponent.h"
+#include "../Source/UI/ToolbarComponent.h"
 #include "../Source/Undo/PitchUndoManager.h"
+#include "../Source/UI/PianoRoll/NoteSplitter.h"
 #include "TestAssert.h"
 #include <iostream>
 
-static juce::MouseEvent event(PianoRollComponent& roll, juce::Point<float> point,
+static juce::MouseEvent event(juce::Component& source, juce::Point<float> point,
     int modifiers = juce::ModifierKeys::leftButtonModifier) {
   return {juce::Desktop::getInstance().getMainMouseSource(), point,
       juce::ModifierKeys(modifiers), 1.0f, 0, 0, 0, 0,
-      &roll, &roll, juce::Time::getCurrentTime(), point, juce::Time::getCurrentTime(), 1, true};
+      &source, &source, juce::Time::getCurrentTime(), point, juce::Time::getCurrentTime(), 1, true};
+}
+
+static void recordOwnsReRecord()
+{
+  ToolbarComponent toolbar;
+  toolbar.setSize(1200, 80);
+  toolbar.setRecordControlVisible(true);
+  juce::Button* record = nullptr;
+  for (auto* child : toolbar.getChildren())
+    if (child->getComponentID() == "skin-keep-colours")
+      record = dynamic_cast<juce::Button*>(child);
+  CHECK(record != nullptr && record->isVisible());
+
+  int captureAll = 0;
+  int replacements = 0;
+  toolbar.onToggleRecord = [&](bool) { ++captureAll; };
+  toolbar.onCaptureReplacement = [&] { ++replacements; };
+  const auto normalBounds = record->getBounds();
+  const int children = toolbar.getNumChildComponents();
+  toolbar.setCaptureReplacement(true, false, "track-1");
+  CHECK(toolbar.getNumChildComponents() == children && record->getBounds() == normalBounds);
+  toolbar.buttonClicked(record);
+  CHECK(captureAll == 1 && replacements == 0);
+
+  juce::MouseListener& recordInput = *record;
+  recordInput.mouseDown(event(*record, {10, 10}, juce::ModifierKeys::rightButtonModifier));
+  CHECK(juce::PopupMenu::dismissAllActiveMenus());
+  recordInput.mouseUp(event(*record, {10, 10}, 0));
+  CHECK(captureAll == 1 && replacements == 0);
+
+  toolbar.setCaptureReplacement(false, true, "track-1");
+  CHECK(record->getToggleState());
+  toolbar.buttonClicked(record);
+  CHECK(captureAll == 1 && replacements == 1);
+}
+
+static void dragSurvivesSplit(bool multiple) {
+  Project project;
+  auto& notes = project.getNotes();
+  auto& f0 = project.getAudioData().f0;
+  f0.assign(50, 220.0f);
+  project.addNote(Note(3, 20, 60.0f));
+  project.addNote(Note(20, 40, 64.0f));
+  notes[0].setUnisonSourceMidi(60.0f);
+  notes[0].setUnisonTarget(61.0f, {});
+  notes[0].setMidiNoteFromPitchCorrection(61.0f);
+  PitchUndoManager history;
+  const std::vector<F0FrameEdit> frames{{7, 220.0f, 233.0f}};
+  int updates = 0;
+  std::unique_ptr<UndoableAction> drag;
+  if (multiple) {
+    drag = std::make_unique<MultiNotePitchDragAction>(
+        project, std::vector<Note*>{&notes[0], &notes[1]}, std::vector<float>{61, 64}, 1.0f, frames,
+        [&](const std::vector<Note*>& resolved) {
+          CHECK(resolved.size() == 2 && resolved[0] == &notes[0] && resolved[1] == &notes[1]);
+          ++updates;
+        });
+  } else {
+    drag = std::make_unique<NotePitchDragAction>(
+        project, &notes[0], 61.0f, 62.0f, frames,
+        [&](Note* resolved) { CHECK(resolved == &notes[0]); ++updates; });
+  }
+  drag->redo();
+  history.addAction(std::move(drag));
+  CHECK(notes[0].getMidiNote() == 62.0f && f0[7] == 233.0f);
+  NoteSplitter splitter;
+  splitter.setProject(&project);
+  splitter.setUndoManager(&history);
+  CHECK(splitter.splitNoteAtFrame(&notes.front(), 10));
+  notes.reserve(notes.capacity() + 1);
+  history.undo();
+  CHECK(notes.size() == 2 && notes[0].getMidiNote() == 62.0f);
+  // The lead changes between undoing the split and undoing the drag.
+  notes[0].setUnisonTarget(61.5f, {});
+  notes[0].setMidiNoteFromPitchCorrection(62.5f);
+  notes[0].setAlignSource(3, 20, {});
+  notes[0].setAlignTarget(5, 22, {});
+  notes[0].setStartFrame(6);
+  notes[0].setEndFrame(22);
+  CHECK(history.undo());
+  CHECK(updates == 2 && notes[0].getMidiNote() == 61.5f && notes[1].getMidiNote() == 64.0f);
+  CHECK(notes[0].getStartFrame() == 6 && f0[7] == 220.0f);
+  notes.reserve(notes.capacity() + 1);
+  CHECK(history.redo());
+  CHECK(updates == 3 && notes[0].getMidiNote() == 62.5f && f0[7] == 233.0f);
+  CHECK(notes[1].getMidiNote() == (multiple ? 65.0f : 64.0f));
+  // A replacement source must not receive a stale MIDI or F0 patch.
+  notes[multiple ? 1 : 0].setSrcStartFrame(1);
+  history.undo();
+  CHECK(updates == 3 && notes[0].getMidiNote() == 62.5f && f0[7] == 233.0f);
+}
+
+// Exercise the same up/down and Shift+arrow entry point as the piano roll.
+static void keyboardHistoryAcrossTracks()
+{
+    Project a, b;
+    for (auto* p : {&a, &b}) {
+        p->getAudioData().f0.assign(50, 440.0f);
+        p->getAudioData().basePitch.assign(50, 69.0f);
+        p->getAudioData().deltaPitch.assign(50, 0.0f);
+        p->addNote(Note(4, 16, 60));
+        p->addNote(Note(4, 16, 64));
+    }
+    PitchUndoManager history;
+    PianoRollComponent roll;
+    roll.setProject(&a);
+    roll.setUndoManager(&history);
+    roll.setTrackViewMode(true);
+    bool alive = true;
+    int otherRenders = 0;
+    roll.getTrackEditTargets = [&] {
+        return std::vector<TrackPitchMacroTarget>{
+           {&a, {}, [] { return true; }, {}},
+           {&b, {}, [&] { return alive; }, [&](bool r) { if (r) ++otherRenders; }},
+           {&b, {}, [&] { return alive; }, {}}}; // duplicate should not move twice
+    };
+    for (auto* p : {&a, &b}) {
+        auto& n = p->getNotes()[1];
+        n.setSelected(true);
+        n.setMidiNoteFromPitchCorrection(64.5f); // manual baseline was 64
+    }
+    const auto up = juce::KeyPress(juce::KeyPress::upKey, {}, 0);
+    const auto octaveDown = juce::KeyPress(juce::KeyPress::downKey, juce::ModifierKeys::shiftModifier, 0);
+    CHECK(roll.keyPressed(up));
+    CHECK(otherRenders == 1 && a.getNotes()[1].getMidiNote() == 65.5f);
+    CHECK(b.getNotes()[1].getMidiNote() == 65.5f && history.canUndo());
+    for (auto* p : {&a, &b})
+        p->getNotes().reserve(p->getNotes().capacity() + 5); // split + merge may relocate notes
+    const auto& an = a.getNotes()[1];
+    CHECK(history.undo() && !history.canUndo());
+    CHECK(an.getMidiNote() == 64.5f && an.getLastNonMacroMidiNote() == 64);
+    CHECK(b.getNotes()[1].getMidiNote() == 64.5f && otherRenders == 2);
+    CHECK(a.getNotes()[0].getMidiNote() == 60 && b.getNotes()[0].getMidiNote() == 60);
+    CHECK(history.redo() && an.getMidiNote() == 65.5f && otherRenders == 3);
+    CHECK(roll.keyPressed(octaveDown));
+    CHECK(an.getMidiNote() == 53.5f && b.getNotes()[1].getMidiNote() == 53.5f);
+    // A removed track is not dereferenced or scheduled during undo/redo.
+    alive = false;
+    CHECK(history.undo() && an.getMidiNote() == 65.5f && otherRenders == 4);
+    CHECK(history.redo() && an.getMidiNote() == 53.5f && otherRenders == 4);
+    // No history entry on a clamped move, or on a locked track.
+    a.getNotes()[1].setMidiNote(MAX_MIDI_NOTE);
+    CHECK(!roll.keyPressed(up));
+    roll.setOwnTrackEditable(false);
+    CHECK(!roll.keyPressed(octaveDown));
 }
 
 int main() {
   juce::ScopedJuceInitialiser_GUI gui;
+  recordOwnsReRecord();
+  keyboardHistoryAcrossTracks();
+  {
+    Project project;
+    project.addNote(Note(2, 19, 60.0f));
+    auto& notes = project.getNotes();
+    bool valid = true;
+    MultiNoteMidiNudgeAction action(project, {&notes.front()}, {60}, {61}, {}, [&] { return valid; });
+    action.redo();
+    notes.reserve(notes.capacity() + 1);
+    action.undo();
+    CHECK(notes.front().getMidiNote() == 60.0f);
+    action.redo();
+    CHECK(notes.front().getMidiNote() == 61.0f);
+    valid = false;
+    action.undo();
+    CHECK(notes.front().getMidiNote() == 61.0f);
+  }
+  dragSurvivesSplit(false);
+  dragSurvivesSplit(true);
   Project a, b;
   for (auto* project : {&a, &b}) {
     project->getAudioData().sampleRate = SAMPLE_RATE;
@@ -26,6 +193,12 @@ int main() {
   roll.setProject(&a);
   roll.setUndoManager(&history);
   roll.setTrackViewMode(true);
+  a.getNotes()[0].setSelected(true);
+  roll.setEnabled(false);
+  CHECK(!roll.transposeSelected(2));
+  CHECK(a.getNotes()[0].getMidiNote() == 88.0f);
+  roll.setEnabled(true);
+  a.getNotes()[0].setSelected(false);
   roll.setScrollX(0); roll.setScrollY(0);
   auto regions = std::make_shared<std::vector<MainViewRegionPreview>>();
   MainViewRegionPreview first;
@@ -74,6 +247,14 @@ int main() {
   CHECK(a.getNotes()[0].getMidiNote() == 89 && b.getNotes()[0].getMidiNote() == 89);
   CHECK(history.getUndoName() == "Drag Track Notes");
   CHECK(aRenders == 1 && bRenders == 1);
+  NoteSplitter splitter;
+  splitter.setProject(&a);
+  splitter.setUndoManager(&history);
+  CHECK(splitter.splitNoteAtFrame(&a.getNotes().front(), 10));
+  a.getNotes().reserve(a.getNotes().capacity() + 1);
+  b.getNotes().reserve(b.getNotes().capacity() + 1);
+  history.undo();
+  CHECK(a.getNotes().size() == 1 && history.getUndoName() == "Drag Track Notes");
   bAlive = false;
   history.undo();
   CHECK(a.getNotes()[0].getMidiNote() == 88 && b.getNotes()[0].getMidiNote() == 89);

@@ -12,54 +12,50 @@ namespace {
 class Content final : public juce::Component
 {
 public:
-  Content(float initialPitchCenter, float initialPitchDrift, bool initialSnapToScale,
-          bool initialIncludeManual,
-          std::function<void(float, bool, float, bool, bool)> preview,
+  Content(Settings initial, std::function<void(const Settings&)> preview,
           std::function<void(bool)> completed, std::function<void()> refreshPreview)
-      : onPreview(std::move(preview)), onComplete(std::move(completed)),
+      : settings(initial), onPreview(std::move(preview)), onComplete(std::move(completed)),
         onRefreshPreview(std::move(refreshPreview))
   {
-    pitchCenterLabel.setText(TR("quantize.pitch_center"), juce::dontSendNotification);
-    pitchCenterLabel.setFont(AppFont::getFont(15.0f));
-    pitchCenterLabel.setColour(juce::Label::textColourId, APP_COLOR_TEXT_PRIMARY);
+    const auto setupSlider = [this](juce::Label& label, MacroSlider& slider,
+                                    const juce::String& name, float value, bool& edited) {
+      label.setText(name, juce::dontSendNotification);
+      label.setFont(AppFont::getFont(15.0f));
+      label.setColour(juce::Label::textColourId, APP_COLOR_TEXT_PRIMARY);
+      slider.setTitle(name);
+      slider.setRange(0.0, 100.0, 1.0);
+      slider.setTextValueSuffix(" %");
+      slider.setValue(value, juce::dontSendNotification);
+      slider.onDragStart = [this] { sliderDragging = true; };
+      slider.onDragEnd = [this] { sliderDragging = false; refreshCorrection(); };
+      slider.onValueChange = [this, &edited] { edited = true; previewCorrection(); };
+      addAndMakeVisible(label);
+      addAndMakeVisible(slider);
+    };
+    setupSlider(pitchCenterLabel, pitchCenter, TR("quantize.pitch_center"),
+                initial.center, settings.centerEdited);
+    setupSlider(pitchDriftLabel, pitchDrift, TR("quantize.pitch_drift"),
+                initial.drift, settings.driftEdited);
+    setupSlider(naturalnessLabel, naturalness, TR("quantize.naturalness"),
+                initial.naturalness, settings.naturalnessEdited);
+    naturalness.setTooltip(TR("quantize.naturalness_tip"));
 
-    pitchCenter.setRange(0.0, 100.0, 1.0);
-    pitchCenter.setTextValueSuffix(" %");
-    pitchCenter.setValue(initialPitchCenter, juce::dontSendNotification);
-    pitchCenter.onDragStart = [this] { sliderDragging = true; };
-    pitchCenter.onDragEnd = [this] { sliderDragging = false; refreshCorrection(); };
-    pitchCenter.onValueChange = [this] { previewCorrection(); };
-
-    pitchDriftLabel.setText(TR("quantize.pitch_drift"), juce::dontSendNotification);
-    pitchDriftLabel.setFont(AppFont::getFont(15.0f));
-    pitchDriftLabel.setColour(juce::Label::textColourId, APP_COLOR_TEXT_PRIMARY);
-    pitchDrift.setRange(0.0, 100.0, 1.0);
-    pitchDrift.setTextValueSuffix(" %");
-    pitchDrift.setValue(initialPitchDrift, juce::dontSendNotification);
-    pitchDrift.onDragStart = [this] { sliderDragging = true; };
-    pitchDrift.onDragEnd = [this] { sliderDragging = false; refreshCorrection(); };
-    pitchDrift.onValueChange = [this] { driftEdited = true; previewCorrection(); };
-
-    snapToScale.setToggleState(initialSnapToScale, juce::dontSendNotification);
-    snapToScale.onClick = [this] { previewCorrection(); };
+    snapToScale.setToggleState(initial.snapToScale, juce::dontSendNotification);
+    snapToScale.onClick = [this] { settings.centerEdited = true; previewCorrection(); };
 
     snapToScale.setButtonText(TR("quantize.snap_to_scale"));
 
     // Notes edited by hand are left alone unless included.
-    includeManual.setToggleState(initialIncludeManual, juce::dontSendNotification);
+    includeManual.setToggleState(initial.includeManual, juce::dontSendNotification);
     includeManual.onClick = [this] { previewCorrection(); };
-    includeManual.setButtonText("Include hand-edited");
-    includeManual.setTooltip("Also correct notes whose pitch you moved by hand");
+    includeManual.setButtonText(TR("quantize.include_manual"));
+    includeManual.setTooltip(TR("quantize.include_manual_tip"));
 
     setupButton(cancelButton, TR("dialog.cancel"));
     setupButton(okButton, TR("dialog.ok"));
     cancelButton.onClick = [this] { finish(false); };
     okButton.onClick = [this] { finish(true); };
 
-    addAndMakeVisible(pitchCenterLabel);
-    addAndMakeVisible(pitchCenter);
-    addAndMakeVisible(pitchDriftLabel);
-    addAndMakeVisible(pitchDrift);
     addAndMakeVisible(snapToScale);
     addAndMakeVisible(includeManual);
     addAndMakeVisible(cancelButton);
@@ -86,15 +82,16 @@ public:
   void resized() override
   {
     auto area = getLocalBounds().reduced(16, 10);
-    auto row = area.removeFromTop(32);
-    pitchCenterLabel.setBounds(row.removeFromLeft(94));
-    pitchCenter.setBounds(row);
-    area.removeFromTop(6);
-    row = area.removeFromTop(32);
-    pitchDriftLabel.setBounds(row.removeFromLeft(94));
-    pitchDrift.setBounds(row);
-    area.removeFromTop(6);
-    includeManual.setBounds(area.removeFromTop(24).removeFromLeft(200));
+    const auto placeSlider = [&area](juce::Label& label, MacroSlider& slider) {
+      auto row = area.removeFromTop(32);
+      label.setBounds(row.removeFromLeft(106));
+      slider.setBounds(row);
+      area.removeFromTop(6);
+    };
+    placeSlider(pitchCenterLabel, pitchCenter);
+    placeSlider(pitchDriftLabel, pitchDrift);
+    placeSlider(naturalnessLabel, naturalness);
+    includeManual.setBounds(area.removeFromTop(24));
     area.removeFromTop(6);
     auto actionRow = area.removeFromTop(24);
     snapToScale.setBounds(actionRow.removeFromLeft(148));
@@ -120,6 +117,7 @@ public:
   {
     snapToScale.setToggleState(snap, juce::dontSendNotification);
     pitchCenter.setValue(value, juce::dontSendNotification);
+    settings.centerEdited = true;
     previewCorrection();
     finish(true);
   }
@@ -149,10 +147,12 @@ private:
   {
     if (finished)
       return;
-    if (onPreview)
-      onPreview(static_cast<float>(pitchCenter.getValue()), snapToScale.getToggleState(),
-                static_cast<float>(pitchDrift.getValue()), driftEdited,
-                includeManual.getToggleState());
+    settings.center = static_cast<float>(pitchCenter.getValue());
+    settings.drift = static_cast<float>(pitchDrift.getValue());
+    settings.naturalness = static_cast<float>(naturalness.getValue());
+    settings.snapToScale = snapToScale.getToggleState();
+    settings.includeManual = includeManual.getToggleState();
+    if (onPreview) onPreview(settings);
     previewPending = true;
     if (!sliderDragging)
       refreshCorrection();
@@ -167,7 +167,8 @@ private:
       onRefreshPreview();
   }
 
-  std::function<void(float, bool, float, bool, bool)> onPreview;
+  Settings settings;
+  std::function<void(const Settings&)> onPreview;
   std::function<void(bool)> onComplete;
   std::function<void()> onRefreshPreview;
   bool sliderDragging = false;
@@ -176,7 +177,8 @@ private:
   MacroSlider pitchCenter;
   juce::Label pitchDriftLabel;
   MacroSlider pitchDrift;
-  bool driftEdited = false;
+  juce::Label naturalnessLabel;
+  MacroSlider naturalness;
   StyledToggleButton snapToScale;
   StyledToggleButton includeManual;
   juce::TextButton cancelButton, okButton;
@@ -199,9 +201,7 @@ void dismissPopup()
 }
 
 void showPopup(juce::Component *parent, juce::Rectangle<int> anchorBounds,
-               float initialPitchCenter, float initialPitchDrift, bool initialSnapToScale,
-               bool initialIncludeManual,
-               std::function<void(float, bool, float, bool, bool)> onPreview,
+               Settings initial, std::function<void(const Settings&)> onPreview,
                std::function<void(bool)> onComplete,
                std::function<void()> onRefreshPreview)
 {
@@ -211,9 +211,8 @@ void showPopup(juce::Component *parent, juce::Rectangle<int> anchorBounds,
   dismissPopup();
 
   constexpr int width = 340;
-  constexpr int height = 154;
-  auto *content = new Content(initialPitchCenter, initialPitchDrift, initialSnapToScale,
-                              initialIncludeManual,
+  constexpr int height = 192;
+  auto *content = new Content(initial,
                               std::move(onPreview), std::move(onComplete),
                               std::move(onRefreshPreview));
   content->setSize(width, height);

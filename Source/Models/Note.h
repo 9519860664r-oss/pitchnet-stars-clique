@@ -2,6 +2,8 @@
 #include <cmath>
 
 #include "../JuceHeader.h"
+#include "EdgePitch.h"
+#include <memory>
 #include <vector>
 
 /**
@@ -104,6 +106,10 @@ public:
         lastNonMacroMidiNote = note;
     }
     float getLastNonMacroMidiNote() const { return lastNonMacroMidiNote; }
+    // A pinned double keeps its current performance, including timing, while
+    // the lead changes. Pinning never disables direct edits to this note.
+    bool isDoubleLocked() const { return doubleLocked; }
+    void setDoubleLocked(bool locked) { doubleLocked = locked; }
     // Doubles in unison: the note's own pitch while it follows its lead note.
     bool hasUnisonSource() const { return unisonSourceMidi > -1000.0f; }
     float getUnisonSourceMidi() const { return unisonSourceMidi; }
@@ -112,6 +118,10 @@ public:
     {
         unisonSourceMidi = -10000.0f;
         unisonSourceDelta.clear();
+        unisonTargetDelta.clear();
+        unisonTargetMidi = -10000.0f;
+        legacyUnisonTarget = false;
+        savedLegacyUnison.reset();
         unisonSourceWasBaked = false;
     }
     // ...and its own pitch contour (the active delta), and whether that was
@@ -122,6 +132,48 @@ public:
     {
         unisonSourceDelta = std::move(delta);
         unisonSourceWasBaked = wasBaked;
+    }
+    // Last automatic result before the singer's local edits. Their difference
+    // from this baseline is carried forward when the lead changes.
+    bool hasUnisonTarget() const { return unisonTargetMidi > -1000.0f; }
+    float getUnisonTargetMidi() const { return unisonTargetMidi; }
+    const std::vector<float>& getUnisonTargetDelta() const { return unisonTargetDelta; }
+    bool hasLegacyUnisonTarget() const { return legacyUnisonTarget; }
+    // A lead preview can temporarily move an older note onto the new response.
+    // Keep its exact saved result only for this link, outside the undo stack
+    // and the project file. Copies of the note share the immutable contour.
+    struct SavedUnisonTarget
+    {
+        float midi;
+        std::vector<float> delta;
+    };
+    const auto& getSavedLegacyUnison() const { return savedLegacyUnison; }
+    void setUnisonTarget(float midi, std::vector<float> delta, bool legacy = false)
+    {
+        unisonTargetMidi = midi;
+        unisonTargetDelta = std::move(delta);
+        legacyUnisonTarget = legacy;
+        savedLegacyUnison.reset();
+    }
+    void followUnisonTarget(float midi, std::vector<float> delta)
+    {
+        if (legacyUnisonTarget)
+            savedLegacyUnison = std::make_shared<const SavedUnisonTarget>(
+                SavedUnisonTarget{unisonTargetMidi, std::move(unisonTargetDelta)});
+        unisonTargetMidi = midi;
+        unisonTargetDelta = std::move(delta);
+        legacyUnisonTarget = false;
+    }
+    float withUnisonMidiEdit(float target) const
+    {
+        return hasUnisonTarget() ? target + (midiNote - unisonTargetMidi) : target;
+    }
+    // History belongs to the double. A separate history on the lead may
+    // have shifted this note's automatic centre between capture and undo.
+    float rebaseUnisonMidi(float savedMidi, float savedTarget) const
+    {
+        return hasUnisonTarget() && savedTarget > -1000.0f
+            ? savedMidi + (unisonTargetMidi - savedTarget) : savedMidi;
     }
     void setLastNonMacroMidiNote(float note) { lastNonMacroMidiNote = note; }
 
@@ -167,7 +219,7 @@ public:
 
     // Doubles aligned to their lead: the note's own timing before it
     // followed, so switching Timing off puts it back.
-    bool hasAlignSource() const { return alignSourceStart >= 0; }
+    bool hasAlignSource() const { return alignSourceEnd > alignSourceStart; }
     int getAlignSourceStart() const { return alignSourceStart; }
     int getAlignSourceEnd() const { return alignSourceEnd; }
     const std::vector<WarpAnchor> &getAlignSourceAnchors() const { return alignSourceAnchors; }
@@ -181,11 +233,76 @@ public:
     {
         alignSourceStart = alignSourceEnd = -1;
         alignSourceAnchors.clear();
+        alignTargetStart = alignTargetEnd = -1;
+        alignTargetAnchors.clear();
+    }
+    // The last automatic alignment is distinct from the current (possibly
+    // hand-edited) boundaries, just as with the automatic pitch contour.
+    bool hasAlignTarget() const { return alignTargetEnd > alignTargetStart; }
+    int getAlignTargetStart() const { return alignTargetStart; }
+    int getAlignTargetEnd() const { return alignTargetEnd; }
+    const std::vector<WarpAnchor> &getAlignTargetAnchors() const { return alignTargetAnchors; }
+    void setAlignTarget(int start, int end, std::vector<WarpAnchor> anchors)
+    {
+        alignTargetStart = start;
+        alignTargetEnd = end;
+        alignTargetAnchors = std::move(anchors);
     }
     // Correct Pitch values last applied to this note (remembered
     // per note); negative: never corrected.
     float getPitchCenterMacro() const { return pitchCenterMacro; }
     void setPitchCenterMacro(float amount) { pitchCenterMacro = amount; }
+    static constexpr float defaultPitchNaturalness = 80.0f;
+    float getPitchNaturalness() const { return pitchNaturalness; }
+    void setPitchNaturalness(float value) { pitchNaturalness = juce::jlimit(0.0f, 100.0f, value); }
+
+    // The renderer and older readers use the ordinary baked curve. Retain
+    // its source separately so a new amount can always start from the same
+    // performance. A later drawing supersedes this layer; undoing the drawing
+    // reactivates it. Unison temporarily parks it in the note's own contour.
+    struct PitchCenterLayer
+    {
+        std::vector<float> sourceBaked, applied;
+        // While linked these are local edits relative to the automatic
+        // target. Another track can change that target outside our history.
+        bool linked = false;
+        float sourceMidi = 0.0f, appliedMidi = 0.0f;
+    };
+    using PitchCenterLayerPtr = std::shared_ptr<const PitchCenterLayer>;
+    const PitchCenterLayerPtr& getPitchCenterLayer() const { return pitchCenterLayer; }
+    void setPitchCenterLayer(PitchCenterLayerPtr layer) { pitchCenterLayer = std::move(layer); }
+    std::vector<float> relativePitchContour(std::vector<float> curve, float direction) const
+    {
+        if (hasUnisonTarget() && curve.size() == unisonTargetDelta.size())
+            for (size_t i = 0; i < curve.size(); ++i)
+                curve[i] += direction * unisonTargetDelta[i];
+        return curve;
+    }
+    bool hasActivePitchCenterLayer() const
+    {
+        if (!pitchCenterLayer) return false;
+        const auto& layer = *pitchCenterLayer;
+        if (!layer.linked)
+            return !layer.applied.empty() && (hasUnisonSource()
+                ? getUnisonSourceWasBaked() && layer.applied == unisonSourceDelta
+                : layer.applied == bakedDeltaPitch);
+        if (!hasUnisonTarget() ||
+            std::abs((midiNote - unisonTargetMidi) - layer.appliedMidi) > 0.0001f ||
+            layer.applied.size() != bakedDeltaPitch.size()) return false;
+        const auto local = relativePitchContour(bakedDeltaPitch, -1.0f);
+        for (size_t i = 0; i < local.size(); ++i)
+            if (std::abs(local[i] - layer.applied[i]) > 0.0001f) return false;
+        return true;
+    }
+    void rememberPitchCenterSource(std::vector<float> sourceBaked,
+                                   bool linked = false, float sourceMidi = 0.0f)
+    {
+        const auto& own = hasUnisonSource() ? unisonSourceDelta : bakedDeltaPitch;
+        pitchCenterLayer = std::make_shared<PitchCenterLayer>(
+            PitchCenterLayer{std::move(sourceBaked),
+                             linked ? relativePitchContour(bakedDeltaPitch, -1.0f) : own,
+                             linked, sourceMidi, linked ? midiNote - unisonTargetMidi : 0.0f});
+    }
     // Pitch edited by hand (not by a macro) since analysis.
     bool hasManualPitchEdit() const { return std::abs(lastNonMacroMidiNote - originalMidiNote) > 0.01f; }
     void setMidiNoteFromPitchCorrection(float note) { midiNote = note; }
@@ -241,6 +358,9 @@ public:
     void setVibrato(float scale) { vibrato = juce::jlimit(-10.0f, 10.0f, scale); }
     // Slow pitch-trend scale: 100% original, 0% removed, negative inverted.
     float getPitchDrift() const { return pitchDrift; }
+    const EdgePitch& getEdgePitch() const { return edgePitch; }
+    void setEdgePitch(EdgePitch value) { value.normalize(); edgePitch = value; }
+    void resetEdgePitch() { edgePitch = {}; }
     void setPitchDrift(float scale) { pitchDrift = juce::jlimit(-10.0f, 10.0f, scale); }
     int getSmoothLeftFrames() const { return smoothLeftFrames; }
     void setSmoothLeftFrames(int frames) { smoothLeftFrames = frames; }
@@ -331,9 +451,14 @@ private:
 
     float midiNote = 60.0f;
     float lastNonMacroMidiNote = 60.0f;
+    bool doubleLocked = false;
+    bool legacyUnisonTarget = false;
+    std::shared_ptr<const SavedUnisonTarget> savedLegacyUnison;
     float unisonSourceMidi = -10000.0f; // none
     std::vector<float> unisonSourceDelta;
     bool unisonSourceWasBaked = false;
+    float unisonTargetMidi = -10000.0f;
+    std::vector<float> unisonTargetDelta;
     int sibilantHead = -1; // source frames; -1: not detected yet
     int sibilantTail = -1;
     bool sibilantsByHand = false;
@@ -342,14 +467,20 @@ private:
     int alignSourceStart = -1; // none
     int alignSourceEnd = -1;
     std::vector<WarpAnchor> alignSourceAnchors;
+    int alignTargetStart = -1;
+    int alignTargetEnd = -1;
+    std::vector<WarpAnchor> alignTargetAnchors;
 
     void forgetSourceShape()
     {
+        savedLegacyUnison.reset();
         if (!sibilantsByHand)
             sibilantHead = sibilantTail = -1;
         warpAnchors.clear();
     }
     float pitchCenterMacro = -1.0f;
+    float pitchNaturalness = defaultPitchNaturalness;
+    PitchCenterLayerPtr pitchCenterLayer;
     float originalMidiNote = 60.0f;
     float pitchOffset = 0.0f;
     float formantShift = 0.0f; // Semitones, independent of F0
@@ -365,6 +496,7 @@ private:
     float tiltRight = 0.0f;          // Tilt amount at right edge (semitones)
     float vibrato = 1.0f;            // 1.0=original, 0.0=flat, >1.0=amplify, <0.0=invert
     float pitchDrift = 1.0f;
+    EdgePitch edgePitch;
     int smoothLeftFrames = 0;        // Smoothing transition length at left boundary
     int smoothRightFrames = 0;       // Smoothing transition length at right boundary
 

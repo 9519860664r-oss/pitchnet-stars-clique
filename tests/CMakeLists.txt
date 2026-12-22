@@ -14,7 +14,10 @@
 
 set(PITCHNET_TEST_SOURCES
     AraRegionMergeTests.cpp
+    AudioChangeBoundsTests.cpp
+    PsolaVoicingTests.cpp
     AraRegionSliceTests.cpp
+    BackgroundWorkLimiterTests.cpp
     F0RepairTests.cpp
     InstanceRegistryTests.cpp
     FormantShiftTests.cpp
@@ -31,6 +34,10 @@ set(PITCHNET_TEST_SOURCES
     PitchDriftTests.cpp
     PluginStateArchiveTests.cpp
     ProjectModificationRangeTests.cpp
+    ProjectTimelineOffsetTests.cpp
+    RenderDeterminismTests.cpp
+    RenderRetryTests.cpp
+    RenderTransactionTests.cpp
     ReplaceRangesTests.cpp
     SynthesisTimingTests.cpp
     TimelineCoordinateTests.cpp
@@ -56,6 +63,36 @@ foreach(test_source IN LISTS PITCHNET_TEST_SOURCES)
     # that does not depend on NDEBUG instead; see TestAssert.h.
 endforeach()
 
+if(WIN32)
+    add_custom_command(TARGET RenderRetryTests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${ONNXRUNTIME_DLL_DIR}/onnxruntime.dll"
+            "$<TARGET_FILE_DIR:RenderRetryTests>/onnxruntime.dll"
+        VERBATIM)
+    add_custom_command(TARGET RenderDeterminismTests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${ONNXRUNTIME_DLL_DIR}/onnxruntime.dll"
+            "$<TARGET_FILE_DIR:RenderDeterminismTests>/onnxruntime.dll"
+        VERBATIM)
+endif()
+
+# The real linked-track coordinator lives in the plug-in shared code.
+if(TARGET PitchNetPlugin)
+    target_link_libraries(DoubleTimingTests PRIVATE PitchNetPlugin)
+    target_compile_definitions(DoubleTimingTests PRIVATE PITCHNET_TEST_PLUGIN_UNISON=1)
+    if(ARA_AVAILABLE)
+        # The plug-in wrapper normally supplies the ARA implementation. The
+        # test executable owns main(), so include only the JUCE ARA client.
+        set(ara_client "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/JUCE/modules/juce_audio_plugin_client/juce_audio_plugin_client_ARA.cpp")
+        target_sources(DoubleTimingTests PRIVATE "${ara_client}")
+        set_source_files_properties("${ara_client}" PROPERTIES
+            COMPILE_DEFINITIONS JucePlugin_Build_Standalone=1)
+    endif()
+endif()
+
+# Exercise the piano roll's pitch controls without opening an editor.
+target_link_libraries(PitchDriftTests PRIVATE pitchnet_ui)
+
 # The capture state machine belongs to the plug-in rather than pitchnet_core.
 target_sources(NonAraLifecycleTests PRIVATE
     ../Source/Plugin/NonAraCaptureController.cpp)
@@ -64,6 +101,22 @@ add_executable(PitchMacroScopeTests PitchMacroScopeTests.cpp)
 target_link_libraries(PitchMacroScopeTests PRIVATE pitchnet_core)
 target_compile_features(PitchMacroScopeTests PRIVATE cxx_std_17)
 add_test(NAME PitchMacroScopeTests COMMAND PitchMacroScopeTests)
+
+if(ONNXRUNTIME_FOUND)
+    add_executable(GameFallbackTests GameFallbackTests.cpp)
+    target_link_libraries(GameFallbackTests PRIVATE pitchnet_core)
+    target_compile_features(GameFallbackTests PRIVATE cxx_std_17)
+    add_test(NAME GameFallbackTests COMMAND GameFallbackTests)
+    set_tests_properties(GameFallbackTests PROPERTIES
+        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+    if(WIN32)
+        add_custom_command(TARGET GameFallbackTests POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${ONNXRUNTIME_DLL_DIR}/onnxruntime.dll"
+                "$<TARGET_FILE_DIR:GameFallbackTests>/onnxruntime.dll"
+            VERBATIM)
+    endif()
+endif()
 
 # Offline analysis -> resynthesis probe for timing checks; not a CTest test,
 # it needs the models and an input WAV. See tools/ResynthProbe.cpp.
@@ -101,3 +154,25 @@ target_compile_definitions(PluginHostProbe PRIVATE
     JUCE_STANDALONE_APPLICATION=1
     JUCE_MODAL_LOOPS_PERMITTED=1)
 target_compile_features(PluginHostProbe PRIVATE cxx_std_17)
+
+if(WIN32)
+    add_test(NAME WindowsVst3ModelBundle
+        COMMAND "${CMAKE_COMMAND}"
+            "-DMODEL_BUNDLE_DIR=${PITCHNET_VST3_MODELS}"
+            "-DMODEL_SOURCE_DIR=${MODELS_DIR}"
+            "-DROOT_MODELS=${VST3_MODEL_FILES}"
+            "-DGAME_MODELS=${REQUIRED_GAME_MODELS}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/WindowsVst3ModelBundle.cmake")
+endif()
+
+# Offline comparison with local recordings and the production vocoder.
+add_executable(PitchTransparencyProbe EXCLUDE_FROM_ALL ../tools/PitchTransparencyProbe.cpp)
+target_link_libraries(PitchTransparencyProbe PRIVATE pitchnet_core)
+target_compile_features(PitchTransparencyProbe PRIVATE cxx_std_17)
+if(WIN32)
+    add_custom_command(TARGET PitchTransparencyProbe POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${ONNXRUNTIME_DLL_DIR}/onnxruntime.dll"
+            "$<TARGET_FILE_DIR:PitchTransparencyProbe>/onnxruntime.dll"
+        VERBATIM)
+endif()

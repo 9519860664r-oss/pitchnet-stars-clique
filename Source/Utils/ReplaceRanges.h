@@ -19,6 +19,38 @@ using List = std::vector<Range>;
 // Shorter pieces are dropped; closer neighbours are joined.
 constexpr double kMinLengthSeconds = 0.01;
 
+
+/** Within one audio block the sample time only moves forward. Drop each
+    expired range once instead of rescanning it at every subsequent sample.
+    Input must be the same normalized, immutable range list for the whole block. */
+class FadeCursor
+{
+public:
+    using Iterator = List::const_iterator;
+
+    FadeCursor(Iterator first, Iterator end, double fadeSeconds)
+        : active(first), last(end), fade(fadeSeconds) {}
+
+    double wetAt(double time)
+    {
+        while (active != last && active->second + fade <= time)
+            ++active;
+
+        double wet = 0.0;
+        for (auto it = active; it != last && it->first - fade <= time; ++it)
+        {
+            const double in = std::clamp((time - (it->first - fade)) / fade, 0.0, 1.0);
+            const double out = std::clamp(((it->second + fade) - time) / fade, 0.0, 1.0);
+            wet = std::max(wet, std::min(in, out));
+        }
+        return wet;
+    }
+
+private:
+    Iterator active, last;
+    const double fade;
+};
+
 inline List normalize(List ranges, double joinGapSeconds = 0.0)
 {
     for (auto& r : ranges)

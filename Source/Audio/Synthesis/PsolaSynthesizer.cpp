@@ -3,6 +3,7 @@
 #define _USE_MATH_DEFINES
 
 #include "PsolaSynthesizer.h"
+#include "../BackgroundWorkLimiter.h"
 
 #include <algorithm>
 #include <cmath>
@@ -44,12 +45,19 @@ float f0AtFrame(const std::vector<float> &f0, double frame) {
   return f0[static_cast<size_t>(index)];
 }
 
-bool voicedAtFrame(const std::vector<std::uint8_t> &voiced, double frame) {
-  if (voiced.empty())
-    return true; // no mask supplied: treat everything as pitched
-  const int index = std::clamp(static_cast<int>(std::lround(frame)), 0,
-                               static_cast<int>(voiced.size()) - 1);
-  return voiced[static_cast<size_t>(index)] != 0;
+bool voicedAtFrame(const PsolaSynthesizer::Request &request, double frame) {
+  // A positive dense pitch is not evidence of voicing when an explicit UV
+  // mask says otherwise. A mask alone cannot supply a period either.
+  if (!std::isfinite(frame) || frame < -0.5 ||
+      frame >= static_cast<double>(request.sourceF0.size()) - 0.5)
+    return false;
+  const auto index = static_cast<size_t>(std::lround(frame));
+  if (index >= request.sourceF0.size())
+    return false;
+  const float hz = request.sourceF0[index];
+  return std::isfinite(hz) && hz > 0.0f &&
+         (request.sourceVoiced.empty() ||
+          (index < request.sourceVoiced.size() && request.sourceVoiced[index] != 0));
 }
 
 /// Period in samples at a slice-relative position, clamped to sane bounds.
@@ -162,13 +170,13 @@ std::vector<int>
 PsolaSynthesizer::detectPitchMarks(const Request &request) {
   std::vector<int> marks;
   const int numSamples = static_cast<int>(request.source.size());
-  if (numSamples <= 0 || request.hopSize <= 0)
+  if (numSamples <= 0 || request.hopSize <= 0 || request.sampleRate <= 0)
     return marks;
 
   const auto &x = request.source;
 
   auto isVoicedSample = [&](int sample) {
-    return voicedAtFrame(request.sourceVoiced,
+    return voicedAtFrame(request,
                          frameForSliceSample(sample, request.sourceStartSample,
                                              request.hopSize));
   };
@@ -246,7 +254,8 @@ PsolaSynthesizer::render(const Request &request,
   const int numOutputFrames = request.numOutputFrames;
   const int hopSize = request.hopSize;
 
-  if (numOutputFrames <= 0 || hopSize <= 0 || request.source.empty())
+  if (numOutputFrames <= 0 || hopSize <= 0 || request.sampleRate <= 0 ||
+      request.source.empty() || isCancelled(cancelFlag))
     return {};
   if (static_cast<int>(request.sourceFrame.size()) < numOutputFrames ||
       static_cast<int>(request.pitchRatio.size()) < numOutputFrames)
@@ -255,6 +264,23 @@ PsolaSynthesizer::render(const Request &request,
   const int numOutSamples = numOutputFrames * hopSize;
   const int numSourceSamples = static_cast<int>(request.source.size());
   const auto &x = request.source;
+
+  // Arithmetic overlap-add is not a bit-exact copy, even at unity. An
+  // entire slice can bypass only if the time map also advances by exactly
+  // one frame per frame and its integral sample range is present.
+  const double firstFrame = request.sourceFrame.front();
+  const double offset = firstFrame * hopSize - request.sourceStartSample;
+  if (offset >= 0.0 && offset == std::floor(offset) &&
+      offset <= static_cast<double>(numSourceSamples) - numOutSamples) {
+    bool copy = true;
+    for (int i = 0; i < numOutputFrames && copy; ++i)
+      copy = request.pitchRatio[static_cast<size_t>(i)] == 1.0f &&
+             request.sourceFrame[static_cast<size_t>(i)] == firstFrame + i;
+    if (copy) {
+      const auto begin = x.begin() + static_cast<int>(offset);
+      return std::vector<float>(begin, begin + numOutSamples);
+    }
+  }
 
   const auto marks = detectPitchMarks(request);
   if (isCancelled(cancelFlag))
@@ -319,7 +345,7 @@ PsolaSynthesizer::render(const Request &request,
     const double source = sourcePositionAt(outputSample);
     const double sourceFrameHere =
         frameForSliceSample(source, request.sourceStartSample, hopSize);
-    if (!voicedAtFrame(request.sourceVoiced, sourceFrameHere))
+    if (!voicedAtFrame(request, sourceFrameHere))
       return 0.0;
     const int index = nearestMark(source);
     if (index < 0)
@@ -358,7 +384,7 @@ PsolaSynthesizer::render(const Request &request,
     const double sourcePosition = sourcePositionAt(outputPosition);
     const double frame = frameForSliceSample(sourcePosition,
                                              request.sourceStartSample, hopSize);
-    bool voiced = voicedAtFrame(request.sourceVoiced, frame) && !marks.empty();
+    bool voiced = voicedAtFrame(request, frame) && !marks.empty();
 
     int grainCentre = 0;
     int grainHalf = 0;
@@ -545,8 +571,7 @@ PsolaSynthesizer::render(const Request &request,
   for (int sample = 0; sample < numOutSamples; ++sample) {
     const size_t index = static_cast<size_t>(sample + pad);
     const float weight = envelope[index];
-    if (weight > kMinEnvelope)
-      output[static_cast<size_t>(sample)] = padded[index] / weight;
+    output[static_cast<size_t>(sample)] = padded[index] / std::max(weight, kMinEnvelope);
   }
 
   // Match the source's local loudness.
@@ -593,7 +618,8 @@ public:
   }
 
 private:
-  RenderWorker() { thread = std::thread([this]() { run(); }); }
+  RenderWorker() : limiter(BackgroundWorkLimiter::system()),
+                   thread([this] { run(); }) {}
 
   ~RenderWorker() {
     {
@@ -618,8 +644,13 @@ private:
       }
 
       std::vector<float> result;
-      if (!isCancelled(task.cancelFlag))
-        result = PsolaSynthesizer::render(task.request, task.cancelFlag);
+      {
+        const BackgroundWorkLimiter::Slot slot(limiter, [&] {
+          return shuttingDown.load() || isCancelled(task.cancelFlag);
+        });
+        if (slot)
+          result = PsolaSynthesizer::render(task.request, task.cancelFlag);
+      }
 
       if (task.callback)
         task.callback(std::move(result));
@@ -629,7 +660,8 @@ private:
   std::mutex mutex;
   std::condition_variable condition;
   std::deque<AsyncTask> queue;
-  bool shuttingDown = false;
+  std::atomic<bool> shuttingDown{false};
+  BackgroundWorkLimiter &limiter;
   std::thread thread;
 };
 

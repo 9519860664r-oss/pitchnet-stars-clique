@@ -1,7 +1,12 @@
 #include "IncrementalSynthesizer.h"
 #include "FormantShifter.h"
+#include "LocalPitchMask.h"
 #include "OriginalWaveformRestore.h"
+#include "RenderTransaction.h"
+#include "PitchDrawSplices.h"
 #include "../../Utils/NoteGainCurve.h"
+#include "../../Utils/AnalysisChannel.h"
+#include "../../Utils/StereoRender.h"
 #include "../../Utils/AppLogger.h"
 #include "../../Utils/Constants.h"
 #include "../../Utils/Localization.h"
@@ -32,7 +37,7 @@ struct PreservedTimingSpan {
 
 struct AudioMovePatch {
   int destinationStartSample = 0;
-  std::vector<float> samples;
+  juce::AudioBuffer<float> samples;
   int clearStartSample = -1;
   int clearEndSample = -1;
   bool releaseBeforeClear = false;
@@ -116,12 +121,14 @@ std::vector<float> interpolateMelFrame(
   const int left = static_cast<int>(std::floor(sourceFrame));
   const int right = std::min(left + 1, static_cast<int>(mel.size()) - 1);
   const float amount = static_cast<float>(sourceFrame - left);
-  const size_t bins = std::min(mel[static_cast<size_t>(left)].size(),
-                               mel[static_cast<size_t>(right)].size());
+  const auto &before = mel[static_cast<size_t>(left)];
+  const auto &after = mel[static_cast<size_t>(right)];
+  const auto bins = before.empty() || after.empty() ?
+      std::max(before.size(), after.size()) : std::min(before.size(), after.size());
   std::vector<float> frame(bins, 0.0f);
   for (size_t bin = 0; bin < bins; ++bin)
-    frame[bin] = mel[static_cast<size_t>(left)][bin] * (1.0f - amount) +
-                 mel[static_cast<size_t>(right)][bin] * amount;
+    frame[bin] = (before.empty() ? 0.0f : before[bin]) * (1.0f - amount) +
+                 (after.empty() ? 0.0f : after[bin]) * amount;
   return frame;
 }
 
@@ -261,12 +268,22 @@ float interpolateF0(const std::vector<float> &f0, double frame) {
   return leftValue * (1.0f - amount) + rightValue * amount;
 }
 
+// Legacy files can lack original dense pitch. Their cleaned curve still
+// provides a stable baseline for subsequent edits, unlike the mutable f0.
+// This fallback is for synthesis only, never for proving a frame neutral.
+const std::vector<float> &synthesisSourceF0(const AudioData &audio) {
+  if (!audio.denseF0.empty() && audio.denseF0.size() >= audio.f0.size())
+    return audio.denseF0;
+  if (!audio.cleanedF0.empty() && audio.cleanedF0.size() >= audio.f0.size())
+    return audio.cleanedF0;
+  return audio.f0;
+}
+
 void applyPreservedTimingToF0(const Project &project, int rangeStart,
                               int rangeEnd,
                               std::vector<float> &adjustedF0Range) {
   const auto &audioData = project.getAudioData();
-  const auto &sourceF0 =
-      audioData.denseF0.empty() ? audioData.f0 : audioData.denseF0;
+  const auto &sourceF0 = synthesisSourceF0(audioData);
   if (sourceF0.empty() || adjustedF0Range.empty())
     return;
 
@@ -569,11 +586,27 @@ selectConnectedEditedNotes(const Project &project, bool hasDirtyNoteAnchors,
 
 IncrementalSynthesizer::IncrementalSynthesizer() = default;
 
-IncrementalSynthesizer::~IncrementalSynthesizer() { cancel(); }
+IncrementalSynthesizer::~IncrementalSynthesizer() {
+  {
+    const std::lock_guard<std::mutex> lock(lifetime->mutex);
+    lifetime->alive = false;
+  }
+  waitForProjectRelease();
+}
+
+void IncrementalSynthesizer::waitForProjectRelease() {
+  const std::lock_guard<std::mutex> lock(lifetime->mutex);
+  cancel();
+  ++jobId;
+  if (applyThread.joinable())
+    applyThread.join();
+  isBusy = false;
+}
 
 void IncrementalSynthesizer::cancel() {
-  if (cancelFlag)
-    cancelFlag->store(true);
+  const std::lock_guard<std::mutex> publication(lifetime->publicationGate);
+  if (auto flag = std::atomic_load(&cancelFlag))
+    flag->store(true);
 }
 
 // ---------------------------------------------------------------------------
@@ -798,8 +831,7 @@ std::vector<float> IncrementalSynthesizer::buildPitchRatioCurve(
     return ratio;
 
   const auto &audioData = project->getAudioData();
-  const auto &sourceF0 =
-      audioData.denseF0.empty() ? audioData.f0 : audioData.denseF0;
+  const auto &sourceF0 = synthesisSourceF0(audioData);
 
   const int numFrames = endFrame - startFrame;
   ratio.assign(static_cast<size_t>(numFrames), 1.0f);
@@ -825,7 +857,8 @@ std::vector<float> IncrementalSynthesizer::buildPitchRatioCurve(
 }
 
 void IncrementalSynthesizer::synthesizeRegion(ProgressCallback onProgress,
-                                              CompleteCallback onComplete) {
+                                              CompleteCallback onComplete,
+                                              std::shared_ptr<PitchDrawSplices> splices) {
   // PSOLA transforms the original waveform, so it needs neither the model nor
   // a loaded one, and it does not want the mel.
   const bool usePsola = synthesisEngine == SynthesisEngineType::Psola;
@@ -881,6 +914,15 @@ void IncrementalSynthesizer::synthesizeRegion(ProgressCallback onProgress,
   }
   auto editedClusters = selectConnectedEditedNotes(
       *project, hasDirtyNoteAnchors, f0DirtyStart, f0DirtyEnd);
+  // Keep ownership and wet support separate. Returning a note to neutral owns
+  // its old footprint (to erase it), but it must not introduce a wet splice at
+  // the beginning/end of a neighbouring, still-tuned note. Two touching tuned
+  // notes share one outer splice regardless of the order they were edited.
+  auto wetCommitRanges = commitFrameRanges;
+  const bool canonicalNoteSplices = !splices && hasDirtyNoteAnchors &&
+      std::abs(project->getFormantShift()) <= 0.001f &&
+      std::none_of(project->getNotes().begin(), project->getNotes().end(),
+                   [](const Note& n) { return !n.isRest() && hasTimingEdit(n); });
   if (editedClusters.startFrame >= 0)
     dirtyStart = std::min(dirtyStart, editedClusters.startFrame);
   if (editedClusters.endFrame >= 0)
@@ -897,6 +939,26 @@ void IncrementalSynthesizer::synthesizeRegion(ProgressCallback onProgress,
     if (onComplete)
       onComplete(false);
     return;
+  }
+
+  if (canonicalNoteSplices) {
+    // PSOLA integrates phase over a voiced run. Erasing an earlier edit can
+    // therefore change a later, already-tuned note even across a dry gap.
+    // Reuse the context we already render; publish only the edited islands,
+    // not the bounding range or the intervening unedited notes.
+    std::vector<RenderTransaction::Range> owned, wet;
+    for (const auto& r : commitFrameRanges) owned.push_back({r.start,r.end});
+    for (const auto& n : project->getNotes()) {
+      if (n.isRest() || n.isNeutralForOriginalWaveform() ||
+          n.getStartFrame() < startFrame || n.getEndFrame() > endFrame ||
+          n.getStartFrame() >= n.getEndFrame()) continue;
+      owned.push_back({n.getStartFrame(),n.getEndFrame()});
+      wet.push_back(owned.back());
+    }
+    const auto length=static_cast<int>(audioData.melSpectrogram.size());
+    commitFrameRanges.clear(); wetCommitRanges.clear();
+    for (auto r : RenderTransaction::merge(std::move(owned),length)) commitFrameRanges.push_back({r.first,r.last});
+    for (auto r : RenderTransaction::merge(std::move(wet),length)) wetCommitRanges.push_back({r.first,r.last});
   }
 
   // Generate blend mask before async call (voicedMask is stable here).
@@ -981,6 +1043,7 @@ void IncrementalSynthesizer::synthesizeRegion(ProgressCallback onProgress,
   }
 
   std::vector<float> blendMask = generateBlendMask(startFrame, endFrame, hopSize);
+  std::vector<bool> retimed(usePsola ? 0 : endFrame - startFrame, false);
 
   // Timing edits cannot be mixed with pristine samples at their destination
   // positions: even an originally unvoiced/consonant frame has moved. Keep
@@ -998,6 +1061,9 @@ void IncrementalSynthesizer::synthesizeRegion(ProgressCallback onProgress,
     }
     const int first = std::max(startFrame, timingStart);
     const int last = std::min(endFrame, timingEnd);
+    if (!usePsola && first < last)
+      std::fill(retimed.begin() + (first - startFrame),
+                retimed.begin() + (last - startFrame), true);
     const int firstSample = (first - startFrame) * hopSize;
     const int lastSample = (last - startFrame) * hopSize;
     for (int sample = std::max(0, firstSample);
@@ -1006,27 +1072,34 @@ void IncrementalSynthesizer::synthesizeRegion(ProgressCallback onProgress,
       blendMask[static_cast<size_t>(sample)] = 1.0f;
   }
 
-  // Early exit: if blend mask is all-zero, nothing to synthesize
+  // An all-dry mask skips synthesis, but still has to erase an earlier wet result.
   bool hasVoiced = std::any_of(blendMask.begin(), blendMask.end(),
                                [](float v) { return v > 0.0f; });
-  if (!hasVoiced) {
-    project->clearAllDirty();
-    if (onComplete)
-      onComplete(true);
-    return;
-  }
-
   // Copy original waveform segment for blending
-  const auto &origWaveform = audioData.originalWaveform.getNumSamples() > 0
-                                 ? audioData.originalWaveform
-                                 : audioData.waveform;
+  // Legacy/captured projects may not have made their pristine copy yet.
+  // Freeze it once, not anew from the already processed output on each job.
+  if (audioData.originalWaveform.getNumSamples() == 0)
+    audioData.originalWaveform.makeCopyOf(audioData.waveform);
+  const auto &origWaveform = audioData.originalWaveform;
   int startSample = startFrame * hopSize;
   int numSynthSamples = (endFrame - startFrame) * hopSize;
-  int totalOrigSamples = origWaveform.getNumSamples();
+  const int totalOrigSamples = origWaveform.getNumSamples();
+  if (origWaveform.getNumChannels() == 0) {
+    if (onComplete)
+      onComplete(false);
+    return;
+  }
+  const int measuredStart = std::clamp(startSample, 0, totalOrigSamples);
+  const int measuredLength = std::min(totalOrigSamples - measuredStart, numSynthSamples);
+  int referenceChannel = selectAnalysisChannel(origWaveform, measuredStart, measuredLength);
+  if (origWaveform.getNumChannels() > 1 &&
+      (measuredLength == 0 || origWaveform.getMagnitude(referenceChannel, measuredStart,
+                                                       measuredLength) == 0.0f))
+    referenceChannel = selectAnalysisChannel(origWaveform);
 
   std::vector<float> originalSegment(numSynthSamples, 0.0f);
   {
-    const float *origPtr = origWaveform.getReadPointer(0);
+    const float *origPtr = origWaveform.getReadPointer(referenceChannel);
     int copyLen = std::min(numSynthSamples,
                            std::max(0, totalOrigSamples - startSample));
     if (copyLen > 0 && startSample >= 0)
@@ -1039,7 +1112,6 @@ void IncrementalSynthesizer::synthesizeRegion(ProgressCallback onProgress,
   // repeated edits and undo do not accumulate synthesis or splice artifacts.
   std::vector<AudioMovePatch> audioMovePatches;
   if (origWaveform.getNumChannels() > 0) {
-    const float *origPtr = origWaveform.getReadPointer(0);
     std::vector<CommitFrameRange> clearFrameRanges;
     auto addClearFrameRange = [&](int start, int end) {
       start = std::clamp(start, 0, audioData.getNumFrames());
@@ -1130,8 +1202,9 @@ void IncrementalSynthesizer::synthesizeRegion(ProgressCallback onProgress,
 
         AudioMovePatch patch;
         patch.destinationStartSample = destinationStartSample;
-        patch.samples.assign(origPtr + sourceStartSample,
-                             origPtr + sourceEndSample);
+        patch.samples.setSize(origWaveform.getNumChannels(), sampleCount);
+        for (int channel = 0; channel < patch.samples.getNumChannels(); ++channel)
+          patch.samples.copyFrom(channel, 0, origWaveform, channel, sourceStartSample, sampleCount);
         audioMovePatches.push_back(std::move(patch));
       }
     }
@@ -1266,22 +1339,63 @@ void IncrementalSynthesizer::synthesizeRegion(ProgressCallback onProgress,
          frame < std::min(endFrame, note.getEndFrame()); ++frame)
       formantShifts[frame - startFrame] += note.getFormantShift();
   }
-  const auto formantF0 = adjustedF0Range;
+  auto formantF0 = adjustedF0Range;
   const int formantSampleRate = audioData.sampleRate;
   const bool hasGlobalFormant = std::abs(project->getFormantShift()) > 0.001f;
+  std::vector<bool> neutralFrames;
+  if (!usePsola && audioData.originalWaveform.getNumSamples() > 0)
+    neutralFrames = localPitchMask::neutralFrames(
+        audioData.denseF0, startFrame, adjustedF0Range, formantShifts, retimed);
 
   // Mel is the neural vocoder's input and is not cheap to copy, so the PSOLA
   // path skips building it entirely.
   std::vector<std::vector<float>> melRange;
-  if (!usePsola) {
+  std::vector<juce::Range<int>> vocoderFrameRanges;
+  const bool restoreOriginal = !hasVoiced || (canonicalNoteSplices && wetCommitRanges.empty())
+      || (!neutralFrames.empty() && audioMovePatches.empty() &&
+          std::all_of(neutralFrames.begin(),neutralFrames.end(),[](bool n){return n;}));
+  if (!usePsola && !restoreOriginal) {
     melRange.assign(audioData.melSpectrogram.begin() + startFrame,
                     audioData.melSpectrogram.begin() + endFrame);
     applyNoteTimingToMel(*project, startFrame, endFrame, melRange);
+    for (auto &frame : melRange)
+      if (frame.empty())
+        frame.resize(NUM_MELS, 0.0f);
 
     if (melRange.empty()) {
       if (onComplete)
         onComplete(false);
       return;
+    }
+
+    // Pitch-only edits commit separate spans. Keep the same voiced context
+    // around each commit and skip only long gaps between those padded spans.
+    if (hasDirtyNoteAnchors && commitFrameRanges.size() > 1 &&
+        audioMovePatches.empty() &&
+        std::none_of(formantShifts.begin(), formantShifts.end(),
+                     [](float shift) { return std::abs(shift) > 0.001f; }) &&
+        std::none_of(project->getNotes().begin(), project->getNotes().end(),
+                     [](const Note &note) {
+                       return !note.isRest() && hasTimingEdit(note);
+                     })) {
+      constexpr int minSkippedGapFrames = 48;
+      for (const auto &commit : commitFrameRanges) {
+        const auto [contextStart, contextEnd] =
+            computeSynthesisRange(commit.start, commit.end);
+        const auto first = std::max(startFrame, contextStart) - startFrame;
+        const auto last = std::min(endFrame, contextEnd) - startFrame;
+        if (last <= first)
+          continue;
+        if (!vocoderFrameRanges.empty() &&
+            first - vocoderFrameRanges.back().getEnd() <= minSkippedGapFrames) {
+          auto &previous = vocoderFrameRanges.back();
+          previous = previous.withEnd(std::max(previous.getEnd(), last));
+        } else {
+          vocoderFrameRanges.emplace_back(first, last);
+        }
+      }
+      if (vocoderFrameRanges.size() < 2)
+        vocoderFrameRanges.clear();
     }
   }
 
@@ -1289,7 +1403,7 @@ void IncrementalSynthesizer::synthesizeRegion(ProgressCallback onProgress,
   // original audio, and how far its pitch has to move once it gets there.
   // Built here on the message thread while the project is stable.
   DspSynthesisRequest dspRequest;
-  if (usePsola) {
+  if (usePsola && !restoreOriginal) {
     const auto sourceFrameMap = buildSourceFrameMap(startFrame, endFrame);
     auto pitchRatio =
         buildPitchRatioCurve(startFrame, endFrame, sourceFrameMap, adjustedF0Range);
@@ -1326,7 +1440,7 @@ void IncrementalSynthesizer::synthesizeRegion(ProgressCallback onProgress,
       return;
     }
 
-    const float *sourcePtr = origWaveform.getReadPointer(0);
+    const float *sourcePtr = origWaveform.getReadPointer(referenceChannel);
     dspRequest.source.assign(sourcePtr + sourceStart, sourcePtr + sourceEnd);
     dspRequest.sourceStartSample = sourceStart;
     dspRequest.sourceFrame = sourceFrameMap;
@@ -1339,93 +1453,148 @@ void IncrementalSynthesizer::synthesizeRegion(ProgressCallback onProgress,
     // itself rather than only the ratio, and the voiced mask to know where a
     // period is meaningful at all. Absolute frame indexing, so a retimed note
     // reading outside the range still resolves.
-    dspRequest.sourceF0 =
-        audioData.denseF0.empty() ? audioData.f0 : audioData.denseF0;
-    dspRequest.sourceVoiced.resize(audioData.voicedMask.size());
-    for (size_t frame = 0; frame < audioData.voicedMask.size(); ++frame)
-      dspRequest.sourceVoiced[frame] =
-          audioData.voicedMask[frame] ? uint8_t{1} : uint8_t{0};
+    dspRequest.sourceF0 = synthesisSourceF0(audioData);
+    if (!audioData.voicedMask.empty()) {
+      dspRequest.sourceVoiced.assign(audioData.voicedMask.begin(), audioData.voicedMask.end());
+    } else if (!audioData.rawF0.empty()) {
+      // denseF0 and the composed f0 may bridge a breath. Only the raw
+      // detector observations retain voicing when the explicit mask is absent.
+      dspRequest.sourceVoiced.reserve(audioData.rawF0.size());
+      for (const float hz : audioData.rawF0)
+        dspRequest.sourceVoiced.push_back(std::isfinite(hz) && hz > 0.0f ? 1 : 0);
+    }
   }
 
   if (onProgress)
     onProgress(TR("progress.synthesizing"));
 
   // Cancel previous job
-  if (cancelFlag)
-    cancelFlag->store(true);
-  cancelFlag = std::make_shared<std::atomic<bool>>(false);
+  cancel();
+  auto capturedCancelFlag = std::make_shared<std::atomic<bool>>(false);
+  std::atomic_store(&cancelFlag, capturedCancelFlag);
   uint64_t currentJobId = ++jobId;
   isBusy = true;
 
   int capturedStartFrame = startFrame;
   int capturedEndFrame = endFrame;
-  const size_t capturedNoteCount = project->getNotes().size();
-  auto capturedCancelFlag = cancelFlag;
+  const auto notesSnapshot = std::make_shared<const std::vector<Note>>(project->getNotes());
+  const int outLength = audioData.waveform.getNumSamples();
+  const int outChannels = audioData.waveform.getNumChannels();
+  if (outChannels == 0 || startSample >= outLength) {
+    isBusy = false;
+    if (onComplete) onComplete(false);
+    return;
+  }
+  std::vector<RenderTransaction::Range> windows{
+      {startSample, startSample + numSynthSamples}};
+  for (const auto& p : audioMovePatches) {
+    if (p.clearEndSample > p.clearStartSample && p.clearStartSample >= 0)
+      windows.push_back({p.clearStartSample - kTimingClearFadeSamples,
+                         p.clearEndSample + kTimingClearFadeSamples});
+    if (p.samples.getNumSamples() > 0)
+      windows.push_back({p.destinationStartSample,
+                         p.destinationStartSample + p.samples.getNumSamples()});
+  }
+  auto stage = std::make_shared<RenderTransaction::Stage>(
+      std::move(windows), outLength, outChannels, [&](int ch, int a, int b, float* dest) {
+        b = std::min(b, totalOrigSamples);
+        if (a < b) std::copy_n(origWaveform.getReadPointer(
+            std::min(ch, origWaveform.getNumChannels()-1), a), b-a, dest);
+      });
   auto capturedProject = project;
 
 
   // Everything past the render is engine-agnostic: both paths hand back the
   // same span of samples and share this callback verbatim.
+  auto finishOnMessageThread =
+      [this, life = lifetime, currentJobId, capturedProject, capturedCancelFlag,
+       onComplete](bool success, std::function<bool()> publish = {}) {
+        juce::MessageManager::callAsync(
+            [this, life, currentJobId, capturedProject, capturedCancelFlag,
+             onComplete, success, publish = std::move(publish)]() mutable {
+              {
+                const std::lock_guard<std::mutex> lock(life->mutex);
+                if (!life->alive || currentJobId != jobId.load())
+                  return;
+                // cancel() and publication have one linearization point. Workers
+                // never hold this gate, including while shutdown joins them.
+                const std::lock_guard<std::mutex> publication(life->publicationGate);
+                success = success && !capturedCancelFlag->load();
+                if (success && publish) success = publish();
+                if (success)
+                  capturedProject->clearAllDirty();
+                isBusy = false;
+              }
+              if (onComplete)
+                onComplete(success);
+            });
+      };
+  if (splices && (splices->owner != project || !hasVoiced || !audioMovePatches.empty()))
+    splices.reset();
+  if (splices) {
+    constexpr int reach = 512+128;
+    for (const auto& r : commitFrameRanges) {
+      splices->remember(audioData.waveform,r.start*hopSize,reach);
+      splices->remember(audioData.waveform,r.end*hopSize,reach);
+    }
+    for (const auto& note : *notesSnapshot) if (note.isDirty() && !note.isRest()) {
+      splices->remember(audioData.waveform,note.getStartFrame()*hopSize,reach);
+      splices->remember(audioData.waveform,note.getEndFrame()*hopSize,reach);
+    }
+    // New previews may add edges while this worker is finishing. Keep its view immutable.
+    splices = std::make_shared<PitchDrawSplices>(*splices);
+  }
   auto onRendered =
-      [this, capturedCancelFlag, capturedProject, capturedStartFrame,
-       capturedEndFrame, hopSize, currentJobId, onComplete,
-       formantShifts, formantF0, formantSampleRate, hasGlobalFormant,
+      [this, life = lifetime, capturedCancelFlag, capturedProject, capturedStartFrame,
+       capturedEndFrame, hopSize, currentJobId,
+       formantShifts = std::move(formantShifts),
+       formantF0 = std::move(formantF0), formantSampleRate,
+       hasGlobalFormant, finishOnMessageThread, referenceChannel, splices,
        hasDirtyNoteAnchors, f0DirtyStart, f0DirtyEnd,
-       capturedNoteCount, commitFrameRanges = std::move(commitFrameRanges),
+       notesSnapshot, stage, checkpoint=lifetime->beforePublish, totalOrigSamples, commitFrameRanges = std::move(commitFrameRanges),
+       canonicalNoteSplices, wetCommitRanges=std::move(wetCommitRanges), neutralFrames = std::move(neutralFrames),
        blendMask = std::move(blendMask),
        originalSegment = std::move(originalSegment),
        audioMovePatches = std::move(audioMovePatches)](
-          std::vector<float> synthesizedAudio) {
-        if (currentJobId != jobId.load())
+          std::vector<float> synthesizedAudio) mutable {
+        const std::lock_guard<std::mutex> lock(life->mutex);
+        if (!life->alive || currentJobId != jobId.load())
           return;
-        if (capturedCancelFlag->load()) {
-          isBusy = false;
-          if (onComplete)
-            onComplete(false);
-          return;
-        }
-        if (synthesizedAudio.empty()) {
-          isBusy = false;
-          if (onComplete)
-            onComplete(false);
+        if (capturedCancelFlag->load() || synthesizedAudio.empty()) {
+          finishOnMessageThread(false);
           return;
         }
 
-        std::thread([this, capturedCancelFlag, capturedProject,
+        if (applyThread.joinable())
+          applyThread.join();
+        applyThread = std::thread([this, capturedCancelFlag, capturedProject,
                      capturedStartFrame, capturedEndFrame, hopSize,
-                     currentJobId, onComplete, hasDirtyNoteAnchors,
-                     f0DirtyStart, f0DirtyEnd, capturedNoteCount,
-                     commitFrameRanges, blendMask, originalSegment,
-                     audioMovePatches, formantShifts, formantF0, formantSampleRate, hasGlobalFormant,
+                     currentJobId, finishOnMessageThread, referenceChannel, splices, hasDirtyNoteAnchors,
+                     f0DirtyStart, f0DirtyEnd, notesSnapshot, stage, checkpoint=std::move(checkpoint), totalOrigSamples,
+                     commitFrameRanges = std::move(commitFrameRanges),
+                     canonicalNoteSplices, wetCommitRanges=std::move(wetCommitRanges), neutralFrames = std::move(neutralFrames),
+                     blendMask = std::move(blendMask),
+                     originalSegment = std::move(originalSegment),
+                     audioMovePatches = std::move(audioMovePatches),
+                     formantShifts = std::move(formantShifts),
+                     formantF0 = std::move(formantF0),
+                     formantSampleRate, hasGlobalFormant,
                      synthesizedAudio = std::move(synthesizedAudio)]() mutable {
           if (currentJobId != jobId.load())
             return;
           if (capturedCancelFlag->load()) {
-            isBusy = false;
-            if (onComplete)
-              juce::MessageManager::callAsync(
-                  [onComplete]() { onComplete(false); });
+            finishOnMessageThread(false);
             return;
           }
 
-          auto &audioData = capturedProject->getAudioData();
-          if (capturedProject->getNotes().size() != capturedNoteCount) {
-            isBusy = false;
-            if (onComplete)
-              juce::MessageManager::callAsync(
-                  [onComplete]() { onComplete(false); });
-            return;
-          }
-          int totalSamples = audioData.waveform.getNumSamples();
+          try {
+          const int totalSamples = stage->numSamples();
           int startSample = capturedStartFrame * hopSize;
           int expectedSamples =
               (capturedEndFrame - capturedStartFrame) * hopSize;
 
           if (expectedSamples <= 0) {
-            isBusy = false;
-            if (onComplete)
-              juce::MessageManager::callAsync(
-                  [onComplete]() { onComplete(false); });
+            finishOnMessageThread(false);
             return;
           }
 
@@ -1472,23 +1641,24 @@ void IncrementalSynthesizer::synthesizeRegion(ProgressCallback onProgress,
 
           if (!formant::process(synthesizedAudio, formantShifts, formantF0,
                                 hopSize, formantSampleRate, capturedCancelFlag.get())) {
-            if (currentJobId == jobId.load()) {
-              isBusy = false;
-              if (onComplete)
-                juce::MessageManager::callAsync([onComplete]() { onComplete(false); });
-            }
+            finishOnMessageThread(false);
             return;
           }
 
           int samplesToWrite =
               std::min(expectedSamples, totalSamples - startSample);
           if (samplesToWrite <= 0) {
-            isBusy = false;
-            if (onComplete)
-              juce::MessageManager::callAsync(
-                  [onComplete]() { onComplete(false); });
+            finishOnMessageThread(false);
             return;
           }
+
+          // Use the rendered waveform to place each transition. Even an
+          // entirely dry edit must still replace a previous correction.
+          localPitchMask::apply(blendMask, neutralFrames, hopSize,
+              [&](int center, int radius, int half) {
+                return findBestCommitSpliceCenter(originalSegment.data(),
+                    synthesizedAudio, center, radius, half);
+              });
 
           // Build blended target from model/original.
           std::vector<float> targetSegment(samplesToWrite, 0.0f);
@@ -1503,13 +1673,13 @@ void IncrementalSynthesizer::synthesizeRegion(ProgressCallback onProgress,
 
           // Use the same gain envelope as direct amplitude edits.
           std::vector<NoteGainCurve::Region> gainRegions;
-          for (const auto& note : capturedProject->getNotes())
+          for (const auto& note : *notesSnapshot)
             if (!note.isRest())
               gainRegions.push_back({note.getStartFrame() * hopSize,
                                      note.getEndFrame() * hopSize, note.getVolumeDb()});
           const auto sampleGain = NoteGainCurve::build(
               gainRegions, startSample, samplesToWrite,
-              audioData.waveform.getNumSamples(), hopSize);
+              totalSamples, hopSize);
 
           for (int i = 0; i < samplesToWrite; ++i) {
             targetSegment[static_cast<size_t>(i)] *=
@@ -1518,7 +1688,7 @@ void IncrementalSynthesizer::synthesizeRegion(ProgressCallback onProgress,
 
           // Sibilant Balance: below zero the note's sibilants
           // get quieter, above zero its pitched part does.
-          for (const auto &note : capturedProject->getNotes()) {
+          for (const auto &note : *notesSnapshot) {
             if (note.isRest() || std::abs(note.getSibilantBalance()) < 0.0005f)
               continue;
             const auto bounds = NoteTimeMap::sibilantBounds(note);
@@ -1549,11 +1719,11 @@ void IncrementalSynthesizer::synthesizeRegion(ProgressCallback onProgress,
             int endSample;
           };
           std::vector<ResetSpan> resetSpans;
-          if (!hasGlobalFormant) {
+          if (!hasGlobalFormant && !canonicalNoteSplices) {
             // Notes are not guaranteed to be in frame order, so collect and
             // sort before looking for contiguity.
             std::vector<std::pair<int, int>> neutralFrameRanges;
-            for (const auto &note : capturedProject->getNotes()) {
+            for (const auto &note : *notesSnapshot) {
               if (note.isRest() || !note.isDirty() ||
                   !note.isNeutralForOriginalWaveform())
                 continue;
@@ -1665,13 +1835,25 @@ void IncrementalSynthesizer::synthesizeRegion(ProgressCallback onProgress,
           constexpr int kSpliceSearchRadiusSamples = 128;
           std::vector<float> commitMask(static_cast<size_t>(samplesToWrite),
                                         0.0f);
-          const float *existingSamples =
-              audioData.waveform.getReadPointer(0, startSample);
+          const int outputReference = std::min(referenceChannel, stage->numChannels() - 1);
+          const float *existingSamples = originalSegment.data();
+          const auto restoreEdges = [&](float* data, int channel) {
+            for (const auto& range : commitFrameRanges) {
+              splices->restore(data, channel, startSample, samplesToWrite, range.start * hopSize);
+              splices->restore(data, channel, startSample, samplesToWrite, range.end * hopSize);
+            }
+          };
+          if (splices) {
+            // Scoring reads only within radius of a commit edge. The
+            // synthesized scratch buffer is no longer needed after blending.
+            restoreEdges(synthesizedAudio.data(), outputReference);
+            existingSamples = synthesizedAudio.data();
+          }
           auto smoothstep = [](float t) {
             t = std::clamp(t, 0.0f, 1.0f);
             return t * t * (3.0f - 2.0f * t);
           };
-          for (const auto &range : commitFrameRanges) {
+          for (const auto &range : wetCommitRanges) {
             const int bodyStart =
                 (range.start - capturedStartFrame) * hopSize;
             const int bodyEnd = (range.end - capturedStartFrame) * hopSize;
@@ -1729,17 +1911,34 @@ void IncrementalSynthesizer::synthesizeRegion(ProgressCallback onProgress,
             }
           }
 
-          for (int channel = 0; channel < audioData.waveform.getNumChannels();
-               ++channel) {
-            auto *destination =
-                audioData.waveform.getWritePointer(channel, startSample);
-            for (int sample = 0; sample < samplesToWrite; ++sample) {
-              const float blend = commitMask[static_cast<size_t>(sample)];
-              if (blend <= 0.0f)
-                continue;
-              const float current = destination[sample];
-              const float rendered = targetSegment[static_cast<size_t>(sample)];
-              destination[sample] = current + blend * (rendered - current);
+          if (capturedCancelFlag->load()) {
+            finishOnMessageThread(false);
+            return;
+          }
+          const int originalCount = std::clamp(totalOrigSamples - startSample, 0, samplesToWrite);
+          // Own the full possible support, not only positive weights: a previous
+          // splice may have selected a different centre for the same boundary.
+          std::vector<RenderTransaction::Range> support;
+          for (const auto& r : commitFrameRanges) {
+            const int body = (r.end-r.start)*hopSize;
+            const int half = std::min(kCommitFadeHalfSamples, std::max(1,body/4));
+            const int reach = half + std::min(kSpliceSearchRadiusSamples, std::max(0,body/2-half));
+            support.push_back({(r.start-capturedStartFrame)*hopSize-reach,
+                               (r.end-capturedStartFrame)*hopSize+reach});
+          }
+          support = RenderTransaction::merge(std::move(support), samplesToWrite);
+          for (const auto r : support) stage->mark(startSample+r.first, startSample+r.last);
+          for (int channel = 0; channel < stage->numChannels(); ++channel) {
+            auto *destination = stage->wet(channel, startSample, startSample+samplesToWrite);
+            const float *source = stage->dry(channel, startSample, startSample+samplesToWrite);
+            if (splices) restoreEdges(destination, channel);
+            const float gain = channel == outputReference ? 1.0f
+                : StereoRender::projection(originalSegment.data(), source, originalCount);
+            for (const auto r : support) for (int sample=r.first; sample<r.last; ++sample) {
+              const auto i = static_cast<size_t>(sample);
+              const float rendered = channel == outputReference ? targetSegment[i]
+                  : StereoRender::replaceSharedSignal(source[i], originalSegment[i], targetSegment[i], gain);
+              destination[i] = RenderTransaction::splice(splices ? destination[i] : source[i],rendered,commitMask[i]);
             }
           }
 
@@ -1775,10 +1974,9 @@ void IncrementalSynthesizer::synthesizeRegion(ProgressCallback onProgress,
                                   kResetSpliceSearchRadiusSamples,
                           "exact restore must cover the reset splice");
 
-            const auto &original = audioData.originalWaveform;
-            const int originalSamples = original.getNumSamples();
+            const int originalSamples = totalOrigSamples;
             if (!hasGlobalFormant && !resetSpans.empty() && originalSamples > 0 &&
-                original.getNumChannels() > 0) {
+                stage->numChannels() > 0) {
               std::vector<OriginalWaveformRestore::Range> timingProtectedRanges;
               for (const auto &patch : audioMovePatches) {
                 // Timing clear fades extend 128 samples outside the gap.
@@ -1787,13 +1985,13 @@ void IncrementalSynthesizer::synthesizeRegion(ProgressCallback onProgress,
                   timingProtectedRanges.push_back({
                       patch.clearStartSample - kTimingClearFadeSamples,
                       patch.clearEndSample + kTimingClearFadeSamples});
-                if (!patch.samples.empty())
+                if (patch.samples.getNumSamples() != 0)
                   timingProtectedRanges.push_back({
                       patch.destinationStartSample,
                       patch.destinationStartSample +
-                          static_cast<int>(patch.samples.size())});
+                          patch.samples.getNumSamples()});
               }
-              const auto &allNotes = capturedProject->getNotes();
+              const auto &allNotes = *notesSnapshot;
 
               // True if audio of an edited note (current edit, or rendered
               // audio still in the composite) can reach [absStart, absEnd).
@@ -1844,16 +2042,14 @@ void IncrementalSynthesizer::synthesizeRegion(ProgressCallback onProgress,
                 if (copyEnd <= copyStart)
                   continue;
 
-                for (int channel = 0;
-                     channel < audioData.waveform.getNumChannels(); ++channel) {
-                  const int sourceChannel =
-                      std::min(channel, original.getNumChannels() - 1);
-                  OriginalWaveformRestore::copy(
-                      audioData.waveform.getWritePointer(channel),
-                      original.getReadPointer(sourceChannel),
-                      startSample + copyStart, startSample + copyEnd,
-                      timingProtectedRanges);
-                }
+                const int a = startSample + copyStart, b = startSample + copyEnd;
+                // Local pointers, local protected coordinates (no pointer before a block).
+                auto protectedLocal = timingProtectedRanges;
+                for (auto& r : protectedLocal) { r.start -= a; r.end -= a; }
+                stage->mark(a,b);
+                for (int c=0; c<stage->numChannels(); ++c)
+                  OriginalWaveformRestore::copy(stage->wet(c,a,b), stage->dry(c,a,b),
+                                                 0,b-a,protectedLocal);
               }
             }
           }
@@ -1867,9 +2063,8 @@ void IncrementalSynthesizer::synthesizeRegion(ProgressCallback onProgress,
 
           // Vacated timing gaps are fully silent. Their click prevention is
           // applied as a release/attack inside the adjacent regions below.
-          for (int channel = 0; channel < audioData.waveform.getNumChannels();
+          for (int channel = 0; channel < stage->numChannels();
                ++channel) {
-            auto *destination = audioData.waveform.getWritePointer(channel);
             for (const auto &patch : audioMovePatches) {
               if (patch.clearStartSample < 0 ||
                   patch.clearEndSample <= patch.clearStartSample)
@@ -1882,8 +2077,8 @@ void IncrementalSynthesizer::synthesizeRegion(ProgressCallback onProgress,
               const int clearCount = clearEnd - clearStart;
               if (clearCount <= 0)
                 continue;
-              std::fill(destination + clearStart, destination + clearEnd,
-                        0.0f);
+              if (channel == 0) stage->mark(clearStart,clearEnd);
+              std::fill_n(stage->wet(channel,clearStart,clearEnd),clearCount,0.0f);
             }
           }
 
@@ -1895,14 +2090,14 @@ void IncrementalSynthesizer::synthesizeRegion(ProgressCallback onProgress,
                 patch.destinationStartSample, 0, totalSamples);
             const int sourceOffset = copyStart - patch.destinationStartSample;
             const int copyCount = std::min(
-                static_cast<int>(patch.samples.size()) - sourceOffset,
+                patch.samples.getNumSamples() - sourceOffset,
                 totalSamples - copyStart);
             if (copyCount <= 0)
               continue;
 
-            std::vector<float> movedSamples(
-                patch.samples.begin() + sourceOffset,
-                patch.samples.begin() + sourceOffset + copyCount);
+            const int patchReference = std::min(referenceChannel, patch.samples.getNumChannels() - 1);
+            const float* reference = patch.samples.getReadPointer(patchReference, sourceOffset);
+            const std::vector<float> movedSamples(reference, reference + copyCount);
             const int fadeHalf =
                 std::min(kTimingPatchFadeHalfSamples,
                          std::max(1, copyCount / 4));
@@ -1912,7 +2107,7 @@ void IncrementalSynthesizer::synthesizeRegion(ProgressCallback onProgress,
             const int analysisHalf =
                 std::min(kTimingPatchAnalysisHalfSamples, fadeHalf);
             const float *existing =
-                audioData.waveform.getReadPointer(0, copyStart);
+                stage->wet(outputReference, copyStart, copyStart + copyCount);
             const int leftCenter = findBestSpliceCenter(
                 existing, movedSamples, fadeHalf, searchRadius, analysisHalf);
             const int rightCenter = findBestSpliceCenter(
@@ -1943,16 +2138,16 @@ void IncrementalSynthesizer::synthesizeRegion(ProgressCallback onProgress,
             }
 
             for (int channel = 0;
-                 channel < audioData.waveform.getNumChannels(); ++channel) {
-              auto *destination =
-                  audioData.waveform.getWritePointer(channel, copyStart);
+                 channel < stage->numChannels(); ++channel) {
+              if (channel == 0) stage->mark(copyStart,copyStart+copyCount);
+              auto* destination = stage->wet(channel,copyStart,copyStart+copyCount);
+              const auto* movedChannel = patch.samples.getReadPointer(
+                  std::min(channel, patch.samples.getNumChannels() - 1), sourceOffset);
               for (int sample = 0; sample < copyCount; ++sample) {
                 const float blend = patchMask[static_cast<size_t>(sample)];
                 if (blend <= 0.0f)
                   continue;
-                destination[sample] +=
-                    blend * (movedSamples[static_cast<size_t>(sample)] -
-                             destination[sample]);
+                destination[sample] = RenderTransaction::splice(destination[sample],movedChannel[sample],blend);
               }
             }
           }
@@ -1960,9 +2155,8 @@ void IncrementalSynthesizer::synthesizeRegion(ProgressCallback onProgress,
           // Shape audio on the occupied sides of each gap. Keeping these
           // envelopes outside the cleared samples guarantees that the gap
           // remains visually and audibly silent.
-          for (int channel = 0; channel < audioData.waveform.getNumChannels();
+          for (int channel = 0; channel < stage->numChannels();
                ++channel) {
-            auto *destination = audioData.waveform.getWritePointer(channel);
             for (const auto &patch : audioMovePatches) {
               if (patch.clearStartSample < 0 ||
                   patch.clearEndSample <= patch.clearStartSample)
@@ -1976,24 +2170,28 @@ void IncrementalSynthesizer::synthesizeRegion(ProgressCallback onProgress,
                 const int fadeCount =
                     std::min(kTimingClearFadeSamples, clearStart);
                 const int fadeStart = clearStart - fadeCount;
+                if (channel == 0) stage->mark(fadeStart,clearStart);
+                auto* destination = stage->wet(channel,fadeStart,clearStart);
                 const float denominator =
                     static_cast<float>(std::max(1, fadeCount - 1));
                 for (int sample = 0; sample < fadeCount; ++sample) {
                   const float gain = smoothstep(
                       static_cast<float>(fadeCount - 1 - sample) /
                       denominator);
-                  destination[fadeStart + sample] *= gain;
+                  destination[sample] *= gain;
                 }
               }
               if (patch.attackAfterClear && clearEnd < totalSamples) {
                 const int fadeCount = std::min(kTimingClearFadeSamples,
                                                totalSamples - clearEnd);
+                if (channel == 0) stage->mark(clearEnd,clearEnd+fadeCount);
+                auto* destination = stage->wet(channel,clearEnd,clearEnd+fadeCount);
                 const float denominator =
                     static_cast<float>(std::max(1, fadeCount - 1));
                 for (int sample = 0; sample < fadeCount; ++sample) {
                   const float gain = smoothstep(
                       static_cast<float>(sample) / denominator);
-                  destination[clearEnd + sample] *= gain;
+                  destination[sample] *= gain;
                 }
               }
             }
@@ -2019,8 +2217,9 @@ void IncrementalSynthesizer::synthesizeRegion(ProgressCallback onProgress,
             return !hasDirtyNoteAnchors && overlapsF0DirtyRange(note);
           };
 
-          auto &notes = capturedProject->getNotes();
-          for (auto &note : notes) {
+          std::vector<std::pair<size_t,bool>> noteUpdates;
+          for (size_t index = 0; index < notesSnapshot->size(); ++index) {
+            const auto& note = (*notesSnapshot)[index];
             if (note.isRest())
               continue;
 
@@ -2039,24 +2238,42 @@ void IncrementalSynthesizer::synthesizeRegion(ProgressCallback onProgress,
             const bool isNeutralReset =
                 !hasGlobalFormant && note.isDirty() && note.isNeutralForOriginalWaveform() &&
                 !isF0Anchor;
-            note.setRenderedEdit(!isNeutralReset);
-            note.setSynthDirty(false);
+            noteUpdates.emplace_back(index,!isNeutralReset);
           }
 
-          isBusy = false;
-          juce::MessageManager::callAsync(
-              [capturedProject, onComplete]() {
-                capturedProject->clearAllDirty();
-                if (onComplete) onComplete(true);
-              });
-        }).detach();
+          if (!stage->seal()) { finishOnMessageThread(false); return; }
+          if (checkpoint) checkpoint();
+          finishOnMessageThread(true, [capturedProject, stage, noteCount=notesSnapshot->size(),
+                                      updates=std::move(noteUpdates)] {
+            auto& output = capturedProject->getAudioData().waveform;
+            auto& notes = capturedProject->getNotes();
+            if (notes.size() != noteCount || output.getNumSamples() != stage->numSamples()
+                || output.getNumChannels() != stage->numChannels()) return false;
+            if (!stage->publish([&](int c,int a,int b,const float* src) {
+              output.copyFrom(c,a,src,b-a);
+            })) return false;
+            for (const auto& u : updates) {
+              notes[u.first].setRenderedEdit(u.second);
+              notes[u.first].setSynthDirty(false);
+            }
+            return true;
+          });
+          } catch (const RenderTransaction::InvalidWindow&) {
+            finishOnMessageThread(false);
+          }
+        });
       };
 
-  if (usePsola) {
+  if (restoreOriginal) {
+    // A reset must still commit the dry source, gain and edit history. The
+    // all-dry mask discards this scratch buffer without running the model.
+    onRendered(std::vector<float>(numSynthSamples, 0.0f));
+  } else if (usePsola) {
     psola.renderAsync(std::move(dspRequest), std::move(onRendered),
                       capturedCancelFlag);
   } else {
     vocoder->inferAsync(std::move(melRange), std::move(adjustedF0Range),
-                        std::move(onRendered));
+                        std::move(onRendered), capturedCancelFlag,
+                        std::move(vocoderFrameRanges));
   }
 }

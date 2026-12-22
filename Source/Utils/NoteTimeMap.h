@@ -169,6 +169,32 @@ inline float balanceGain(const Note &note, const SibilantBounds &b, double sampl
     return static_cast<float>(w * sibilantGain + (1.0 - w) * pitchedGain);
 }
 
+/** Store a contour drawn on the output timeline for toOutput(). When
+    lengths match, the renderer interprets it as source frames, so undo
+    any internal warp first. Longer/shorter edits already use output time. */
+inline std::vector<float> storedContour(const Note &note, std::vector<float> outputContour)
+{
+    const int frames = note.getDurationFrames();
+    if (frames <= 0 || note.getSrcDurationFrames() != frames ||
+        outputContour.size() != static_cast<size_t>(frames))
+        return outputContour;
+    const auto k = knots(note);
+    if (!isUneven(k))
+        return outputContour;
+    std::vector<float> source(outputContour.size());
+    for (int j = 0; j < frames; ++j)
+    {
+        const double out = outputAt(k, note.getSrcStartFrame() + j + 0.5) - 0.5 -
+                           note.getStartFrame();
+        const double pos = std::clamp(out, 0.0, static_cast<double>(frames - 1));
+        const auto left = static_cast<size_t>(std::floor(pos));
+        const auto right = std::min(left + 1, outputContour.size() - 1);
+        const auto t = static_cast<float>(pos - static_cast<double>(left));
+        source[static_cast<size_t>(j)] = outputContour[left] * (1.0f - t) + outputContour[right] * t;
+    }
+    return source;
+}
+
 /**
  * A per-frame curve recorded over the note's source frames, laid out over
  * its `outputFrames` output frames along the map. Curves of any other
