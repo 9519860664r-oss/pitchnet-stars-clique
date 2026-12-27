@@ -5,9 +5,11 @@
 #include "../Source/Utils/Constants.h"
 #include "../Source/Utils/AudioResampler.h"
 #include "TestAssert.h"
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <thread>
 
 namespace {
 void captureStorageIsAllocatedOnlyWhenArmed() {
@@ -288,21 +290,224 @@ void playbackPublishesReplacementRangesWithAudio() {
   processor.setProjectSnapshot(first);
   processor.waitForPendingUpdate();
 
-  juce::AudioBuffer<float> block(1, 64);
+  juce::AudioBuffer<float> block(1, 64), dry(1, 64);
+  block.clear();
   juce::AudioPlayHead::PositionInfo pos;
   pos.setTimeInSamples(256);
-  std::shared_ptr<const ReplaceRanges::List> ranges;
-  CHECK(processor.processBlock(block, block, &pos, &ranges));
-  CHECK(ranges != nullptr && *ranges == firstRanges);
+  {
+    RealtimePitchProcessor::PlaybackBlock read(processor);
+    CHECK(read.render(block, dry, pos, 100.0f, false));
+    CHECK(read.ranges() && *read.ranges() == firstRanges);
+  }
 
   auto second = std::make_shared<Project>(*first);
   const ReplaceRanges::List secondRanges{{0.1, 0.75}};
   second->setReplaceRanges(secondRanges);
   processor.setProjectSnapshot(second); // The waveform itself did not change.
   processor.waitForPendingUpdate();
-  CHECK(processor.processBlock(block, block, &pos, &ranges));
-  CHECK(ranges != nullptr && *ranges == secondRanges);
+  RealtimePitchProcessor::PlaybackBlock read(processor);
+  CHECK(read.render(block, dry, pos, 100.0f, false));
+  CHECK(read.ranges() && *read.ranges() == secondRanges);
   CHECK(std::abs(block.getSample(0, 0) - 0.25f) < 0.001f);
+}
+
+void playbackReclaimsOnlyCompletedFadesOnTheControlThread() {
+  RealtimePitchProcessor processor;
+  processor.prepareToPlay(44100.0, 512);
+  auto first = std::make_shared<Project>(makeConstantProject(0.0f));
+  auto second = std::make_shared<Project>(makeConstantProject(1.0f));
+  std::weak_ptr<Project> outgoing = first, current = second;
+  processor.setProjectSnapshot(std::move(first));
+  processor.setProjectSnapshot(std::move(second));
+  juce::AudioPlayHead::PositionInfo pos;
+  pos.setIsPlaying(true);
+  juce::AudioBuffer<float> block(1, 511);
+  block.clear();
+  pos.setTimeInSamples(44100); // Outside the edit. No fade samples consumed.
+  CHECK(!processor.processBlock(block, block, &pos));
+  processor.collectRetiredCaches();
+  CHECK(!outgoing.expired());
+  pos.setTimeInSamples(0);
+  CHECK(processor.processBlock(block, block, &pos));
+  CHECK(block.getSample(0, 0) == 0.0f && block.getSample(0, 256) == 0.5f);
+  processor.collectRetiredCaches();
+  CHECK(!outgoing.expired());
+  pos.setTimeInSamples(511);
+  block.setSize(1, 1);
+  std::thread audio([&] { CHECK(processor.processBlock(block, block, &pos)); });
+  audio.join();
+  CHECK(!outgoing.expired()); // Completing the fade doesn't delete on audio.
+  {
+    RealtimePitchProcessor::PlaybackBlock stillReading(processor);
+    processor.collectRetiredCaches();
+    CHECK(!outgoing.expired());
+  }
+  processor.collectRetiredCaches();
+  CHECK(outgoing.expired() && !current.expired());
+  expectPlayback(processor, 0, 1.0f);
+
+  // A delayed acknowledgement cannot consume the next revision's fade.
+  auto third = std::make_shared<Project>(makeConstantProject(-0.5f));
+  std::weak_ptr<Project> latestOutgoing = third;
+  processor.setProjectSnapshot(std::move(third));
+  processor.collectRetiredCaches();
+  CHECK(!current.expired());
+  pos.setTimeInSamples(0);
+  CHECK(processor.processBlock(block, block, &pos));
+  CHECK(block.getSample(0, 0) == 1.0f);
+  processor.setProjectSnapshot(std::make_shared<Project>(makeConstantProject(0.25f)));
+  processor.collectRetiredCaches();
+  CHECK(current.expired() && !latestOutgoing.expired());
+  block.setSize(1, 512);
+  CHECK(processor.processBlock(block, block, &pos));
+  CHECK(block.getSample(0, 0) == -0.5f && block.getSample(0, 256) == -0.125f);
+  processor.collectRetiredCaches();
+  CHECK(latestOutgoing.expired());
+  expectPlayback(processor, 0, 0.25f);
+}
+
+void playbackPinsAudioAndMaskThroughPublication() {
+  RealtimePitchProcessor processor;
+  processor.prepareToPlay(44100.0, 64);
+  auto first = std::make_shared<Project>(makeConstantProject(0.75f));
+  first->setReplaceRanges({{0.0, 0.5}});
+  std::weak_ptr<Project> retired = first;
+  processor.setProjectSnapshot(std::move(first));
+  juce::AudioBuffer<float> block(1, 64), dry(1, 64);
+  block.clear();
+  dry.clear();
+  dry.setSample(0, 0, -1.0f);
+  juce::AudioPlayHead::PositionInfo pos;
+  pos.setTimeInSamples(64);
+  {
+    RealtimePitchProcessor::PlaybackBlock pinned(processor);
+    auto next = std::make_shared<Project>(makeConstantProject(-0.75f));
+    next->setReplaceRanges({{0.1, 0.5}});
+    processor.setProjectSnapshot(std::move(next));
+    processor.collectRetiredCaches();
+    CHECK(!retired.expired());
+    CHECK(pinned.render(block, dry, pos, 100.0f, false));
+    pinned.applyReplaceMask(block, dry);
+    CHECK(dry.getSample(0, 0) == -1.0f && block.getSample(0, 0) == 0.75f);
+  }
+  CHECK(!retired.expired());
+  processor.collectRetiredCaches();
+  CHECK(retired.expired());
+  RealtimePitchProcessor::PlaybackBlock fresh(processor);
+  CHECK(fresh.render(block, dry, pos, 100.0f, false));
+  CHECK(dry.getSample(0, 0) == 0.75f && block.getSample(0, 0) == -0.75f);
+  fresh.applyReplaceMask(block, dry);
+  CHECK(block.getSample(0, 0) == 0.75f);
+}
+
+void playbackSkipsDryCopiesOnlyForEntireWetBlocks() {
+  RealtimePitchProcessor processor;
+  processor.prepareToPlay(1000.0, 16);
+  auto project = std::make_shared<Project>(makeConstantProject(1.0f));
+  project->getAudioData().sampleRate = 1000;
+  project->setReplaceRanges({{0.1, 0.2}, {0.3, 0.4}});
+  processor.setProjectSnapshot(std::move(project));
+  const auto check = [&](int sample, float wet, bool trace, bool expectCopy,
+                         bool seconds = false) {
+    juce::AudioBuffer<float> block(1, 16), dry(1, 16);
+    block.clear(); // A silent input still plays the edited cache.
+    for (int i = 0; i < 16; ++i)
+      dry.setSample(0, i, -1.0f);
+    juce::AudioPlayHead::PositionInfo pos;
+    pos.setIsPlaying(true);
+    if (seconds)
+      pos.setTimeInSeconds(sample / 1000.0);
+    else
+      pos.setTimeInSamples(sample);
+    RealtimePitchProcessor::PlaybackBlock read(processor);
+    CHECK(read.render(block, dry, pos, wet, trace));
+    read.applyReplaceMask(block, dry);
+    for (int i = 0; i < 16; ++i) {
+      CHECK(dry.getSample(0, i) == (expectCopy ? 0.0f : -1.0f));
+      const int t = sample + i;
+      const int distance = std::min(std::max(100 - t, t - 200), std::max(300 - t, t - 400));
+      const float expected = std::clamp(1.0f - distance / 5.0f, 0.0f, 1.0f);
+      CHECK(std::abs(block.getSample(0, i) - expected) < 0.000001f);
+    }
+  };
+  check(100, 100.0f, false, false);
+  check(116, 75.0f, false, true); // Dry/wet automation changes on the next block.
+  check(132, 100.0f, true, true); // Trace still compares against the dry signal.
+  check(185, 100.0f, false, false);
+  check(194, 100.0f, false, true);
+  check(230, 100.0f, false, true);
+  check(290, 100.0f, false, true, true);
+  check(330, 100.0f, false, false, true);
+  check(90, 100.0f, false, true); // Backward seek to a different fade.
+}
+
+void playbackHandlesShortSlicesAndMissingChannels() {
+  RealtimePitchProcessor processor;
+  processor.prepareToPlay(44100.0, 32);
+  processor.setProjectSnapshot(std::make_shared<Project>(makeConstantProject(0.5f)));
+  juce::AudioBuffer<float> storage(2, 24), dry(2, 32);
+  storage.clear();
+  dry.clear();
+  juce::AudioPlayHead::PositionInfo pos;
+  pos.setIsPlaying(true);
+  const auto check = [&](int channels, int sample, bool copied, bool played) {
+    juce::AudioBuffer<float> block(storage.getArrayOfWritePointers(), channels, 4, 16);
+    for (int ch = 0; ch < channels; ++ch) {
+      for (int i = 0; i < 16; ++i)
+        block.setSample(ch, i, -0.25f);
+      dry.setSample(ch, 0, 1.0f);
+      dry.setSample(ch, 16, 1.0f);
+    }
+    pos.setTimeInSamples(sample);
+    RealtimePitchProcessor::PlaybackBlock read(processor);
+    CHECK(read.render(block, dry, pos, 100.0f, false) == played);
+    if (played)
+      read.applyReplaceMask(block, dry);
+    for (int ch = 0; ch < channels; ++ch) {
+      CHECK(storage.getSample(ch, 3) == 0.0f && storage.getSample(ch, 20) == 0.0f);
+      CHECK(dry.getSample(ch, 0) == (copied ? -0.25f : 1.0f));
+      CHECK(dry.getSample(ch, 16) == 1.0f);
+      for (int i = 0; i < 16; ++i) {
+        const float wet = ch == 0 && sample + i < 44100 ? 0.5f : 0.0f;
+        CHECK(block.getSample(ch, i) == (played ? wet : -0.25f));
+      }
+    }
+  };
+  check(1, 100, false, true);   // Whole-track replacement without a mask.
+  check(2, 116, true, true);    // Mono source, stereo destination.
+  check(1, 44092, true, true);  // Last eight frames are zero-padded.
+  check(1, 44108, false, false);
+  check(1, -4, false, false);
+}
+
+void collectionRetainsTheSourceForLocalResampling() {
+  RealtimePitchProcessor processor;
+  processor.prepareToPlay(48000.0, 512);
+  auto initial = std::make_shared<Project>(makeConstantProject(0.25f));
+  initial->getAudioData().waveform.setSize(1, 200000, true, true);
+  auto edit = std::make_shared<Project>(*initial);
+  edit->getAudioData().waveform.setSample(0, 88200, 0.75f);
+  processor.setProjectSnapshot(std::move(initial));
+  processor.waitForPendingUpdate();
+  processor.setProjectSnapshot(edit);
+  processor.waitForPendingUpdate();
+  juce::AudioPlayHead::PositionInfo pos;
+  pos.setTimeInSamples(256);
+  juce::AudioBuffer<float> block(1, 512);
+  block.clear();
+  CHECK(processor.processBlock(block, block, &pos));
+  processor.detachProject(edit.get());
+  const auto expected = AudioResampler::resample(edit->getAudioData().waveform, 44100, 48000);
+  std::weak_ptr<Project> source = edit;
+  edit.reset();
+  processor.collectRetiredCaches();
+  CHECK(!source.expired()); // Only the incremental SRC source owns this project.
+  pos.setTimeInSamples(95744);
+  CHECK(processor.processBlock(block, block, &pos));
+  for (int i = 0; i < 512; ++i)
+    CHECK(std::abs(block.getSample(0, i) - expected.getSample(0, 95744 + i)) < 0.000001f);
+  processor.setProject(nullptr);
+  CHECK(source.expired());
 }
 
 void lifecycleCompletesPendingCacheAndDropsDetachedAudio() {
@@ -639,6 +844,11 @@ int main() {
   playbackHonorsSmallHostSeeks();
   cacheOwnsThePublishedProject();
   playbackPublishesReplacementRangesWithAudio();
+  playbackReclaimsOnlyCompletedFadesOnTheControlThread();
+  playbackPinsAudioAndMaskThroughPublication();
+  playbackSkipsDryCopiesOnlyForEntireWetBlocks();
+  playbackHandlesShortSlicesAndMissingChannels();
+  collectionRetainsTheSourceForLocalResampling();
   lifecycleCompletesPendingCacheAndDropsDetachedAudio();
   localizedResamplingMatchesFullConversion();
   punchOutKeepsTheTake();

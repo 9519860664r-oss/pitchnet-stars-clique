@@ -1,12 +1,20 @@
 # Changelog
 
-## 2026.12.22-rc2
+## Windows memory update (2026-12-27)
 
-Restores linked legacy doubles exactly after cancel/undo of a lead edit and prevents a cold FL transport clock from adding spurious bars. [Candidate notes and validation scope](docs/RELEASE-2026-12-22-rc2.md).
+PitchNet Stars Clique Edition 1.0.0 · Windows x64 · [`ac60679`](https://github.com/9519860664r-oss/pitchnet-stars-clique/tree/perf/memory-20261227)
 
-## 2026.12.22-rc1
+- Smaller VST3 saves use lossless storage for silence and repeated audio blocks. Projects keep their captured and rendered samples. The plug-in reads existing captures and skips compression when it would increase the file size.
+- Editing now prepares spectral data when needed, reuses unchanged waveform data for undo, and frees the outgoing render after the transition. Full-wet playback skips an extra copy when the render covers the entire block.
+- Reopening a saved project preserves the pitch target of an already rendered unison edit. This avoids unnecessary renders caused by rounding.
+- **Keep your original project.** Before switching to an earlier v10-only build, [save a compatible FL Studio copy](docs/FL-STUDIO-PROJECT-COMPATIBILITY.md) with the current plug-in.
 
-Public source checkpoint for deterministic local rendering, multi-track keyboard Undo and linked-track recovery. See [release notes](docs/RELEASE-2026-12-22-rc1.md). Full FL Studio host acceptance is pending.
+## Earlier Windows updates
+
+- **FL Studio Smart Disable.** Setup turns off **Allow smart disable** for new PitchNet instances in the installing user’s profile. For existing FL Studio 26.2.1.5875 projects, the [FLP utility](docs/FL-STUDIO-SMART-DISABLE.md) creates a corrected copy and leaves the original intact.
+- **Capture.** The toolbar **Capture** button arms all eligible tracks. **Transfer** can redo just a phrase. Right-click **Capture** and choose **Re-record** to replace a single take on the current track. Cancelling or failing analysis keeps the previous take.
+- **Pitch editing.** Drag a note’s diamond handles to set the edge zones. **Shift + wheel** over a diamond changes the transition width. Reopening a project preserves manually drawn pitch curves and linked edits on doubles.
+- **Analysis and playback.** PitchNet skips digital silence during analysis, limits background work according to memory and CPU count, and keeps captured vocals playing through silent inputs when the host continues processing. The Windows VST3 bundle includes its models.
 
 ## 1.0.0 — Stars Clique Edition (2026-10-29)
 
@@ -36,6 +44,12 @@ the pitch detection, note segmentation, vocoder and editor they are built on are
 - Rendering uses the fast GPU: unless you picked a device yourself (parameters panel), every track renders on the GPU Windows treats as high-performance (the CPU when there is no discrete GPU). The editor window used to render on the CPU, or on a laptop's integrated graphics, while closed tracks used the fast GPU: a whole-song render of the lead took 30 s instead of 14 s, and rendering on the graphics chip that draws the screen froze the window for a second at a time.
 - Doubles follow the lead much sooner: they start rendering about 0.2 s after a lead edit, together with the lead, instead of after its render. Editing in a group no longer freezes the window while whole projects are copied, and memory no longer grows with every edit of a lead in unison.
 
+### Classic engine (PSOLA)
+- Classic now renders every track: tracks whose window is closed, doubles following their lead and REAPER clips used to render with AI whatever was chosen. One engine choice for all tracks, kept in the settings.
+- Switching AI / Classic renders the edited notes of every track again with the new engine (windows open or closed, doubles, REAPER clips): before, what was already rendered kept the old engine, and a later edit mixed both engines in one track.
+- Classic no longer needs the AI model: it renders even when the model is missing or failed to load, and the model is not loaded at all while Classic is chosen.
+- After a Transfer take, or when loading audio, a model that failed to load no longer stops the analysis half-way (progress stuck, notes not shown); with AI it now loads in the background.
+
 ### Sibilants
 - Sibilants (s, sh, f, t, k and breaths) are found at the start and end of every note and drawn hatched (Show Sibilants). A breath can be a hatched note of its own.
 - A note moves with its sibilants, but they keep their original sound when the pitch changes (short t and k too) and their length when the note is moved or stretched: "sweet" stretched sounds s-weeee-t.
@@ -49,11 +63,19 @@ the pitch detection, note segmentation, vocoder and editor they are built on are
 - Replace Ranges on the time ruler: show, drag the edges, set to notes, reset.
 
 ### Editing
+- Pitch Modulation (Note Inspector, Modulation) scales only the vibrato and jitter of a note: 0 % removes them and keeps the note's slow drift (that is Drift). The first and last frames keep their pitch, so a note with more or less modulation never steps against its neighbour.
 - Main tool: axis locked by the first movement, double-click snaps to the scale (Alt keeps the offset), Alt drags without the grid; moving to another beat keeps the offset from the beat.
 - Note Inspector: pitch as a note name, cents or Hz, modulation, drift, formant, amplitude and Note Off; "–" when the selected notes differ.
+- Note Inspector: two more fields, Slope L and Slope R, for the slope of a note's start and end in semitones. A double-click on a field's name puts that value back to its default.
+- Every selected note has a thin white frame, a single clicked note too (before, one selected note looked like any other).
+- The six buttons around the note under the pointer: pointing at one shows its name and the note's value above the note (for example "Modulation 100 %"), and a drag shows the value in the same place. A double-click on a button puts its value back to the default. A click that changes nothing no longer leaves an undo step.
 - Muted notes show only their outline.
 - Copy, cut and paste notes with their audio, inside a track and between tracks.
 - Selection: Ctrl+click, Shift+click range, Ctrl+Shift box, by pitch on the keyboard (double-click for every octave), Invert, Restore Last Selection, Select Special.
+- Pitches selected on the keyboard are shown as a band across the whole timeline, drawn like the selection box, until the selection changes.
+- Ctrl + right-drag over the keyboard or the notes, from one pitch to another, selects every note in that range of pitches.
+- Pitch drawing: the curve runs smoothly through every point; it is level only at a peak, a dip and the two ends, so a point on a slope no longer makes a step. At the first and last point the old curve bends into the drawn one over about 70 ms instead of jumping to it. Undo while drawing takes back the last point; before, it cancelled the whole drawing and also undid the edit made before it.
+- Selection on the keyboard: drag along the keyboard to select a range of pitches (Shift adds, Ctrl removes), Ctrl+click a key to add or remove its pitch, and with the cycle on only notes inside it. Select Special adds Same Pitch in All Octaves, Fifths Above and Below in All Octaves, Same Beat in All Bars, Notes in Cycle and Notes Outside the Key. Select All, Invert, the keyboard and Select Special work on every track open for editing.
 - Restore Original by category, Whole Track: Undo All Changes, Add Random Deviations.
 - Soft and hard note boundaries; Pitch Lines background.
 - Arrow keys move notes by a semitone, Shift+arrows by an octave.
@@ -85,7 +107,14 @@ the pitch detection, note segmentation, vocoder and editor they are built on are
 - Logo menu: change skin (remembered), export MIDI, user manual and releases, credits.
 - Multi-track MIDI export (one channel per track).
 
+### Speed
+- The editor draws much faster with several tracks open. Before, with six tracks a full redraw took 150-175 ms (about six frames a second) and every playhead step 12 ms; now the playhead costs under 2 ms, scrolling only moves ready images, and zooming stretches them until it stops.
+- Only notes in the redrawn area are drawn, and each note's waveform shape is kept instead of being rebuilt on every redraw.
+- The background waveform no longer rebuilds on every pitch drag or edit of another track, and builds about five times faster.
+
 ### Sound and fixes
+- The two buttons under a hovered note (audition and restore) were drawn as blank squares in the Stars Clique skin; they are round icon buttons now.
+- Saving: a project saved again with nothing changed since the previous save (an autosave counts) stored an empty plug-in, which reopened with no audio and no notes. The state is now stored in full on every save.
 - Fixed a resynthesis timing offset of about 11 ms.
 - Breaths, rasp and other unpitched sounds stay as in the original.
 - Fewer octave errors on rough voice.

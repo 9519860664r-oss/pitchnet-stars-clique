@@ -4,6 +4,7 @@
 #include "../Models/Project.h"
 #include "../Utils/ReplaceRanges.h"
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <thread>
@@ -19,6 +20,8 @@
  * produced the composite.
  */
 class RealtimePitchProcessor {
+    struct PlaybackCache;
+
 public:
     RealtimePitchProcessor();
     ~RealtimePitchProcessor();
@@ -34,8 +37,36 @@ public:
      */
     bool processBlock(juce::AudioBuffer<float>& input,
                       juce::AudioBuffer<float>& output,
-                      const juce::AudioPlayHead::PositionInfo* positionInfo,
-                      std::shared_ptr<const ReplaceRanges::List>* playedRanges = nullptr);
+                      const juce::AudioPlayHead::PositionInfo* positionInfo);
+
+    // Pin one immutable publication through dry capture, rendering and the
+    // final range fades. No shared ownership leaves the publisher.
+    class PlaybackBlock {
+    public:
+        explicit PlaybackBlock(RealtimePitchProcessor& processor);
+        ~PlaybackBlock();
+        PlaybackBlock(const PlaybackBlock&) = delete;
+        PlaybackBlock& operator=(const PlaybackBlock&) = delete;
+
+        const ReplaceRanges::List* ranges() const;
+        bool render(juce::AudioBuffer<float>& block, juce::AudioBuffer<float>& dry,
+                    const juce::AudioPlayHead::PositionInfo& position,
+                    float dryWetPercent, bool tracePlayback);
+        void applyReplaceMask(juce::AudioBuffer<float>& block,
+                              const juce::AudioBuffer<float>& dry) const;
+
+    private:
+        friend class RealtimePitchProcessor;
+        void classifyMask(const juce::AudioPlayHead::PositionInfo& position, int length);
+
+        RealtimePitchProcessor& processor;
+        const PlaybackCache* cache;
+        static constexpr double fade = 0.005;
+        enum class Mix { wet, dry, fadeEdges };
+        Mix mix = Mix::wet;
+        double blockStart = 0.0, rate = 44100.0;
+        std::size_t firstRange = 0;
+    };
 
     /**
      * Trigger re-computation (call when project data changes)
@@ -46,11 +77,20 @@ public:
     // Complete pending SRC before the host can start an offline render.
     void waitForPendingUpdate();
 
+    // Message/lifecycle thread only. Retry on the next tick if a publisher
+    // or the audio thread still has the cache in use.
+    void collectRetiredCaches();
+
     bool isReady() const { return activeCache.load() != nullptr; }
     double getPosition() const { return position.load(); }
     void setPosition(double positionSeconds) { position.store(positionSeconds); }
 
 private:
+    bool renderBlock(juce::AudioBuffer<float>& input, juce::AudioBuffer<float>& output,
+                     const juce::AudioPlayHead::PositionInfo* positionInfo,
+                     const PlaybackCache* cache, juce::AudioBuffer<float>* dry = nullptr,
+                     bool maySkipDry = false);
+
     /// Install a newly built cache. Keeps the outgoing buffer alive so
     /// processBlock() can ramp between the two instead of cutting.
     /// Caller must hold bufferLock.
@@ -74,6 +114,8 @@ private:
         std::uint64_t revision = 0;
     };
 
+    void installCache(std::unique_ptr<PlaybackCache> replacement); // bufferLock held
+
     // Publishers own every cache. A reader enters before loading the pointer
     // so retired caches can be reclaimed by the publisher, off the audio thread.
     std::unique_ptr<PlaybackCache> publishedCache;
@@ -83,6 +125,7 @@ private:
     std::vector<std::unique_ptr<PlaybackCache>> retiredCaches;
     std::atomic<const PlaybackCache *> activeCache{nullptr};
     std::atomic<unsigned> cacheReaders{0};
+    std::atomic<std::uint64_t> completedFadeRevision{0};
     std::uint64_t nextCacheRevision = 0;
     std::uint64_t playingCacheRevision = 0;
     int swapFadeRemaining = 0;

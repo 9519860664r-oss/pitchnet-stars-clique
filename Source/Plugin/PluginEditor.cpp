@@ -8,6 +8,7 @@
 #include "InstanceRegistry.h"
 #include "../Utils/AudioResampler.h"
 #include "../Models/Project.h"
+#include "../Models/ProjectSerializer.h"
 #include "../Utils/AppLogger.h"
 #include "../Utils/Constants.h"
 #include "../Undo/ContextUndoAction.h"
@@ -2777,6 +2778,8 @@ void PitchNetAudioProcessorEditor::queueCoEditCopy(
       project->getAudioData().waveform = source->getAudioData().waveform;
     } else {
       project->getAudioData() = source->getAudioData();
+      if (project->getAudioData().deferredMel)
+        ProjectSerializer::restoreMel(project->getAudioData());
       for (auto &note : project->getNotes())
         note.setSelected(false);
     }
@@ -3232,6 +3235,7 @@ void PitchNetAudioProcessorEditor::detachFromTarget() {
 
 void PitchNetAudioProcessorEditor::attachToTarget(
     PitchNetAudioProcessor &processor) {
+  processor.prepareEditorAnalysis();
   // Exactly what opening that instance's window does: it restores its
   // project into this canvas and binds its undo history and renderer.
   // Tracks opened alongside the previous one are closed: the window now

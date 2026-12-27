@@ -13,6 +13,7 @@
 #   ctest --test-dir build --output-on-failure
 
 set(PITCHNET_TEST_SOURCES
+    ArchiveMemoryTests.cpp
     AraRegionMergeTests.cpp
     AudioChangeBoundsTests.cpp
     PsolaVoicingTests.cpp
@@ -80,11 +81,25 @@ endif()
 if(TARGET PitchNetPlugin)
     target_link_libraries(DoubleTimingTests PRIVATE PitchNetPlugin)
     target_compile_definitions(DoubleTimingTests PRIVATE PITCHNET_TEST_PLUGIN_UNISON=1)
+    if(WIN32)
+        add_executable(ProcessorMemoryTests ProcessorMemoryTests.cpp)
+        target_link_libraries(ProcessorMemoryTests PRIVATE pitchnet_core PitchNetPlugin psapi)
+        target_compile_features(ProcessorMemoryTests PRIVATE cxx_std_17)
+        add_custom_command(TARGET ProcessorMemoryTests POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${ONNXRUNTIME_DLL_DIR}/onnxruntime.dll"
+                "$<TARGET_FILE_DIR:ProcessorMemoryTests>/onnxruntime.dll"
+            VERBATIM)
+        add_test(NAME ProcessorMemoryTests COMMAND ProcessorMemoryTests)
+    endif()
     if(ARA_AVAILABLE)
         # The plug-in wrapper normally supplies the ARA implementation. The
         # test executable owns main(), so include only the JUCE ARA client.
         set(ara_client "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/JUCE/modules/juce_audio_plugin_client/juce_audio_plugin_client_ARA.cpp")
         target_sources(DoubleTimingTests PRIVATE "${ara_client}")
+        if(TARGET ProcessorMemoryTests)
+            target_sources(ProcessorMemoryTests PRIVATE "${ara_client}")
+        endif()
         set_source_files_properties("${ara_client}" PROPERTIES
             COMPILE_DEFINITIONS JucePlugin_Build_Standalone=1)
     endif()
@@ -156,6 +171,11 @@ target_compile_definitions(PluginHostProbe PRIVATE
 target_compile_features(PluginHostProbe PRIVATE cxx_std_17)
 
 if(WIN32)
+    add_executable(WindowsReleaseTests WindowsReleaseTests.cpp)
+    target_link_libraries(WindowsReleaseTests PRIVATE juce::juce_core)
+    target_compile_features(WindowsReleaseTests PRIVATE cxx_std_17)
+    add_test(NAME WindowsReleaseTests COMMAND WindowsReleaseTests)
+
     add_test(NAME WindowsVst3ModelBundle
         COMMAND "${CMAKE_COMMAND}"
             "-DMODEL_BUNDLE_DIR=${PITCHNET_VST3_MODELS}"

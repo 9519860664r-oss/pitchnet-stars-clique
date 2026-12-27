@@ -2,6 +2,7 @@
 
 #include "../Audio/Synthesis/PitchDrawSplices.h"
 #include "../Models/Project.h"
+#include "../Models/ProjectSerializer.h"
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -83,7 +84,11 @@ public:
   explicit HeadlessProjectCopy(std::shared_ptr<const Project> project)
       : source(std::move(project)) {}
 
-  void copyAudio() { audio = source->getAudioData(); }
+  void copyAudio() {
+    audio = source->getAudioData();
+    if (audio.deferredMel)
+      ProjectSerializer::restoreMel(audio);
+  }
 
   std::unique_ptr<Project> takeFor(const std::shared_ptr<const Project> &current) {
     if (!source || current != source)

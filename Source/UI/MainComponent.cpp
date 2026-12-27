@@ -21,6 +21,9 @@
 #include "../Utils/PlatformPaths.h"
 #include "../Utils/SHA256Utils.h"
 #include "../Utils/UI/WindowSizing.h"
+#if JUCE_WINDOWS
+#include "../Utils/WindowsRelease.h"
+#endif
 #include "BinaryData.h"
 #include <algorithm>
 #include <array>
@@ -137,6 +140,12 @@ std::optional<UpdateInfo> fetchLatestUpdateInfo(juce::WebInputStream &request)
   if (latestVersion.isEmpty() ||
       compareVersions(latestVersion, getCurrentApplicationVersion()) <= 0)
     return std::nullopt;
+
+#if JUCE_WINDOWS
+  // A dated source snapshot can compare newer than the installed app.
+  if (!WindowsRelease::hasInstaller(release))
+    return std::nullopt;
+#endif
 
   UpdateInfo info;
   info.version = latestVersion;
@@ -3613,6 +3622,8 @@ bool MainComponent::restoreProjectSnapshot(const Project &snapshot)
     const auto macroParameters =
         isPluginMode() ? project->getMacroParameters() : nullptr;
     *project = snapshot;
+    if (project->getAudioData().deferredMel)
+        ProjectSerializer::restoreMel(project->getAudioData());
     if (macroParameters)
       project->setMacroParameters(macroParameters);
     pianoRoll.setProject(project);

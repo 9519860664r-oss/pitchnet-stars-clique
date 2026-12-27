@@ -71,6 +71,7 @@ public:
   /** With no window open: let `edit` change the project this track plays
       (in place, without an extra copy) and render it when it returns true. */
   bool needsHeadlessBackend() const;
+  void prepareEditorAnalysis();
   void editAndRenderHeadless(const std::function<bool(Project &)> &edit);
   /** The engine was switched: render this track's edited notes again. */
   void rerenderForEngineSwitch();
@@ -342,8 +343,10 @@ private:
                                       PitchNetAudioModification *target,
                                       PluginRenderState::Ticket staged);
   void flushDeferredPluginRender();
+  bool installRestoredProject(std::unique_ptr<Project> restoredProject);
   void resumeSavedRender(const void *data, size_t bytes);
   bool prepareHeadlessBackendAsync();
+  static std::shared_ptr<juce::ThreadPool> acquireHeadlessWorkers();
   bool isPluginRenderBusy() const;
   std::atomic<bool> preparingHeadlessBackend{false};
   std::shared_ptr<juce::ThreadPool> headlessCopyPool;
@@ -394,7 +397,6 @@ private:
 #endif
 
   /** Detect parameter changes on audio thread and dispatch to message thread. */
-  bool restoreProjectJsonToProcessorState(const juce::String &projectJson);
   void publishPersistentProjectSnapshot(const Project &project, std::uint64_t stagedRevision = 0);
   void publishArchiveSnapshot(std::shared_ptr<const Project> project);
   void attachMacroParameters(Project &project);
@@ -441,7 +443,6 @@ private:
   void reportPlayback() const;
   double hostSampleRate = 44100.0;
 
-  juce::String pendingStateJson;
   std::unique_ptr<EditorController> araAnalysisController;
   std::unique_ptr<EditorController> araIncrementalAnalysisController;
   std::unique_ptr<PitchUndoManager> undoManager;
@@ -477,6 +478,7 @@ private:
   mutable bool araAnalysisProjectJsonValid = false;
   // Host saves share a cache keyed by the immutable published revision.
   std::mutex stateSaveMutex;
+  ProjectSerializer::WaveformPlanCache waveformPlanCache;
   juce::MemoryBlock cachedPluginStateBlock;
   std::uint64_t cachedArchiveRevision = 0;
   juce::String cachedParametersXml;
@@ -580,10 +582,6 @@ private:
   // Other tracks mixed under a local preview (Editing Mix Fader),
   // at host rate, starting at the preview start. Swapped atomically.
   std::shared_ptr<const juce::AudioBuffer<float>> previewMixBed;
-  void applyReplaceMask(juce::AudioBuffer<float> &buffer,
-                        const juce::AudioBuffer<float> &dry,
-                        const juce::AudioPlayHead::PositionInfo &pos,
-                        const std::vector<std::pair<double, double>> &mask) const;
   std::shared_ptr<juce::AudioBuffer<float>> pluginAuditionBuffer;
   // Audio-thread-only handoff state for crossfading new audition renders.
   std::shared_ptr<juce::AudioBuffer<float>> activePluginAuditionBuffer;

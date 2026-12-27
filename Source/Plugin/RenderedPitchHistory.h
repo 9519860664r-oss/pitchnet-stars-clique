@@ -1,6 +1,8 @@
 #pragma once
 
 #include "../Models/Project.h"
+#include "../Models/ProjectSerializer.h"
+#include "../Utils/Constants.h"
 #include "../Audio/SynthesisEngineType.h"
 #include <cstring>
 #include <deque>
@@ -34,7 +36,9 @@ public:
       const size_t bytes = guideBytes(*snapshot) + sizeof(float) *
           (size_t(audio.waveform.getNumSamples()) * audio.waveform.getNumChannels() +
            size_t(audio.originalWaveform.getNumSamples()) * audio.originalWaveform.getNumChannels() +
-           audio.melSpectrogram.size() * (audio.melSpectrogram.empty() ? 0 : audio.melSpectrogram.front().size()));
+           size_t(audio.getNumFrames()) * (audio.deferredMel ? NUM_MELS :
+               audio.melSpectrogram.empty() ? 0 : audio.melSpectrogram.front().size())) +
+          size_t(audio.getNumFrames()) * sizeof(std::vector<float>);
       if (bytes > budget)
         return;
       retained = referenceBytes = bytes;
@@ -167,13 +171,17 @@ private:
         x.originalWaveform.getNumChannels() != y.originalWaveform.getNumChannels() ||
         x.originalWaveform.getNumSamples() != y.originalWaveform.getNumSamples() ||
         x.voicedMask != y.voicedMask || x.denseF0 != y.denseF0 ||
-        (x.denseF0.empty() && x.f0 != y.f0) || x.melSpectrogram != y.melSpectrogram)
+        (x.denseF0.empty() && x.f0 != y.f0))
       return false;
     for (int ch = 0; ch < x.originalWaveform.getNumChannels(); ++ch)
       if (std::memcmp(x.originalWaveform.getReadPointer(ch), y.originalWaveform.getReadPointer(ch),
                       sizeof(float) * size_t(x.originalWaveform.getNumSamples())) != 0)
         return false;
-    return true;
+    // A cold playback snapshot and its writable copy can have the exact
+    // same source. Do not accept edited/pasted mel just because PCM matches.
+    if (x.deferredMel && y.deferredMel)
+      return true;
+    return ProjectSerializer::sourceMel(x) == ProjectSerializer::sourceMel(y);
   }
 
   struct Block {

@@ -1,64 +1,94 @@
-# Quick start guide
+# PitchNet Stars Clique Edition · Quick start
 
-**English** · [Русский](GUIDE.ru.md) · Full manual: [PDF (EN)](PitchNet-StarsClique-Manual-EN.pdf), [PDF (RU)](PitchNet-StarsClique-Manual-RU.pdf)
+**English** · [Русский](GUIDE.ru.md) · [Manual (EN)](PitchNet-StarsClique-Manual-EN.pdf) · [Руководство (RU)](PitchNet-StarsClique-Manual-RU.pdf)
+
+Windows build 1.0.0 · 27 December 2026 · `ac60679`
 
 ## 1. Install
 
-1. Download **PitchNet-StarsClique-1.0.0-Setup.exe** from [Releases](https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/latest).
-2. Close your DAW, run the installer, keep the VST3 component selected.
-3. Rescan plug-ins. The plug-in is called **PitchNet (Stars Clique ver)** (the host lists Session Loops as its maker).
+This is the 27 December 2026 source revision. A matching local installer was verified, but a new public installer asset is not attached yet. See [the update notes](RELEASE-2026-12-27-MEMORY.md).
 
-| What | Where |
+- Use **Windows 10 or 11 x64**. The plug-in needs a 64-bit VST3 host. The standalone app runs without a DAW. Allow about **400 MB** for a full install, plus space for the installer, projects and backups.
+- Check the [hardware guidance and measurements](../README.md#system-requirements) for a full DAW session. A smaller FLP does not guarantee lower physical RAM usage.
+- DirectML acceleration for AI Resynthesis needs a **DirectX 12** GPU. Try a buffer of **128–256 samples** and increase it if playback crackles.
+
+| Workload | Example CPU | Graphics |
+|---|---|---|
+| 1–2 short takes, 8 GB | Core i3-10100 or i5-8400 | Integrated for Classic, GTX 1650 4 GB for AI |
+| Typical session, 16 GB | Ryzen 5 3600 or similar | GTX 1660 Super 6 GB or RX 6600 8 GB for AI |
+| 10+ long tracks with AI, 32 GB | Six cores or more, Ryzen 5 3600 class | RX 6600 8 GB or RTX 3060 12 GB |
+
+These are estimates. We have not measured a hardware minimum on these models. Analysis and Classic can use the CPU. Keep the bundled models installed.
+
+1. Close your DAW. Setup is unsigned. Use a trusted copy and check its SHA-256 against `SHA256SUMS.txt`. Run `PitchNet-Memory-2026.12.27-Setup.exe` from the account you use for FL Studio. Keep **VST3 plug-in** selected.
+2. Rescan plug-ins in the DAW and add **PitchNet (Stars Clique ver)** by **Session Loops**.
+3. In FL Studio, check that **Wrapper → Processing → Allow smart disable** is off for PitchNet. Setup configures new inserts for this user without changing the global setting. Copying the VST3 folder skips this step.
+
+| Component | Default location |
 |---|---|
-| VST3 plug-in | `C:\Program Files\Common Files\VST3\Stars Clique\` |
-| Standalone app | `C:\Program Files\Stars Clique\PitchNet\` |
-| Neural models | `C:\ProgramData\Session Loops\PitchNet\models\` |
-| Settings, skin, saved scales | `%APPDATA%\PitchNet\` |
+| VST3 bundle | `C:\Program Files\Common Files\VST3\Stars Clique\PitchNet (Stars Clique ver).vst3\` |
+| Models inside the bundle | `Contents\Resources\models\` |
+| Shared models | `%ProgramData%\Session Loops\PitchNet\models\` |
+| Standalone app and tools | `C:\Program Files\Stars Clique\PitchNet\` |
+| Settings, skin and custom scales | `%APPDATA%\PitchNet\` |
 
-## 2. Get the audio in
+## 2. Capture vocals
 
 **FL Studio and other hosts without ARA**
 
-1. Insert PitchNet on the mixer channel of each vocal, before reverb and delay.
-2. Open any PitchNet window. The track list shows every instance.
-3. Click the pink **Transfer** ring of each track to record.
-4. Play the song. Pause or stop: the takes are finished and analysed.
+1. Insert PitchNet on each vocal channel before reverb and delay. Enable the mixer effects chain and slot. Open one PitchNet window.
+2. Click the pink **Transfer** ring beside a track. On a selected track the ring toggles capture for the entire selection. The toolbar **Capture** button controls all eligible tracks.
+3. Play the passage in the DAW, then stop or pause and wait for notes to appear. A loop jumping back also ends the take. To finish while playback continues, click **Transfer** again. Allow 0.5 seconds to 5 minutes per take.
 
-Playing again from any point re-records only that section. A loop jump also finishes the take.
+**Save a project copy first.** Moving a clip leaves the original timing in PitchNet. Capturing only at the new position can leave the old phrase behind.
 
-**REAPER (ARA)**: add PitchNet as an FX on an item or track. The audio is available at once. For groups across tracks REAPER lets PitchNet read the other tracks only after the song has played: if the window says *Press Play once*, start playback for a moment.
+**To redo a phrase**, arm **Transfer** again and play only that section. The new capture replaces the overlapping passage. Ordinary playback leaves your take intact.
 
-## 3. Edit
+**To replace the entire take**, open the current track, right-click **Capture** and choose **Re-record**. This requires a single take with one replace range and no pending analysis or render. Play the new take continuously and stop. Cancelling or a failed analysis keeps the previous take. Both capture methods clear PitchNet’s undo history on success.
 
-| Do this | To |
+**REAPER with ARA** reads audio directly from an item or track. Add PitchNet as an ARA effect. If you see *Press Play once*, start playback briefly to let PitchNet read the other tracks.
+
+## 3. Edit and match doubles
+
+| Action | Result |
 |---|---|
-| Drag a note up/down or sideways | Change pitch or timing (the first movement locks the axis) |
-| Double-click a note | Snap it to the key |
-| Alt + drag | Move without the grid |
-| Type into the Note Inspector | Set pitch (`C3`, `+2`, `-30 ct`), vibrato, drift, formant, level |
-| Blue **Edit** pill | Edit that track too (any number at once) |
-| White **Ghost** pill | Show a track as grey notes for reference |
-| Right-click the editor | Quantize Time, Align to Reference, Leveling, Sibilants (show, set, remove, balance), Restore Original, selection tools |
-| Group selected, then **Unison** / **Timing** | Doubles follow the lead's pitch / timing (strength sliders) |
-| Right-click the time ruler | Key change here, replace ranges |
-| Key button | Key, custom scales with cents, A4 400–480 Hz |
+| Enable blue **Edit** or white **Ghost** beside a track | Edit multiple tracks together or show grey reference notes |
+| Drag a note up/down or sideways with the Main Tool (`1`) | Change pitch or timing. The first movement locks the axis. Hold `Alt` to bypass the grid |
+| Double-click a note | Snap to the nearest semitone or scale note, depending on the pitch grid |
+| Enter a value in **Note Inspector** | Set pitch (`C3`, `+2`, `-30 ct`), modulation, drift, formant or level |
+| Adjust **Slope L** or **Slope R** | Scale pitch variation at the start or end of the note. 100% preserves the original shape |
+| Drag a diamond horizontally on the current track with the Main Tool | Set the area affected by that slope. Use `Shift` + wheel over the diamond or while dragging it to adjust **Fade** in ms for that note |
+| Right-click the editor | Quantize Time, Align to Reference, Leveling, Sibilants, Restore Original or Select Special |
+| Click or drag across piano keys | Select all notes at one pitch or in a pitch range |
+| Right-click the time ruler | Add a key change or show replace ranges for transferred audio |
+| Open the key menu | Choose a key, custom scale or A4 reference (400–480 Hz) |
 
-## 4. Navigate
+Select the **lead and doubles** with `Ctrl` + click, then choose **Group selected**. The star marks the lead. Click a **D** to make that double the lead instead. Enable **Timing** to align syllables and **Unison** to follow the lead’s pitch while keeping each double’s vibrato. Set each strength independently. **Find doubles** suggests groups from analysed tracks.
+
+To adjust one double by hand, leave **Edit** enabled only for that track. Show the lead with **Ghost**, then edit the pitch or curve of the note. Even at 100% Unison, each double keeps its own transitions and small differences in pitch.
+
+## 4. Navigate and use shortcuts
 
 | Input | Result |
 |---|---|
-| Wheel / Shift + wheel | Scroll vertically / horizontally |
-| Ctrl + Alt + wheel, pinch | Zoom both axes |
-| Ctrl + Shift + drag | Hand |
-| Ctrl + Alt + drag | Zoom tool |
-| Drag the time ruler up/down | Zoom time |
-| Double-click a scroll bar | Fit all |
+| Wheel or `Shift` + wheel over the grid away from the diamonds | Scroll vertically or horizontally |
+| `Ctrl` + wheel, `Ctrl+Alt` + wheel or pinch | Zoom both axes |
+| `Ctrl+Shift` + drag / `Ctrl+Alt` + drag | Pan / zoom |
+| Wheel over the time ruler or drag it up/down | Zoom time |
+| Double-click a scroll bar | Fit all or the loop range |
 
-## 5. Shortcuts
+`1`–`4` tools · `Ctrl+Z` / `Ctrl+Y` undo/redo · `Ctrl+A` select all · `Ctrl+C` / `Ctrl+X` / `Ctrl+V` copy/cut/paste notes · `↑` / `↓` semitone, add `Shift` for an octave · `Delete` mute notes
 
-`1` `2` `3` `4` tools · `Space` play/pause · `Esc` stop · `Ctrl+Z` / `Ctrl+Y` undo/redo · `Ctrl+A` select all · `Ctrl+C` / `Ctrl+X` / `Ctrl+V` copy/cut/paste notes · `Up` / `Down` semitone · `Shift+Up` / `Shift+Down` octave · `Delete` mute notes
+Use the DAW transport in the plug-in. In the standalone app, `Space` plays or pauses and `Esc` stops. Click the logo for skins, MIDI export and credits. **User manual and releases** opens GitHub. For this build’s PDFs, use the links above.
 
-## 6. More
+## 5. Save and reopen in FL Studio
 
-- Logo menu: change skin (Stars Clique / Classic), Export MIDI, user manual, credits.
-- Problems? See the Troubleshooting chapter of the manual or open an [issue](https://github.com/9519860664r-oss/pitchnet-stars-clique/issues).
+Use **Save as** to keep the original FLP. Each VST3 insert saves lossless v11 audio only when smaller, otherwise v10. Keep external sample files with the project.
+
+**Older v10-only builds cannot restore v11 captures.** Before downgrading, save your work, close FL Studio and [open a separate v10 copy](FL-STUDIO-PROJECT-COMPATIBILITY.md) with `Open-FLCopyForV10Save.ps1`. Check the filename and takes in the new session. **Press Ctrl+S and wait for the save to finish** to write v10. Close FL Studio before changing builds.
+
+## 6. Troubleshooting
+
+- **Audio drops out after silence.** Check the mixer slot and effects chain. An older FLP can restore its own [Smart Disable setting](FL-STUDIO-SMART-DISABLE.md). Close the project and run **PitchNet - FL Studio Smart Disable** from Start to create a protected copy for FL Studio **26.2.1.5875** FLPs. For ZIPs or other versions, disable **Allow smart disable** on each PitchNet instance manually and save a copy.
+- **No notes or only the original audio.** Check vocal routing and the **Transfer** ring. Right-click the time ruler and choose **Show Replace Ranges**. Outside these ranges, the DAW audio plays.
+- **Missing models or GPU errors.** Close the DAW and rerun Setup to restore the complete bundle and shared models. If GPU inference fails, try CPU analysis and **Classic** resynthesis.

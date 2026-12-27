@@ -5,6 +5,7 @@
 #include <array>
 #include <vector>
 #include <memory>
+#include <mutex>
 #include <utility>
 
 /**
@@ -43,6 +44,17 @@ struct AudioData
 
     // Extracted features
     std::vector<std::vector<float>> melSpectrogram;      // [T, NUM_MELS]
+    // Shared only until the first writable copy is hydrated. Playback and
+    // saves do not require the matrix. An edit/undo can reuse its source
+    // without recomputing the entire take or trusting modified spectra.
+    struct DeferredMel
+    {
+        explicit DeferredMel(int count) : frames(count) {}
+        const int frames;
+        std::once_flag ready;
+        std::vector<std::vector<float>> source;
+    };
+    std::shared_ptr<DeferredMel> deferredMel;
     // Pitch analysis stages, all aligned to the vocoder/mel frame grid.
     std::vector<float> rawF0;                            // [T] detector observations (0 = unvoiced)
     std::vector<float> cleanedF0;                        // [T] rawF0 after isolated-jump repair
@@ -69,7 +81,7 @@ struct AudioData
 
     int getNumFrames() const
     {
-        return static_cast<int>(melSpectrogram.size());
+        return deferredMel && melSpectrogram.empty() ? deferredMel->frames : static_cast<int>(melSpectrogram.size());
     }
 };
 
