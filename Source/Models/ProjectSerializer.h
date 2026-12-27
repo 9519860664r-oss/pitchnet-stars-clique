@@ -3,6 +3,8 @@
 #include "../JuceHeader.h"
 #include "Project.h"
 
+class WaveformBlocks;
+
 /**
  * Handles Project serialization to/from JSON format.
  *
@@ -16,9 +18,13 @@ public:
     static constexpr int FORMAT_VERSION = 5;
 
     enum class BinaryArchiveMode {
-        // Standalone documents and conventional plug-in state must remain
-        // usable without an external audio source.
+        // The v10 layout, including both waveforms. Use for compatibility
+        // with older plug-ins, even if the waveforms could be compressed.
         selfContained,
+
+        // Also self-contained. Use v11 only if bit-exact block storage
+        // shrinks the pair of waveforms. Otherwise emit ordinary v10.
+        compactSelfContained,
 
         // ARA region state can recover immutable source samples from the host,
         // cheaply rebuild source-derived features, and restore edited audio
@@ -49,6 +55,13 @@ public:
      */
     static bool fromJson(Project& project, const juce::var& json);
 
+    // Legacy host envelopes and project backups. Validate the complete UTF-8
+    // object before recursive parsing, and publish a project only on success.
+    static juce::var parseLegacyObject(const void* data, size_t sizeInBytes);
+    static bool fromLegacyJson(Project& project, const void* data, size_t sizeInBytes);
+    static bool fromLegacyJson(Project& project, const juce::String& text);
+    static bool fromLegacyJson(Project& project, const juce::var& json);
+
     /**
      * Serialize project metadata as compact JSON plus heavy analysis/render
      * caches as raw binary buffers. Intended for DAW/plugin state archives.
@@ -73,14 +86,44 @@ public:
                                 const juce::String& metadataJson,
                                 const AudioData* waveformSource = nullptr);
 
-    /**
-     * Load a project from toBinaryArchive(). Falls back to false for unknown
-     * input so callers can try legacy JSON.
-     */
+    // One per save stream, synchronized by its caller. Retain only block
+    // tags and the previous payload size, never the snapshot or its samples.
+    class WaveformPlanCache {
+    public:
+        bool matches(const std::shared_ptr<const Project>& snapshot) const noexcept;
+
+    private:
+        friend class ProjectSerializer;
+        std::weak_ptr<const Project> source;
+        std::shared_ptr<const WaveformBlocks> blocks;
+        size_t payloadBytes = 0; // excludes variable-length metadata
+    };
+
+    // Only for published, immutable snapshots. Pending edits with a separate
+    // waveform source and mutable projects always take the uncached overload.
+    static bool toBinaryArchive(const std::shared_ptr<const Project>& snapshot,
+                                juce::MemoryOutputStream& out,
+                                BinaryArchiveMode mode,
+                                const juce::String& metadataJson,
+                                WaveformPlanCache& cache);
+    static bool toBinaryArchive(const std::shared_ptr<Project>&,
+                                juce::MemoryOutputStream&, BinaryArchiveMode,
+                                const juce::String&, WaveformPlanCache&) = delete;
+
+    // A closed non-ARA insert plays the saved composite without spectral data.
+    // Hydrate only writable copies, never mutate a published playback snapshot.
+    enum class MelRestore { immediate, deferred };
+    static std::vector<std::vector<float>> computeSourceMel(const AudioData& audio);
+    static const std::vector<std::vector<float>>& sourceMel(const AudioData& audio);
+    static void restoreMel(AudioData& audio);
+
     static bool fromBinaryArchive(Project& project, const void* data,
-                                  size_t sizeInBytes);
+                                  size_t sizeInBytes,
+                                  MelRestore mel = MelRestore::immediate);
 
 private:
+    static bool applyJson(Project& project, const juce::var& json);
+
     // Note serialization
     static juce::var noteToJson(const Note& note, bool includeAnalysisCache,
                                 bool includePitchData);

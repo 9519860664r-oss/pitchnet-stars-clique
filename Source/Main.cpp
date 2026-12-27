@@ -147,7 +147,9 @@ public:
 
   const juce::String getApplicationName() override { return "PitchNet"; }
 
-  const juce::String getApplicationVersion() override { return "0.7.2"; }
+  const juce::String getApplicationVersion() override {
+    return JUCE_APPLICATION_VERSION_STRING;
+  }
 
   bool moreThanOneInstanceAllowed() override { return true; }
 

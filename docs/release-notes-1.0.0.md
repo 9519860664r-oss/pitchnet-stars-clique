@@ -1,5 +1,7 @@
 ## PitchNet Stars Clique Edition 1.0.0
 
+> **Historical release.** The files below refer to the original 1.0.0 release. For the December 2026 Windows build, see the [updated requirements](../README.md#system-requirements), [quick start](GUIDE.md) and [инструкцию на русском](GUIDE.ru.md).
+
 The first release of the Stars Clique edition of PitchNet, a neural vocal pitch editor for VST3 hosts.
 
 PitchNet was created by [Session Loops and contributors](https://github.com/SessionLoops/PitchNet) and is based on [HachiTune](https://github.com/KCKT0112/HachiTune). This edition is a modified version by Goth Angel (Mikhail Mikhalchenko), Stars Clique.
@@ -27,7 +29,7 @@ Close your DAW, run the installer, then rescan plug-ins and add **PitchNet (Star
 - **Fast rendering on the GPU**: every track renders on the high-performance GPU when there is one.
 - **New Stars Clique skin** (deep violet glass) plus the Classic look.
 
-Full list of changes: [CHANGELOG.md](https://github.com/9519860664r-oss/pitchnet-stars-clique/blob/stars-clique/CHANGELOG.md)
+Full list of changes: [CHANGELOG.md](../CHANGELOG.md)
 
 ### License
 

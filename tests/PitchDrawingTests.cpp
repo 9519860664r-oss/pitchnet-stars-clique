@@ -126,7 +126,38 @@ static void drawingHistoryAfterSplit() {
     CHECK(!notes[1].hasBakedDeltaPitch() && !project.hasDirtyNotes() && !project.hasF0DirtyRange());
 }
 
+static void deferredPitchRestore() {
+    auto saved = std::make_shared<Project>();
+    auto& source = saved->getAudioData();
+    source.waveform.setSize(1, 8192);
+    source.waveform.clear();
+    source.originalWaveform.makeCopyOf(source.waveform);
+    source.waveform.setSample(0, 1536, 0.125f);
+    source.deferredMel = std::make_shared<AudioData::DeferredMel>(17);
+    source.basePitch.assign(17, 60.f);
+    source.deltaPitch.assign(17, 0.f);
+    saved->addNote(Note(1, 14, 60));
+    saved->clearAllDirty();
+    Project edited(*saved);
+    auto& audio = edited.getAudioData();
+    ProjectSerializer::restoreMel(audio);
+    CHECK(!audio.deferredMel && audio.melSpectrogram.size() == 17);
+    CHECK(source.melSpectrogram.empty() && source.deferredMel);
+    const auto* first = ProjectSerializer::sourceMel(source).data();
+    RenderedPitchHistory history;
+    history.remember(saved, SynthesisEngineType::Vocoder);
+    for (int i = 0; i < 3; ++i) {
+        audio.waveform.clear();
+        CHECK(history.restore(edited, SynthesisEngineType::Vocoder));
+        CHECK(audio.waveform.getSample(0, 1536) == 0.125f);
+        CHECK(first == ProjectSerializer::sourceMel(source).data());
+    }
+    audio.melSpectrogram[0][0] += 1.0f;
+    CHECK(!history.restore(edited, SynthesisEngineType::Vocoder));
+}
+
 static void exactPitchRestore() {
+    deferredPitchRestore();
     RenderedPitchHistory history;
     auto saved = std::make_shared<Project>();
     auto& audio = saved->getAudioData();

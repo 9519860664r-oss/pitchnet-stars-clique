@@ -1,5 +1,6 @@
 #include "../Utils/NoteAmplitude.h"
 #include "ProjectSerializer.h"
+#include "WaveformBlocks.h"
 #include "../Utils/AnalysisChannel.h"
 #include "../Utils/Constants.h"
 #include "../Utils/MelSpectrogram.h"
@@ -8,12 +9,14 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 
 namespace
 {
 constexpr std::uint32_t kProjectArchiveMagic = 0x504E4152u; // PNAR
-constexpr int kProjectArchiveVersion = 10;
+constexpr int kRawArchiveVersion = 10;
+constexpr int kBlockArchiveVersion = 11;
 constexpr int kProjectArchiveHasOriginalWaveform = 1 << 0;
 constexpr int kProjectArchiveHasMelSpectrogram = 1 << 1;
 constexpr int kProjectArchiveHasRenderedWaveform = 1 << 2;
@@ -25,19 +28,210 @@ bool writeString(juce::OutputStream& out, const juce::String& text)
            out.write(text.toRawUTF8(), bytes);
 }
 
-juce::String readString(juce::InputStream& in)
+// JUCE's scalar reads can return zero on EOF. Check both the prefix and the
+// minimum payload before treating a zero count as valid or resizing anything.
+bool readCount(juce::InputStream& in, juce::int64& count, int bytesPerItem)
 {
-    const auto bytes = in.readInt64();
-    if (bytes < 0 || bytes > std::numeric_limits<int>::max())
+    if (in.getNumBytesRemaining() < 8)
+        return false;
+    count = in.readInt64();
+    return count >= 0 && count <= std::numeric_limits<int>::max() &&
+           count <= in.getNumBytesRemaining() / bytesPerItem;
+}
+
+// JUCE parses recursively and accepts text after the first JSON value. Bound
+// nesting before parsing and require a single complete metadata object.
+bool hasObjectEnvelope(const char* text, size_t length)
+{
+    char closing[64]{};
+    size_t depth = 0;
+    bool quoted = false, started = false;
+    for (size_t i = 0; i < length; ++i) {
+        const char ch = text[i];
+        if (quoted) {
+            if (ch == '\\')
+                ++i;
+            else if (ch == '"')
+                quoted = false;
+            continue;
+        }
+        if (depth == 0) {
+            if (ch == ' ' || ch == '\r' || ch == '\n' || ch == '\t')
+                continue;
+            if (started || ch != '{')
+                return false;
+            started = true;
+        }
+        if (ch == '"')
+            quoted = true;
+        else if (ch == '{' || ch == '[') {
+            if (depth == sizeof(closing))
+                return false;
+            closing[depth++] = ch == '{' ? '}' : ']';
+        } else if (ch == '}' || ch == ']') {
+            if (depth == 0 || closing[--depth] != ch)
+                return false;
+        } else if (ch == '\'') {
+            // JUCE also accepts single-quoted strings. They could hide nested
+            // brackets from the double-quoted JSON scanner above.
+            return false;
+        }
+    }
+    return started && !quoted && depth == 0;
+}
+
+juce::String readString(juce::MemoryInputStream& in)
+{
+    juce::int64 bytes;
+    if (!readCount(in, bytes, 1) || bytes == 0)
         return {};
 
-    juce::MemoryBlock data(static_cast<size_t>(bytes));
-    if (bytes > 0 && in.read(data.getData(), static_cast<int>(bytes)) != bytes)
+    const auto* text = static_cast<const char*>(in.getData()) + in.getPosition();
+    if (std::memchr(text, 0, static_cast<size_t>(bytes)) ||
+        !hasObjectEnvelope(text, static_cast<size_t>(bytes)) ||
+        !juce::CharPointer_UTF8::isValidString(text, static_cast<int>(bytes)) ||
+        !in.setPosition(in.getPosition() + bytes))
         return {};
+    return juce::String::fromUTF8(text, static_cast<int>(bytes));
+}
 
-    return juce::String(
-        juce::CharPointer_UTF8(static_cast<const char*>(data.getData())),
-        static_cast<size_t>(bytes));
+constexpr int maxTimelineFrames = std::numeric_limits<int>::max() / HOP_SIZE;
+
+bool isNumber(const juce::var& value)
+{
+    return (value.isInt() || value.isInt64() || value.isDouble()) &&
+           std::isfinite(static_cast<double>(value));
+}
+
+bool integerWithin(const juce::var& value, int lower, int upper)
+{
+    if (!isNumber(value))
+        return false;
+    const auto number = static_cast<double>(value);
+    return number >= lower && number <= upper && std::trunc(number) == number;
+}
+
+enum class MetadataKind { legacyJson, binary, compactBinary };
+
+bool validNumberArray(const juce::var& array, bool pairs)
+{
+    const auto* values = array.getArray();
+    if (!values || values->size() > 2 * maxTimelineFrames ||
+        (pairs && (values->size() % 2) != 0))
+        return false;
+    return std::all_of(values->begin(), values->end(), isNumber);
+}
+
+bool validLegacyArrays(const juce::var& json)
+{
+    for (const auto* key : {"playbackRegionRanges", "replaceRanges", "segmentChunkRanges"}) {
+        if (!json.hasProperty(key))
+            continue;
+        const auto ranges = json.getProperty(key, {});
+        if (!ranges.isArray() || ranges.size() > maxTimelineFrames)
+            return false;
+        for (const auto& pair : *ranges.getArray())
+            if (pair.size() != 2 || !validNumberArray(pair, true))
+                return false;
+    }
+    if (json.hasProperty("pitchData")) {
+        const auto pitch = json.getProperty("pitchData", {});
+        if (!pitch.isObject())
+            return false;
+        for (const auto* key : {"f0", "rawF0", "cleanedF0", "denseF0", "baseF0", "basePitch",
+                                "deltaPitch", "voicedMask", "vadMask"})
+            if (pitch.hasProperty(key) && !pitch.getProperty(key, {}).isString())
+                return false;
+        for (const auto* key : {"voicedMask", "vadMask"}) {
+            const auto mask = pitch.getProperty(key, "").toString();
+            if (mask.length() > maxTimelineFrames + 1 || !mask.containsOnly("01"))
+                return false;
+        }
+    }
+    if (json.hasProperty("segmentDebugChunks")) {
+        const auto chunks = json.getProperty("segmentDebugChunks", {});
+        if (!chunks.isArray() || chunks.size() > maxTimelineFrames)
+            return false;
+        juce::int64 total = 0;
+        for (const auto& chunk : *chunks.getArray()) {
+            if (!chunk.isObject())
+                return false;
+            if (!chunk.hasProperty("events"))
+                continue;
+            const auto events = chunk.getProperty("events", {});
+            total += events.size();
+            if (!events.isArray() || total > maxTimelineFrames)
+                return false;
+            for (const auto& event : *events.getArray())
+                if (!event.isObject())
+                    return false;
+        }
+    }
+    return true;
+}
+
+bool validArchiveMetadata(const juce::var& metadata, MetadataKind kind)
+{
+    // Binary audio and mel have their own validated sections. Never let
+    // untrusted dimensions in JSON allocate the standalone cache buffers.
+    if (!metadata.isObject() ||
+        (kind != MetadataKind::legacyJson && (metadata.hasProperty("waveform") ||
+         metadata.hasProperty("originalWaveform") || metadata.hasProperty("melSpectrogram"))))
+        return false;
+    const auto notes = metadata.getProperty("notes", juce::var());
+    if ((metadata.hasProperty("notes") && !notes.isArray()) ||
+        !integerWithin(metadata.getProperty("formatVersion", 1), 1, ProjectSerializer::FORMAT_VERSION) ||
+        !integerWithin(metadata.getProperty("sampleRate", 44100), 0, 768000) ||
+        !isNumber(metadata.getProperty("timelineOffsetSeconds", 0.0)))
+        return false;
+    const double rate = metadata.getProperty("sampleRate", 44100);
+    const double offset = metadata.getProperty("timelineOffsetSeconds", 0.0);
+    if (kind == MetadataKind::compactBinary && (!metadata.hasProperty("formatVersion") ||
+        !notes.isArray() || !metadata.hasProperty("sampleRate") || rate <= 0))
+        return false;
+    if (std::abs(offset) * (rate > 0 ? rate : 44100) / HOP_SIZE >
+            std::numeric_limits<int>::max())
+        return false;
+    if (kind == MetadataKind::legacyJson && !validLegacyArrays(metadata))
+        return false;
+
+    // fromJson can reconstruct missing per-note contours. Bound both a
+    // single note and the total, even for malicious overlapping spans.
+    juce::int64 totalFrames = 0;
+    if (const auto* list = notes.getArray()) {
+        if (list->size() > 262144)
+            return false;
+        for (const auto& note : *list) {
+            if (!note.isObject())
+                return false;
+            if (kind == MetadataKind::legacyJson) {
+                for (const auto* key : {"warpAnchors", "alignSourceAnchors", "alignTargetAnchors"})
+                    if (note.hasProperty(key) && !validNumberArray(note.getProperty(key, {}), true))
+                        return false;
+                if (note.hasProperty("unisonSourceDelta") &&
+                    !validNumberArray(note.getProperty("unisonSourceDelta", {}), false))
+                    return false;
+            }
+            for (const auto* key : {"startFrame", "endFrame", "srcStartFrame", "srcEndFrame",
+                                    "alignSourceStart", "alignSourceEnd", "alignTargetStart", "alignTargetEnd"})
+                if (!integerWithin(note.getProperty(key, 0), -maxTimelineFrames, maxTimelineFrames))
+                    return false;
+            const int start = note.getProperty("startFrame", 0);
+            const int end = note.getProperty("endFrame", 0);
+            totalFrames += std::max(0, end - start);
+            if (totalFrames > 8 * maxTimelineFrames)
+                return false;
+        }
+    }
+    return true;
+}
+
+void publishProject(Project& destination, Project&& decoded)
+{
+    const auto shared = destination.getMacroParameters();
+    *shared = std::move(*decoded.getMacroParameters());
+    decoded.setMacroParameters(shared);
+    destination = std::move(decoded);
 }
 
 bool writeFloatVector(juce::OutputStream& out, const std::vector<float>& values)
@@ -51,8 +245,9 @@ bool writeFloatVector(juce::OutputStream& out, const std::vector<float>& values)
 
 bool readFloatVector(juce::InputStream& in, std::vector<float>& values)
 {
-    const auto count = in.readInt64();
-    if (count < 0 || count > std::numeric_limits<int>::max())
+    juce::int64 count;
+    if (!readCount(in, count, sizeof(float)) ||
+        count > std::numeric_limits<int>::max() / 4)
         return false;
 
     values.resize(static_cast<size_t>(count));
@@ -76,8 +271,8 @@ bool writeBoolVector(juce::OutputStream& out, const std::vector<bool>& values)
 
 bool readBoolVector(juce::InputStream& in, std::vector<bool>& values)
 {
-    const auto count = in.readInt64();
-    if (count < 0 || count > std::numeric_limits<int>::max())
+    juce::int64 count;
+    if (!readCount(in, count, 1))
         return false;
 
     values.assign(static_cast<size_t>(count), false);
@@ -103,9 +298,12 @@ bool writeAudioBuffer(juce::OutputStream& out,
 
 bool readAudioBuffer(juce::InputStream& in, juce::AudioBuffer<float>& buffer)
 {
+    if (in.getNumBytesRemaining() < 8)
+        return false;
     const int channels = in.readInt();
     const int samples = in.readInt();
-    if (channels < 0 || samples < 0)
+    if (channels < 0 || channels > 256 || samples < 0 ||
+        (channels == 0 && samples != 0))
         return false;
 
     const auto bytes = static_cast<juce::int64>(samples) *
@@ -126,8 +324,8 @@ bool readAudioBuffer(juce::InputStream& in, juce::AudioBuffer<float>& buffer)
 
 bool readMel(juce::InputStream& in, std::vector<std::vector<float>>& mel)
 {
-    const auto frames = in.readInt64();
-    if (frames < 0 || frames > std::numeric_limits<int>::max())
+    juce::int64 frames;
+    if (!readCount(in, frames, 8))
         return false;
 
     mel.resize(static_cast<size_t>(frames));
@@ -148,15 +346,52 @@ bool ProjectSerializer::saveToFile(const Project& project, const juce::File& fil
 }
 
 bool ProjectSerializer::loadFromFile(Project& project, const juce::File& file) {
-    auto jsonString = file.loadFileAsString();
-    if (jsonString.isEmpty())
-        return false;
+    return fromLegacyJson(project, file.loadFileAsString());
+}
 
-    auto json = juce::JSON::parse(jsonString);
-    if (!json.isObject())
-        return false;
+juce::var ProjectSerializer::parseLegacyObject(const void* data, size_t sizeInBytes)
+{
+    if (!data || sizeInBytes == 0 ||
+        sizeInBytes > static_cast<size_t>(std::numeric_limits<int>::max()))
+        return {};
+    const auto* text = static_cast<const char*>(data);
+    if (text[sizeInBytes - 1] == 0)
+        --sizeInBytes; // Some host versions included the string terminator.
+    if (sizeInBytes >= 3 && std::memcmp(text, "\xef\xbb\xbf", 3) == 0) {
+        text += 3;
+        sizeInBytes -= 3;
+    }
+    if (sizeInBytes == 0 || std::memchr(text, 0, sizeInBytes) ||
+        !hasObjectEnvelope(text, sizeInBytes) ||
+        !juce::CharPointer_UTF8::isValidString(text, static_cast<int>(sizeInBytes)))
+        return {};
+    return juce::JSON::parse(juce::String::fromUTF8(text, static_cast<int>(sizeInBytes)));
+}
 
-    return fromJson(project, json);
+bool ProjectSerializer::fromLegacyJson(Project& destination, const void* data, size_t sizeInBytes)
+{
+    return fromLegacyJson(destination, parseLegacyObject(data, sizeInBytes));
+}
+
+bool ProjectSerializer::fromLegacyJson(Project& destination, const juce::String& text)
+{
+    // Already decoded by JUCE. Avoid another copy of a potentially large backup.
+    if (!hasObjectEnvelope(text.toRawUTF8(), text.getNumBytesAsUTF8()))
+        return false;
+    return fromLegacyJson(destination, juce::JSON::parse(text));
+}
+
+bool ProjectSerializer::fromLegacyJson(Project& destination, const juce::var& json)
+{
+    const auto shared = destination.getMacroParameters();
+    if (!shared || !json.isObject())
+        return false;
+    Project decoded;
+    decoded.setMacroParameters(std::make_shared<MacroParameters>(*shared));
+    if (!fromJson(decoded, json))
+        return false;
+    publishProject(destination, std::move(decoded));
+    return true;
 }
 
 juce::var ProjectSerializer::toJson(const Project& project,
@@ -326,12 +561,20 @@ juce::var ProjectSerializer::toJson(const Project& project,
 }
 
 bool ProjectSerializer::fromJson(Project& project, const juce::var& json) {
-    if (!json.isObject())
-        return false;
+    return validArchiveMetadata(json, MetadataKind::legacyJson) && applyJson(project, json);
+}
 
-    const int formatVersion =
-        static_cast<int>(json.getProperty("formatVersion", 1));
-    if (formatVersion < 1 || formatVersion > FORMAT_VERSION)
+bool ProjectSerializer::applyJson(Project& project, const juce::var& json) {
+    // Public fromJson also updates live editor metadata. Decode optional
+    // payloads first and preserve existing audio when those keys are absent.
+    juce::AudioBuffer<float> waveform, original;
+    std::vector<std::vector<float>> mel;
+    if ((json.hasProperty("waveform") &&
+         !audioBufferFromJson(waveform, json.getProperty("waveform", {}))) ||
+        (json.hasProperty("originalWaveform") &&
+         !audioBufferFromJson(original, json.getProperty("originalWaveform", {}))) ||
+        (json.hasProperty("melSpectrogram") &&
+         !melSpectrogramFromJson(mel, json.getProperty("melSpectrogram", {}))))
         return false;
 
     // Metadata
@@ -527,12 +770,16 @@ bool ProjectSerializer::fromJson(Project& project, const juce::var& json) {
     if (pitchDataVar.isObject()) {
         pitchDataFromJson(audioData, pitchDataVar);
     }
-    audioBufferFromJson(audioData.waveform,
-                        json.getProperty("waveform", juce::var()));
-    audioBufferFromJson(audioData.originalWaveform,
-                        json.getProperty("originalWaveform", juce::var()));
-    melSpectrogramFromJson(audioData.melSpectrogram,
-                           json.getProperty("melSpectrogram", juce::var()));
+    if (json.hasProperty("waveform"))
+        audioData.waveform = std::move(waveform);
+    if (json.hasProperty("originalWaveform")) {
+        audioData.originalWaveform = std::move(original);
+        audioData.deferredMel.reset();
+    }
+    if (json.hasProperty("melSpectrogram")) {
+        audioData.melSpectrogram = std::move(mel);
+        audioData.deferredMel.reset();
+    }
     audioData.segmentChunkRanges.clear();
     if (auto *ranges = json.getProperty("segmentChunkRanges", juce::var())
                            .getArray()) {
@@ -640,18 +887,16 @@ bool ProjectSerializer::toBinaryArchive(const Project& project,
                           juce::JSON::toString(toJson(project, false, false), false));
 }
 
-bool ProjectSerializer::toBinaryArchive(const Project& project,
-                                        juce::OutputStream& out,
-                                        BinaryArchiveMode mode,
-                                        const juce::String& metadataJson,
-                                        const AudioData* waveformSource)
+namespace
+{
+bool writeArchive(const Project& project, juce::OutputStream& out,
+                  ProjectSerializer::BinaryArchiveMode mode,
+                  const juce::String& metadataJson, const AudioData& source,
+                  const WaveformBlocks* blocks)
 {
     const auto& audioData = project.getAudioData();
-    // A plug-in save during synthesis supplies frozen edit curves plus the
-    // last complete waveform for this same take. Never read the worker's audio.
-    const auto& source = waveformSource ? *waveformSource : audioData;
     const bool includeSourceDerivedData =
-        mode == BinaryArchiveMode::selfContained;
+        mode != ProjectSerializer::BinaryArchiveMode::hostBackedARA;
     // The mel spectrogram is a pure function of originalWaveform, so v10+
     // archives omit it (~8MB for a 3 minute take) and rebuild it on load.
     const int archiveFlags =
@@ -661,14 +906,21 @@ bool ProjectSerializer::toBinaryArchive(const Project& project,
             : 0;
 
     if (!out.writeInt(static_cast<int>(kProjectArchiveMagic)) ||
-        !out.writeInt(kProjectArchiveVersion) ||
+        !out.writeInt(blocks ? kBlockArchiveVersion : kRawArchiveVersion) ||
         !out.writeInt(archiveFlags) ||
-        !writeString(out, metadataJson) ||
-        (includeSourceDerivedData &&
-         !writeAudioBuffer(out, source.waveform)) ||
-        (includeSourceDerivedData &&
-         !writeAudioBuffer(out, source.originalWaveform)) ||
-        !writeFloatVector(out, audioData.f0) ||
+        !writeString(out, metadataJson))
+        return false;
+
+    if (blocks) {
+        if (!blocks->write(out, source.originalWaveform, source.waveform))
+            return false;
+    } else if (includeSourceDerivedData &&
+               (!writeAudioBuffer(out, source.waveform) ||
+                !writeAudioBuffer(out, source.originalWaveform))) {
+        return false;
+    }
+
+    if (!writeFloatVector(out, audioData.f0) ||
         !writeFloatVector(out, audioData.rawF0) ||
         !writeFloatVector(out, audioData.cleanedF0) ||
         !writeFloatVector(out, audioData.denseF0) ||
@@ -715,22 +967,88 @@ bool ProjectSerializer::toBinaryArchive(const Project& project,
 
     return true;
 }
+} // namespace
 
-bool ProjectSerializer::fromBinaryArchive(Project& project, const void* data,
-                                          size_t sizeInBytes)
+bool ProjectSerializer::toBinaryArchive(const Project& project,
+                                        juce::OutputStream& out,
+                                        BinaryArchiveMode mode,
+                                        const juce::String& metadataJson,
+                                        const AudioData* waveformSource)
 {
-    if (!data || sizeInBytes < 8)
+    // A plug-in save during synthesis supplies frozen edit curves plus the
+    // last complete waveform for this same take. Never read the worker's audio.
+    const auto& source = waveformSource ? *waveformSource : project.getAudioData();
+    WaveformBlocks blocks;
+    const bool compact = mode == BinaryArchiveMode::compactSelfContained &&
+                         blocks.plan(source.originalWaveform, source.waveform);
+    return writeArchive(project, out, mode, metadataJson, source, compact ? &blocks : nullptr);
+}
+
+bool ProjectSerializer::WaveformPlanCache::matches(
+    const std::shared_ptr<const Project>& snapshot) const noexcept
+{
+    // Compare both the shared owner and the pointee. Aliasing shared_ptrs may
+    // refer to different projects, and an allocator can reuse a dead address.
+    return snapshot && !source.owner_before(snapshot) && !snapshot.owner_before(source) &&
+           source.lock() == snapshot;
+}
+
+bool ProjectSerializer::toBinaryArchive(const std::shared_ptr<const Project>& snapshot,
+                                        juce::MemoryOutputStream& out,
+                                        BinaryArchiveMode mode,
+                                        const juce::String& metadataJson,
+                                        WaveformPlanCache& cache)
+{
+    if (!snapshot)
+        return false;
+    if (mode != BinaryArchiveMode::compactSelfContained)
+        return toBinaryArchive(*snapshot, out, mode, metadataJson);
+
+    const auto& source = snapshot->getAudioData();
+    const auto start = static_cast<size_t>(out.getPosition());
+    const auto metadataBytes = metadataJson.getNumBytesAsUTF8();
+    if (!cache.matches(snapshot)) {
+        auto blocks = std::make_shared<WaveformBlocks>();
+        if (!blocks->plan(source.originalWaveform, source.waveform))
+            blocks.reset(); // Cache the v10 fallback decision as well.
+        cache.source = snapshot;
+        cache.blocks = std::move(blocks);
+        cache.payloadBytes = 0;
+    } else if (cache.blocks && cache.payloadBytes > 0) {
+        // Only the metadata can change for this exact snapshot. Use the
+        // previous successful write as the size oracle, including a host
+        // prefix if present. JUCE reserves one extra byte for a terminator.
+        const auto available = std::numeric_limits<size_t>::max() - start;
+        if (metadataBytes < available && cache.payloadBytes < available - metadataBytes)
+            out.preallocate(start + metadataBytes + cache.payloadBytes);
+    }
+
+    if (!writeArchive(*snapshot, out, mode, metadataJson, source, cache.blocks.get()))
+        return false;
+    cache.payloadBytes = static_cast<size_t>(out.getPosition()) - start - metadataBytes;
+    return true;
+}
+
+bool ProjectSerializer::fromBinaryArchive(Project& destination, const void* data,
+                                          size_t sizeInBytes, MelRestore mel)
+{
+    if (!data || sizeInBytes < 8 ||
+        sizeInBytes > static_cast<size_t>(std::numeric_limits<juce::int64>::max()))
         return false;
 
     juce::MemoryInputStream in(data, sizeInBytes, false);
     if (static_cast<std::uint32_t>(in.readInt()) != kProjectArchiveMagic)
         return false;
     const int archiveVersion = in.readInt();
-    if (archiveVersion < 1 || archiveVersion > kProjectArchiveVersion)
+    if (archiveVersion < 1 || archiveVersion > kBlockArchiveVersion)
         return false;
 
     const int archiveFlags =
         archiveVersion >= 4 ? in.readInt() : kProjectArchiveHasOriginalWaveform;
+    const bool compact = archiveVersion == kBlockArchiveVersion;
+    if (compact && archiveFlags != (kProjectArchiveHasOriginalWaveform |
+                                    kProjectArchiveHasRenderedWaveform))
+        return false;
     const bool hasOriginalWaveform =
         (archiveFlags & kProjectArchiveHasOriginalWaveform) != 0;
     // Versions before 7 always stored the rendered project waveform.
@@ -743,23 +1061,28 @@ bool ProjectSerializer::fromBinaryArchive(Project& project, const void* data,
         archiveVersion < 6 ||
         (archiveFlags & kProjectArchiveHasMelSpectrogram) != 0;
 
-    const auto metadataJson = readString(in);
-    auto metadata = juce::JSON::parse(metadataJson);
-    if (!metadata.isObject() || !fromJson(project, metadata))
+    // A truncated archive must leave the caller's project and any linked
+    // tracks untouched. Stage even the shared macro settings until success.
+    const auto shared = destination.getMacroParameters();
+    if (!shared)
         return false;
+    Project project;
+    project.setMacroParameters(std::make_shared<MacroParameters>(*shared));
+    {
+        const auto metadata = juce::JSON::parse(readString(in));
+        const auto kind = compact ? MetadataKind::compactBinary : MetadataKind::binary;
+        if (!validArchiveMetadata(metadata, kind) || !applyJson(project, metadata))
+            return false;
+    }
 
     auto& audioData = project.getAudioData();
-    if (hasRenderedWaveform) {
-        if (!readAudioBuffer(in, audioData.waveform))
+    WaveformBlocks blocks;
+    if (compact) {
+        if (!blocks.readLayout(in))
             return false;
-    } else {
-        audioData.waveform.setSize(0, 0);
-    }
-    if (hasOriginalWaveform) {
-        if (!readAudioBuffer(in, audioData.originalWaveform))
-            return false;
-    } else {
-        audioData.originalWaveform.setSize(0, 0);
+    } else if ((hasRenderedWaveform && !readAudioBuffer(in, audioData.waveform)) ||
+               (hasOriginalWaveform && !readAudioBuffer(in, audioData.originalWaveform))) {
+        return false;
     }
     if (!readFloatVector(in, audioData.f0))
         return false;
@@ -794,21 +1117,22 @@ bool ProjectSerializer::fromBinaryArchive(Project& project, const void* data,
         audioData.melSpectrogram.clear();
     }
 
-    const auto debugChunkCount = in.readInt64();
-    if (debugChunkCount < 0 ||
-        debugChunkCount > std::numeric_limits<int>::max())
+    juce::int64 debugChunkCount;
+    if (!readCount(in, debugChunkCount, 24)) // four ints and the event count
         return false;
     audioData.segmentDebugChunks.clear();
     audioData.segmentDebugChunks.reserve(static_cast<size_t>(debugChunkCount));
     for (juce::int64 i = 0; i < debugChunkCount; ++i) {
+        if (in.getNumBytesRemaining() < 24)
+            return false;
         AudioData::SegmentDebugChunk chunk;
         chunk.chunkIndex = in.readInt();
         chunk.startFrame = in.readInt();
         chunk.endFrame = in.readInt();
         chunk.shortRestThreshold = in.readInt();
 
-        const auto eventCount = in.readInt64();
-        if (eventCount < 0 || eventCount > std::numeric_limits<int>::max())
+        juce::int64 eventCount;
+        if (!readCount(in, eventCount, 25)) // four ints, two floats and a bool
             return false;
         chunk.events.reserve(static_cast<size_t>(eventCount));
         for (juce::int64 eventIndex = 0; eventIndex < eventCount;
@@ -826,8 +1150,8 @@ bool ProjectSerializer::fromBinaryArchive(Project& project, const void* data,
         audioData.segmentDebugChunks.push_back(std::move(chunk));
     }
 
-    const auto noteCount = in.readInt64();
-    if (noteCount < 0 || noteCount > std::numeric_limits<int>::max() ||
+    juce::int64 noteCount;
+    if (!readCount(in, noteCount, archiveVersion >= 9 ? 32 : 24) ||
         static_cast<size_t>(noteCount) != project.getNotes().size())
         return false;
 
@@ -862,6 +1186,8 @@ bool ProjectSerializer::fromBinaryArchive(Project& project, const void* data,
         // processed-region composite remain authoritative.
         bool hadLegacySynthWaveform = false;
         if (archiveVersion <= 7) {
+            if (in.getNumBytesRemaining() < 4)
+                return false;
             in.readInt(); // obsolete synth preroll
             std::vector<float> obsoleteSynthWaveform;
             if (!readFloatVector(in, obsoleteSynthWaveform))
@@ -899,6 +1225,13 @@ bool ProjectSerializer::fromBinaryArchive(Project& project, const void* data,
         }
     }
 
+    // Only expand compact data after validating the entire archive, including
+    // edit vectors and the last note. Truncation must not allocate a long take.
+    if (in.getNumBytesRemaining() != 0)
+        return false;
+    if (compact)
+        blocks.restore(audioData.originalWaveform, audioData.waveform);
+
     if (audioData.baseF0.empty())
         audioData.baseF0 = audioData.f0;
     if (audioData.rawF0.empty()) {
@@ -913,27 +1246,48 @@ bool ProjectSerializer::fromBinaryArchive(Project& project, const void* data,
         audioData.cleanedF0 = audioData.rawF0;
     // Keep missing denseF0 absent. Saved f0 may already include pitch edits.
 
-    // v10+ archives omit the mel spectrogram, which is a deterministic
-    // function of the pristine source waveform. Rebuild it with exactly the
-    // parameters EditorController analysed with. Host-backed ARA archives
-    // carry no originalWaveform and are hydrated from the host instead.
-    if (audioData.melSpectrogram.empty() &&
-        audioData.originalWaveform.getNumChannels() > 0 &&
-        audioData.originalWaveform.getNumSamples() > 0) {
-        const int melSampleRate =
-            audioData.sampleRate > 0 ? audioData.sampleRate : 44100;
-        // Timeline padding was stored as zero mel frames by repadMel().
-        const int offsetFrames = static_cast<int>(std::llround(
-            audioData.timelineOffsetSeconds * melSampleRate / HOP_SIZE));
-        MelSpectrogram melComputer(melSampleRate, N_FFT, HOP_SIZE, NUM_MELS,
-                                   FMIN, FMAX);
-        audioData.melSpectrogram = melComputer.compute(
-            audioData.originalWaveform.getReadPointer(selectAnalysisChannel(audioData.originalWaveform)),
-            audioData.originalWaveform.getNumSamples(), offsetFrames);
-    }
+    if (mel == MelRestore::immediate)
+        restoreMel(audioData);
+    else if (audioData.melSpectrogram.empty() && audioData.originalWaveform.getNumChannels() > 0 &&
+             audioData.originalWaveform.getNumSamples() > 0)
+        audioData.deferredMel = std::make_shared<AudioData::DeferredMel>(
+            audioData.originalWaveform.getNumSamples() / HOP_SIZE + 1);
 
     project.setModified(false);
+    publishProject(destination, std::move(project));
     return true;
+}
+
+std::vector<std::vector<float>> ProjectSerializer::computeSourceMel(const AudioData& audio)
+{
+    const auto& source = audio.originalWaveform;
+    if (source.getNumChannels() == 0 || source.getNumSamples() == 0)
+        return {};
+    const int rate = audio.sampleRate > 0 ? audio.sampleRate : 44100;
+    // Preserve the archive convention of true zero frames for timeline padding.
+    const int offsetFrames = static_cast<int>(std::llround(
+        audio.timelineOffsetSeconds * rate / HOP_SIZE));
+    MelSpectrogram computer(rate, N_FFT, HOP_SIZE, NUM_MELS, FMIN, FMAX);
+    return computer.compute(source.getReadPointer(selectAnalysisChannel(source)),
+                            source.getNumSamples(), offsetFrames);
+}
+
+const std::vector<std::vector<float>>& ProjectSerializer::sourceMel(const AudioData& audio)
+{
+    if (!audio.deferredMel)
+        return audio.melSpectrogram;
+    auto& cache = *audio.deferredMel;
+    std::call_once(cache.ready, [&] { cache.source = computeSourceMel(audio); });
+    return cache.source;
+}
+
+void ProjectSerializer::restoreMel(AudioData& audio)
+{
+    if (audio.deferredMel && audio.melSpectrogram.empty())
+        audio.melSpectrogram = sourceMel(audio);
+    else if (audio.melSpectrogram.empty())
+        audio.melSpectrogram = computeSourceMel(audio);
+    audio.deferredMel.reset();
 }
 
 juce::var ProjectSerializer::noteToJson(const Note& note,
@@ -957,7 +1311,14 @@ juce::var ProjectSerializer::noteToJson(const Note& note,
             obj->setProperty("unisonTargetMidi", note.getUnisonTargetMidi());
             if (!note.hasLegacyUnisonTarget())
                 obj->setProperty("naturalUnison", true);
-            obj->setProperty("unisonTargetDelta", floatArrayToString(note.getUnisonTargetDelta(), 4));
+            // Old binary tracks with no separate automatic target recover it
+            // from the exact baked vector below the JSON. Writing a rounded
+            // duplicate here can trigger a new double render after reload.
+            // Keep a distinct target when the user has drawn over it.
+            const bool useBakedTarget = !includePitchData && note.hasLegacyUnisonTarget() &&
+                                        note.getUnisonTargetDelta() == note.getBakedDeltaPitch();
+            obj->setProperty("unisonTargetDelta", useBakedTarget ? juce::String{} :
+                             floatArrayToString(note.getUnisonTargetDelta(), 4));
         }
         juce::Array<juce::var> delta;
         for (float v : note.getUnisonSourceDelta())
@@ -1277,31 +1638,80 @@ juce::var ProjectSerializer::audioBufferToJson(const juce::AudioBuffer<float>& b
     return juce::var(obj);
 }
 
+namespace
+{
+constexpr int maxJsonFloats = std::numeric_limits<int>::max() / static_cast<int>(sizeof(float));
+
+// Count values before allocating a buffer. A short or sparse string cannot
+// justify large dimensions, even if the product fits a machine integer.
+bool hasFloatCount(const juce::var& data, size_t expected)
+{
+    if (!data.isString())
+        return false;
+    const auto text = data.toString();
+    if (expected > (text.getNumBytesAsUTF8() + 1) / 2)
+        return false;
+    auto cursor = text.getCharPointer().findEndOfWhitespace();
+    while (!cursor.isEmpty()) {
+        if (expected == 0)
+            return false;
+        --expected;
+        int length = 0, exponent = 0;
+        while (!cursor.isEmpty() && !cursor.isWhitespace()) {
+            if (++length > 64 || (exponent != 0 && ++exponent > 6))
+                return false;
+            if (*cursor == 'E' || *cursor == 'e')
+                exponent = 1;
+            ++cursor;
+        }
+        cursor = cursor.findEndOfWhitespace();
+    }
+    return expected == 0;
+}
+
+// Use JUCE's getFloatValue conversion without allocating a String per sample.
+template <typename Store>
+bool readFloatText(const juce::String& text, size_t count, Store store)
+{
+    auto cursor = text.getCharPointer();
+    for (size_t i = 0; i < count; ++i) {
+        cursor = cursor.findEndOfWhitespace();
+        const auto start = cursor;
+        const double value = juce::CharacterFunctions::readDoubleValue(cursor);
+        if (cursor == start || (!cursor.isEmpty() && !cursor.isWhitespace()) ||
+            !std::isfinite(value) || std::abs(value) > std::numeric_limits<float>::max())
+            return false;
+        store(i, static_cast<float>(value));
+    }
+    return cursor.findEndOfWhitespace().isEmpty();
+}
+} // namespace
+
 bool ProjectSerializer::audioBufferFromJson(juce::AudioBuffer<float>& buffer, const juce::var& json) {
     if (!json.isObject())
         return false;
 
-    auto* data = json.getProperty("data", juce::var()).getArray();
-    if (!data)
+    const auto payload = json.getProperty("data", {});
+    const auto* data = payload.getArray();
+    if (!data || !integerWithin(json.getProperty("channels", data->size()), 0, 256) ||
+        static_cast<int>(json.getProperty("channels", data->size())) != data->size() ||
+        !integerWithin(json.getProperty("samples", 0), 0, maxJsonFloats))
         return false;
 
-    const int channels = std::max(0, static_cast<int>(
-        json.getProperty("channels", data->size())));
-    const int samples = std::max(0, static_cast<int>(
-        json.getProperty("samples", 0)));
-    if (channels <= 0 || samples <= 0) {
-        buffer.setSize(0, 0);
-        return true;
-    }
+    const int channels = data->size();
+    const int samples = json.getProperty("samples", 0);
+    if (samples > 0 && (channels == 0 || channels > maxJsonFloats / samples))
+        return false;
+    for (const auto& channel : *data)
+        if (!hasFloatCount(channel, static_cast<size_t>(samples)))
+            return false;
 
     buffer.setSize(channels, samples, false, false, true);
-    buffer.clear();
-    for (int ch = 0; ch < std::min(channels, data->size()); ++ch) {
-        auto values = stringToFloatArray((*data)[ch].toString());
-        const int count = std::min(samples, static_cast<int>(values.size()));
-        if (count > 0)
-            std::copy(values.begin(), values.begin() + count,
-                      buffer.getWritePointer(ch));
+    for (int ch = 0; ch < channels && samples > 0; ++ch) {
+        auto* output = buffer.getWritePointer(ch);
+        if (!readFloatText((*data)[ch].toString(), static_cast<size_t>(samples),
+                           [output](size_t i, float value) { output[i] = value; }))
+            return false;
     }
     return true;
 }
@@ -1326,22 +1736,28 @@ juce::var ProjectSerializer::melSpectrogramToJson(const std::vector<std::vector<
 }
 
 bool ProjectSerializer::melSpectrogramFromJson(std::vector<std::vector<float>>& mel, const juce::var& json) {
-    if (!json.isObject())
+    if (!json.isObject() ||
+        !integerWithin(json.getProperty("frames", 0), 0, maxTimelineFrames + 1) ||
+        !integerWithin(json.getProperty("bins", 0), 0, maxJsonFloats))
         return false;
 
-    const int frames = std::max(0, static_cast<int>(json.getProperty("frames", 0)));
-    const int bins = std::max(0, static_cast<int>(json.getProperty("bins", 0)));
-    if (frames <= 0 || bins <= 0) {
+    const int frames = json.getProperty("frames", 0);
+    const int bins = json.getProperty("bins", 0);
+    if (frames > 0 && bins > maxJsonFloats / frames)
+        return false;
+    const auto count = static_cast<size_t>(frames) * static_cast<size_t>(bins);
+    const auto payload = json.getProperty("data", "");
+    if (!hasFloatCount(payload, count))
+        return false;
+    if (count == 0) {
         mel.clear();
         return true;
     }
 
-    auto flat = stringToFloatArray(json.getProperty("data", "").toString());
     mel.assign(static_cast<size_t>(frames), std::vector<float>(static_cast<size_t>(bins), 0.0f));
-    const size_t count = std::min(flat.size(), static_cast<size_t>(frames) * static_cast<size_t>(bins));
-    for (size_t i = 0; i < count; ++i)
-        mel[i / static_cast<size_t>(bins)][i % static_cast<size_t>(bins)] = flat[i];
-    return true;
+    return readFloatText(payload.toString(), count, [&](size_t i, float value) {
+        mel[i / static_cast<size_t>(bins)][i % static_cast<size_t>(bins)] = value;
+    });
 }
 
 juce::String ProjectSerializer::floatArrayToString(const std::vector<float>& arr, int precision) {
@@ -1397,9 +1813,8 @@ std::vector<bool> ProjectSerializer::stringToBoolArray(const juce::String& str) 
     std::vector<bool> result;
     result.reserve(static_cast<size_t>(str.length()));
 
-    for (int i = 0; i < str.length(); ++i) {
-        result.push_back(str[i] == '1');
-    }
+    for (auto cursor = str.getCharPointer(); !cursor.isEmpty(); ++cursor)
+        result.push_back(*cursor == '1');
 
     return result;
 }

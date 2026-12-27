@@ -2,6 +2,7 @@
 
 #include "InstanceRegistry.h"
 #include "PluginProcessor.h"
+#include "../Models/ProjectSerializer.h"
 #include "../Utils/PitchCurveProcessor.h"
 #include "../UI/IMainView.h"
 #include "../Utils/DoubleTuning.h"
@@ -709,11 +710,21 @@ bool UnisonCoordinator::deferRenderForDouble(std::uint64_t trackId)
 UnisonCoordinator::UnisonCoordinator()
 {
   InstanceRegistry::get().addChangeListener(this);
+  cleanup.startTimer(250);
 }
 
 UnisonCoordinator::~UnisonCoordinator()
 {
+  cleanup.stopTimer();
+  stopTimer();
   InstanceRegistry::get().removeChangeListener(this);
+}
+
+void UnisonCoordinator::CacheCleanup::timerCallback()
+{
+  InstanceRegistry::get().visitOwners([](void *owner) {
+    static_cast<PitchNetAudioProcessor *>(owner)->getRealtimeProcessor().collectRetiredCaches();
+  });
 }
 
 void UnisonCoordinator::changeListenerCallback(juce::ChangeBroadcaster *)
@@ -730,8 +741,41 @@ void UnisonCoordinator::timerCallback()
   update();
 }
 
+bool UnisonCoordinator::prepareAlignment(std::uint64_t id,
+                                          const std::shared_ptr<const Project> &playback,
+                                          const std::shared_ptr<const Project> &guide)
+{
+  if (!playback || !guide || !playback->getAudioData().deferredMel ||
+      !guide->getAudioData().alignFeatures.empty() || guide->getNotes().empty())
+    return false;
+  auto &pending = preparingAlignment[id];
+  if (const auto job = pending.lock(); job && job->playback.lock() == playback && job->guide.lock() == guide)
+    return true;
+  // Neither the queue nor the coordinator owns a retired take. A dismissed
+  // job expires even if the snapshot changed without a new note revision.
+  auto job = std::make_shared<AlignmentJob>(AlignmentJob{playback, guide});
+  pending = job;
+  if (!alignmentWorkers)
+    alignmentWorkers = PitchNetAudioProcessor::acquireHeadlessWorkers();
+  alignmentWorkers->addJob([id, job] {
+    const auto source = job->playback.lock();
+    const auto current = job->guide.lock();
+    if (!source || !current)
+      return;
+    const auto &data = source->getAudioData();
+    auto features = TimingAligner::fromMel(ProjectSerializer::computeSourceMel(data), data.voicedMask);
+    InstanceRegistry::get().publishAlignment(id, source, current, std::move(features.data));
+  });
+  return true;
+}
+
 void UnisonCoordinator::update()
 {
+  for (auto it = preparingAlignment.begin(); it != preparingAlignment.end();)
+    if (it->second.expired())
+      it = preparingAlignment.erase(it);
+    else
+      ++it;
   const auto entries = InstanceRegistry::get().list();
   // Drop the fingerprints when a processor is removed from the host.
   for (auto it = applied.begin(); it != applied.end();)
@@ -752,6 +796,7 @@ void UnisonCoordinator::update()
   };
 
   bool needsRetry = false;
+  std::set<std::uint64_t> awaitingAlignment;
   for (const auto &entry : entries)
   {
     const InstanceRegistry::Entry *lead = nullptr;
@@ -766,6 +811,19 @@ void UnisonCoordinator::update()
       continue;
     const bool on = lead != nullptr && lead->unisonOn && leadNotes != nullptr;
     const bool timingOn = lead != nullptr && lead->timingOn && leadNotes != nullptr;
+    if (on || timingOn)
+    {
+      // A closed insert can play before its analysis is needed. Never let a
+      // partially prepared pair fall back to a different alignment algorithm.
+      const bool leadPending = prepareAlignment(lead->id, lead->snapshot, lead->notes);
+      const bool doublePending = prepareAlignment(entry.id, entry.snapshot, entry.notes);
+      if (leadPending || doublePending)
+      {
+        awaitingAlignment.insert(entry.id);
+        needsRetry = true;
+        continue;
+      }
+    }
 
     // Nothing to do for tracks that neither follow a lead nor still carry
     // notes that did.
@@ -861,7 +919,7 @@ void UnisonCoordinator::update()
   for (auto it = pendingRenders.begin(); it != pendingRenders.end();)
   {
     auto *owner = static_cast<PitchNetAudioProcessor *>(InstanceRegistry::get().ownerOf(*it));
-    if (owner && owner->isPluginRenderBusy())
+    if (owner && (awaitingAlignment.count(*it) || owner->isPluginRenderBusy()))
     {
       ++it;
       continue;

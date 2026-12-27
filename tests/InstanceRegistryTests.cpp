@@ -137,8 +137,30 @@ int main() {
   CHECK(list[0].snapshot == rendered && list[0].revision == audioRevision + 3);
   CHECK(list[0].notes->getNotes()[0].getMidiNote() == 60.0f);
 
+  // Alignment may finish after a take or just its staged notes changed.
+  // Preparing a guide never advances the revision that authorizes a render.
+  auto cold = std::make_shared<Project>(project);
+  cold->getAudioData().melSpectrogram.clear();
+  registry.publish(a, *cold, cold);
+  const auto coldGuide = registry.list()[0].notes;
+  CHECK(!registry.publishAlignment(a, rendered, coldGuide, {1.0f}));
+  CHECK(!registry.publishAlignment(a, cold, latestGuide, {1.0f}));
+  const auto ticket = registry.publishNotes(a, *cold);
+  CHECK(!registry.publishAlignment(a, cold, coldGuide, {1.0f}));
+  auto stagedGuide = registry.list()[0].notes;
+  CHECK(registry.publishAlignment(a, cold, stagedGuide, {1.0f}));
+  CHECK(!registry.publishAlignment(a, cold, stagedGuide, {2.0f}));
+  CHECK(registry.list()[0].notesRevision == ticket);
+  CHECK(registry.list()[0].notes->getAudioData().alignFeatures == std::vector<float>{1.0f});
+  registry.publish(a, *rendered, rendered, ticket);
+  list = registry.list();
+  CHECK(list[0].snapshot == rendered && list[0].notesRevision == ticket);
+  CHECK(list[0].notes->getAudioData().alignFeatures == std::vector<float>{1.0f});
+  CHECK(!registry.publishAlignment(a, cold, list[0].notes, {2.0f}));
+
   // Removal; operations on a removed id are harmless.
   registry.remove(a);
+  CHECK(!registry.publishAlignment(a, rendered, list[0].notes, {2.0f}));
   CHECK(registry.list().size() == 1 && registry.ownerOf(a) == nullptr);
   registry.publish(a, project);
   registry.setTrackInfo(a, "gone", {}, false);

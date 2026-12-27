@@ -54,6 +54,14 @@ body { font-size: 10pt; line-height: 1.6; background: transparent; }
 
 /* Chapters */
 section.chapter { break-before: page; }
+.new-page { break-before: page; margin-top: 0; }
+.steps li { break-inside: avoid; }
+#chapter-1, #chapter-2, #chapter-7, #chapter-12 { line-height: 1.48; }
+#chapter-1 h3, #chapter-2 h3, #chapter-12 h3 { margin-top: 4mm; }
+#chapter-1 .grid2 h4, #chapter-12 .grid2 h4 { margin-top: 0; }
+#chapter-2 table { margin: 2mm 0 3mm; }
+#chapter-2 .paths td, #chapter-7 td { padding-block: 1.4mm; }
+#chapter-12 figure { max-width: 144mm; margin-inline: auto; }
 .kicker { font-size: 9pt; letter-spacing: 2px; text-transform: uppercase; color: var(--lavender); font-weight: 600; }
 h2 {
   display: table; padding-right: 1mm;

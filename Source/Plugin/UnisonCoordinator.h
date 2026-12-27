@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <set>
 #include <utility>
 #include <vector>
@@ -92,6 +93,21 @@ private:
   void timerCallback() override;
   void changeListenerCallback(juce::ChangeBroadcaster *) override;
   void update();
+
+  // One low-rate maintenance timer for the entire plug-in. Keep this
+  // independent of the lead-follow debounce and its short processing ticks.
+  struct CacheCleanup final : juce::Timer
+  {
+    void timerCallback() override;
+  } cleanup;
+
+  struct AlignmentJob {
+    std::weak_ptr<const Project> playback, guide;
+  };
+  bool prepareAlignment(std::uint64_t id, const std::shared_ptr<const Project> &playback,
+                        const std::shared_ptr<const Project> &guide);
+  std::map<std::uint64_t, std::weak_ptr<AlignmentJob>> preparingAlignment;
+  std::shared_ptr<juce::ThreadPool> alignmentWorkers;
 
   std::map<std::uint64_t, UnisonDetail::FollowState> applied;
   std::set<std::uint64_t> pendingRenders;

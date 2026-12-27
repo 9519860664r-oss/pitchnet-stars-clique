@@ -199,6 +199,28 @@ public:
     sendChangeMessage();
   }
 
+  // A background job only enriches the exact immutable guide it read. A
+  // re-recording, a staged edit or removal takes precedence over the job.
+  bool publishAlignment(std::uint64_t id, const std::shared_ptr<const Project> &playback,
+                        const std::shared_ptr<const Project> &guide, std::vector<float> features)
+  {
+    if (!playback || !guide || features.empty())
+      return false;
+    auto updated = guide->makeLightCopy(false, false);
+    updated->getAudioData().alignFeatures = std::move(features);
+    {
+      const std::lock_guard<std::mutex> lock(mutex);
+      auto *entry = find(id);
+      if (!entry || entry->snapshot != playback || entry->notes != guide)
+        return false;
+      entry->notes = std::move(updated);
+      // Enrichment is not an edit. A staged render keeps its ticket and
+      // will still be allowed to publish the matching audio.
+    }
+    sendChangeMessage();
+    return true;
+  }
+
   /** Publish just-edited notes (rendering has only started). */
   std::uint64_t publishNotes(std::uint64_t id, const Project &project)
   {
@@ -222,6 +244,16 @@ public:
   {
     const std::lock_guard<std::mutex> lock(mutex);
     return entries;
+  }
+
+  // Pin the owners against remove() for a non-blocking maintenance pass.
+  // The callback must not re-enter this registry.
+  template <class Visitor> void visitOwners(Visitor visit) const
+  {
+    const std::lock_guard<std::mutex> lock(mutex);
+    for (const auto &entry : entries)
+      if (entry.owner)
+        visit(entry.owner);
   }
 
   /** The owner of `id`, or nullptr once it has gone. */

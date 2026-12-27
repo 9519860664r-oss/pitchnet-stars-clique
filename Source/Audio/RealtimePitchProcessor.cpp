@@ -16,6 +16,25 @@ void RealtimePitchProcessor::waitForPendingUpdate() {
   if (computeThread && computeThread->joinable())
     computeThread->join();
   computeThread.reset();
+  collectRetiredCaches();
+}
+
+void RealtimePitchProcessor::collectRetiredCaches() {
+  const juce::CriticalSection::ScopedTryLockType sl(bufferLock);
+  if (!sl.isLocked() || cacheReaders.load() != 0)
+    return;
+
+  if (publishedCache && publishedCache->previous &&
+      completedFadeRevision.load() == publishedCache->revision) {
+    // A reader can enter immediately after the zero check. Never reset a
+    // shared_ptr in its view. Publish the same revision without the outgoing
+    // buffer and recheck readers *after* switching the pointer in installCache.
+    auto currentOnly = std::make_unique<PlaybackCache>(*publishedCache);
+    currentOnly->previous.reset();
+    installCache(std::move(currentOnly));
+  } else {
+    retiredCaches.clear();
+  }
 }
 
 void RealtimePitchProcessor::setProject(Project *proj) {
@@ -46,6 +65,8 @@ void RealtimePitchProcessor::detachProject(Project *proj) {
 }
 
 void RealtimePitchProcessor::prepareToPlay(double sr, int) {
+  // Serialise host-rate changes with invalidate() selecting a resampling rate.
+  const juce::ScopedLock workerLock(computeThreadLock);
   const bool sampleRateChanged = !juce::approximatelyEqual(sampleRate, sr);
   bool hasProject = false;
   {
@@ -72,10 +93,96 @@ void RealtimePitchProcessor::prepareToPlay(double sr, int) {
 
 bool RealtimePitchProcessor::processBlock(
     juce::AudioBuffer<float> &input, juce::AudioBuffer<float> &output,
-    const juce::AudioPlayHead::PositionInfo *posInfo,
-    std::shared_ptr<const ReplaceRanges::List> *playedRanges) {
-  if (playedRanges)
-    playedRanges->reset();
+    const juce::AudioPlayHead::PositionInfo *posInfo) {
+  const PlaybackBlock playback(*this);
+  return renderBlock(input, output, posInfo, playback.cache);
+}
+
+RealtimePitchProcessor::PlaybackBlock::PlaybackBlock(RealtimePitchProcessor &owner)
+    : processor(owner) {
+  ++processor.cacheReaders;
+  cache = processor.activeCache.load();
+}
+
+RealtimePitchProcessor::PlaybackBlock::~PlaybackBlock() {
+  --processor.cacheReaders;
+}
+
+const ReplaceRanges::List *RealtimePitchProcessor::PlaybackBlock::ranges() const {
+  return cache ? cache->ranges.get() : nullptr;
+}
+
+void RealtimePitchProcessor::PlaybackBlock::classifyMask(
+    const juce::AudioPlayHead::PositionInfo &pos, int length) {
+  mix = Mix::wet;
+  const auto *mask = ranges();
+  if (!mask || mask->empty() || length == 0)
+    return;
+  // Keep the host's exact mask time. The waveform cursor can independently
+  // compensate for a sample of host jitter, including across scratch slices.
+  rate = processor.sampleRate > 0.0 ? processor.sampleRate : 44100.0;
+  if (auto samples = pos.getTimeInSamples())
+    blockStart = static_cast<double>(*samples) / rate;
+  else if (auto seconds = pos.getTimeInSeconds())
+    blockStart = *seconds;
+  else
+    return;
+
+  const double blockEnd = blockStart + (length - 1) / rate;
+  const auto first = std::lower_bound(mask->begin(), mask->end(), blockStart,
+      [](const auto &range, double start) { return range.second + fade <= start; });
+  if (first == mask->end() || first->first - fade > blockEnd)
+    mix = Mix::dry;
+  else if (!(blockStart >= first->first && blockEnd <= first->second)) {
+    firstRange = static_cast<std::size_t>(first - mask->begin());
+    mix = Mix::fadeEdges;
+  }
+}
+
+bool RealtimePitchProcessor::PlaybackBlock::render(
+    juce::AudioBuffer<float> &block, juce::AudioBuffer<float> &dry,
+    const juce::AudioPlayHead::PositionInfo &pos, float dryWetPercent, bool tracePlayback) {
+  if (dry.getNumSamples() < block.getNumSamples() ||
+      dry.getNumChannels() < block.getNumChannels())
+    return false;
+  classifyMask(pos, block.getNumSamples());
+  // Trace compares the final output against the input even at 100% wet.
+  const bool maySkipDry = !tracePlayback && dryWetPercent == 100.0f && mix == Mix::wet &&
+                          (pos.getTimeInSamples() || pos.getTimeInSeconds());
+  return processor.renderBlock(block, block, &pos, cache, &dry, maySkipDry);
+}
+
+void RealtimePitchProcessor::PlaybackBlock::applyReplaceMask(
+    juce::AudioBuffer<float> &block, const juce::AudioBuffer<float> &dry) const {
+  if (mix == Mix::wet)
+    return;
+  const int n = block.getNumSamples();
+  const int channels = std::min(block.getNumChannels(), dry.getNumChannels());
+  if (mix == Mix::dry) {
+    for (int ch = 0; ch < channels; ++ch)
+      block.copyFrom(ch, 0, dry, ch, 0, n);
+    return;
+  }
+  const auto &mask = *ranges();
+  ReplaceRanges::FadeCursor cursor(mask.begin() + static_cast<std::ptrdiff_t>(firstRange),
+                                   mask.end(), fade);
+  for (int i = 0; i < n; ++i) {
+    const double t = blockStart + i / rate;
+    const double wet = cursor.wetAt(t);
+    if (wet >= 1.0)
+      continue;
+    const float w = static_cast<float>(wet);
+    for (int ch = 0; ch < channels; ++ch) {
+      auto *out = block.getWritePointer(ch);
+      out[i] = out[i] * w + dry.getSample(ch, i) * (1.0f - w);
+    }
+  }
+}
+
+bool RealtimePitchProcessor::renderBlock(
+    juce::AudioBuffer<float> &input, juce::AudioBuffer<float> &output,
+    const juce::AudioPlayHead::PositionInfo *posInfo, const PlaybackCache *cache,
+    juce::AudioBuffer<float> *dry, bool maySkipDry) {
   // Resolve the host playback position as an exact integer sample index.
   // Do NOT round-trip through seconds (samples -> seconds -> samples): the
   // float truncation that introduces makes the read pointer advance by
@@ -101,13 +208,6 @@ bool RealtimePitchProcessor::processBlock(
   // requested position and must not consult or advance the streaming cursor.
   const bool hostPlaying = posInfo && posInfo->getIsPlaying();
 
-  struct CacheRead {
-    explicit CacheRead(std::atomic<unsigned> &readers) : count(readers) { ++count; }
-    ~CacheRead() { --count; }
-    std::atomic<unsigned> &count;
-  };
-  const CacheRead cacheRead(cacheReaders);
-  const auto *cache = activeCache.load();
   const auto passThrough = [&] {
     if (&input != &output)
       output.makeCopyOf(input);
@@ -163,6 +263,12 @@ bool RealtimePitchProcessor::processBlock(
     int channelsToCopy =
         std::min(numChannels, processedBuffer.getNumChannels());
 
+    // Decide only after the actual cursor is known. A tail, channel mismatch
+    // or a partially dry mix keeps the original input available.
+    if (dry && (!maySkipDry || toCopy < numSamples || channelsToCopy < numChannels))
+      for (int ch = 0; ch < numChannels; ++ch)
+        dry->copyFrom(ch, 0, input, ch, 0, numSamples);
+
     for (int ch = 0; ch < channelsToCopy; ++ch) {
       output.copyFrom(ch, 0, processedBuffer, ch, static_cast<int>(posSamples),
                       toCopy);
@@ -206,11 +312,11 @@ bool RealtimePitchProcessor::processBlock(
       }
 
       swapFadeRemaining = std::max(0, swapFadeRemaining - toCopy);
+      if (swapFadeRemaining == 0)
+        completedFadeRevision.store(cache->revision);
     }
   }
 
-  if (playedRanges)
-    *playedRanges = cache->ranges;
   return true;
 }
 
@@ -234,6 +340,10 @@ void RealtimePitchProcessor::publishProcessedBuffer(
     }
     replacement->revision = ++nextCacheRevision;
   }
+  installCache(std::move(replacement));
+}
+
+void RealtimePitchProcessor::installCache(std::unique_ptr<PlaybackCache> replacement) {
   if (publishedCache)
     retiredCaches.push_back(std::move(publishedCache));
   publishedCache = std::move(replacement);
