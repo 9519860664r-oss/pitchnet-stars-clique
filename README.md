@@ -2,116 +2,123 @@
   <img src="docs/images/banner.png" alt="PitchNet Stars Clique Edition" width="100%">
 </p>
 
+<h1 align="center">PitchNet Stars Clique Edition</h1>
+
 <p align="center">
-  <img alt="Platform" src="https://img.shields.io/badge/Windows-VST3-C084FC?style=for-the-badge">
-  <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-AGPLv3-8098FF?style=for-the-badge"></a>
+  Free, open-source vocal pitch editor. Tune lead vocals and doubles together,<br>
+  with natural phrasing and fully offline processing.
 </p>
 
 <p align="center">
-  <b>PitchNet Stars Clique Edition · 1.0.0</b><br>
-  Memory Update R3 · 27 December 2026<br>
-  Edit vocal pitch and timing across tracks in FL&nbsp;Studio and REAPER. Match doubles to a lead while preserving each take’s vibrato and phrasing.
+  <a href="https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/tag/2026.12.27-memory-r3"><img alt="Version 1.0.0" src="https://img.shields.io/badge/Version-1.0.0-9B74E4?style=flat-square"></a>
+  <img alt="Windows x64 VST3" src="https://img.shields.io/badge/Windows%20x64-VST3-C084FC?style=flat-square">
+  <a href="LICENSE"><img alt="Code license AGPLv3" src="https://img.shields.io/badge/Code-AGPLv3-8098FF?style=flat-square"></a>
 </p>
 
 <p align="center">
-  <sub>Based on <a href="https://github.com/SessionLoops/PitchNet">PitchNet</a> by Session Loops and contributors, which is based on <a href="https://github.com/KCKT0112/HachiTune">HachiTune</a>. Modified by Goth Angel (Stars Clique).</sub>
+  <b>Memory Update · Windows package R3 · 27 December 2026</b><br>
+  <sub>Plugin version 1.0.0 · Prerelease · FL Studio / REAPER</sub>
 </p>
 
 <p align="center">
-  <a href="https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/download/2026.12.27-memory-r3/PitchNet-Memory-2026.12.27-Setup.exe"><b>Download Windows x64 installer</b></a> ·
-  <a href="https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/tag/2026.12.27-memory-r3">Release notes</a><br>
-  <a href="#system-requirements">System requirements</a> ·
-  <a href="#user-manual">User manual</a>
+  <a href="https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/download/2026.12.27-memory-r3/PitchNet-Memory-2026.12.27-Setup.exe"><img alt="Download for Windows" src="https://img.shields.io/badge/Download%20for%20Windows-EXE-8B5CF6?style=for-the-badge&logo=windows&logoColor=white"></a><br>
+  <a href="https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/download/2026.12.27-memory-r3/PitchNet-StarsClique-Manual-EN.pdf"><b>User Manual (EN)</b></a> ·
+  <a href="https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/download/2026.12.27-memory-r3/PitchNet-StarsClique-Manual-RU.pdf"><b>Руководство (RU)</b></a> ·
+  <a href="#system-requirements">System requirements</a>
+</p>
+
+<p align="center">
+  <sub>Based on <a href="https://github.com/SessionLoops/PitchNet">PitchNet</a> by Session Loops and contributors, derived from <a href="https://github.com/KCKT0112/HachiTune">HachiTune</a>. Modified by Goth Angel (Stars Clique).</sub>
 </p>
 
 ---
 
-## About
-
-**PitchNet** was created by **[Session Loops](https://github.com/SessionLoops/PitchNet) and contributors** (Jie Chen, 一支粉笔, KRKT, hrukalive, Steven Cooper, hyperrealist, 暗雨冥), building on **[HachiTune](https://github.com/KCKT0112/HachiTune)** by the HachiTune contributors. Their editor detects notes in vocal recordings and lets you move, stretch and tune them on a piano roll.
-
-**The Stars Clique Edition** by **Goth Angel (Mikhail Mikhalchenko)**, Stars Clique, adds multitrack editing, capture from hosts without ARA, tools for backing vocals and the Stars Clique skin.
-
 <p align="center">
-  <img src="docs/images/stars-clique-notes.png" alt="PitchNet Stars Clique Edition" width="92%">
+  <img src="docs/images/stars-clique-notes.png" alt="Multitrack vocal editing in PitchNet Stars Clique Edition" width="100%">
 </p>
 
-## Features
+## What you can do
 
-| Tool | What you can do |
-|---|---|
-| **Track list** | Edit several vocals together and show reference tracks as grey ghost notes. Capture from FL Studio or read audio directly through ARA in REAPER. |
-| **Lead and doubles** | Adjust how closely doubles follow the lead’s pitch and timing, even with their editors closed. |
-| **Note Inspector** | Enter a pitch such as `F#4 +10` or adjust vibrato, drift, formant and level. Shape pitch transitions at either end of a note. |
-| **Sibilants** | Keep consonants and breaths natural when tuning or stretching notes. Adjust their balance per note. |
-| **Keys and tuning** | Set a shared key, add key changes on the ruler or define a custom scale. Set A4 between 400 and 480 Hz. |
-| **Local processing** | Detect pitch with FCPE, segment notes with GAME and render edits with Classic (PSOLA) or AI Resynthesis (PC-NSF-HiFiGAN). Audio stays on your computer. |
+- **Multitrack editing.** Work on several vocal takes in one window, with visible reference notes from other tracks.
+- **Lead & doubles.** Align backing vocals to the lead with Unison and Timing, while retaining individual phrasing and vibrato.
+- **Capture & edit.** Record straight from FL Studio, use ARA in REAPER, and adjust pitch, timing, formants, vibrato, drift and gain.
+- **Natural vocal detail.** Control pitch transitions, consonants, breaths and sibilants.
+- **Two processing modes.** Classic (PSOLA) on CPU or AI Resynthesis with the neural vocoder. No cloud processing.
+- **Custom scales & two skins.** Choose your key, create key changes, and switch between Stars Clique and Classic.
+
+<details>
+<summary>See both interface themes</summary>
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/images/stars-clique-main.png" alt="Stars Clique skin with a key change"></td>
+    <td width="50%"><img src="docs/images/stars-clique-main.png" alt="Stars Clique skin"></td>
     <td width="50%"><img src="docs/images/classic-skin.png" alt="Classic skin"></td>
   </tr>
-  <tr>
-    <td align="center"><sub>Stars Clique skin, with a key change on the ruler</sub></td>
-    <td align="center"><sub>Classic skin</sub></td>
-  </tr>
+  <tr><td align="center">Stars Clique</td><td align="center">Classic</td></tr>
 </table>
+</details>
 
-## Install
+## Download & install
 
-**[Download PitchNet Memory Update R3 (Windows x64)](https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/download/2026.12.27-memory-r3/PitchNet-Memory-2026.12.27-Setup.exe)**. Free VST3 plug-in with optional standalone app and neural models. The installer is unsigned; verify the [SHA-256 checksum](https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/download/2026.12.27-memory-r3/SHA256SUMS.txt) before installing.
+**[PitchNet 1.0.0 — Memory Update R3 (Windows x64)](https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/download/2026.12.27-memory-r3/PitchNet-Memory-2026.12.27-Setup.exe)** · ~154 MB · includes VST3, optional standalone application, models and both PDF manuals.
 
-1. Back up your project and close your DAW.
-2. Run the installer from the Windows account you use for FL Studio. Administrator permission is required.
-3. Rescan plug-ins and add **PitchNet (Stars Clique ver)** by **Session Loops**.
+1. Close your DAW after backing up your projects.
+2. Run the installer from your usual Windows account (administrator permission required).
+3. Rescan plug-ins in the DAW and select **PitchNet (Stars Clique ver)**.
 
-The installer configures the PitchNet Smart Disable exception without changing the global FL Studio setting. See the [FL Studio guide](docs/FL-STUDIO-SMART-DISABLE.md) for existing projects. This release is a prerelease: installation on a completely clean Windows profile is not yet verified. See [project compatibility](docs/FL-STUDIO-PROJECT-COMPATIBILITY.md) before updating or reverting.
+The installer is unsigned. [Verify SHA-256](https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/download/2026.12.27-memory-r3/SHA256SUMS.txt) · [Release notes](https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/tag/2026.12.27-memory-r3) · [Installation and compatibility guide](docs/FL-STUDIO-PROJECT-COMPATIBILITY.md).
+
+> **Prerelease:** playback and package contents have been tested; a completely clean Windows-profile installation is not yet independently verified.
 
 ## System requirements
 
-- **Windows 10 or 11 x64.** The plug-in needs a 64-bit VST3 host such as FL Studio or REAPER. The standalone app runs without a DAW.
-- **Storage.** Allow about 400 MB for a full installation, plus space for the installer, DAW, projects and backups. 
-- **CPU and graphics.** Pitch and note analysis can run on the CPU. Classic (PSOLA) renders on the CPU. To enable AI Resynthesis in this Windows build, PitchNet must detect DirectML and a hardware graphics adapter. Use a [DirectX 12-compatible GPU](https://learn.microsoft.com/en-us/windows/ai/directml) with a current driver. The system DirectML runtime is available from Windows 10 version 1903 onward (or Windows 11); this does not establish an independently tested minimum OS build for PitchNet.
+| | Requirements / recommendations |
+|---|---|
+| **OS** | Windows 10 or 11, x64 |
+| **Host** | 64-bit VST3-compatible DAW, e.g. FL Studio or REAPER; standalone also included |
+| **Storage** | About 400 MB installed, plus ~154 MB installer and space for project files |
+| **Classic mode** | CPU-based; integrated graphics are sufficient for CPU processing |
+| **AI Resynthesis** | DirectX 12 GPU with working DirectML and up-to-date drivers (Windows 10 1903+ or Windows 11) |
 
-These are planning estimates. We have not benchmarked every configuration or established a minimum CPU, RAM or VRAM requirement.
+Suggested hardware for planning, not certified minimums:
 
-| Vocal session | CPU example | RAM | Graphics example |
+| Session | CPU | RAM | AI GPU example |
 |---|---|---|---|
-| Classic, 1–2 short takes | Core i3-10100 or i5-8400 | 8 GB | Integrated graphics with CPU analysis |
-| AI Resynthesis, 1–2 short takes | Core i3-10100 or i5-8400 | 8 GB | GeForce GTX 1650 4 GB or GTX 1660 Super 6 GB |
-| Typical multitrack session | Ryzen 5 3600 or similar six-core CPU | 16 GB | GeForce GTX 1660 Super 6 GB or Radeon RX 6600 8 GB for AI |
-| 10+ long vocal tracks, stacked doubles and AI | Ryzen 5 3600 or faster | 32 GB | Radeon RX 6600 8 GB or GeForce RTX 3060 12 GB |
+| Light, 1–2 short takes | Core i3-10100 / i5-8400 | 8 GB | GTX 1650 (4 GB) |
+| Typical multitrack | Ryzen 5 3600 or similar | 16 GB | GTX 1660 Super / RX 6600 |
+| Heavy, 10+ long tracks | Ryzen 5 3600 or faster | 32 GB | RX 6600 / RTX 3060 |
 
-PitchNet limits background analysis and rendering to one job below 12 GiB of RAM or with four or fewer logical CPUs. It allows up to three jobs with at least 28 GiB and 12 logical CPUs, and up to two otherwise.
+Start with a DAW buffer of **128–256 samples** for mixing; actual performance depends on the project and hardware. [Technical tests and limitations](docs/QA-2026-12-27.md).
 
-**DAW buffer.** For mixing, start at **128 samples** and try **256** if audio breaks up. We tested 14 instances in FL Studio 26.2.1.5875 x64 at 48 kHz. A separate 14-instance VST3 timing test saw occasional overruns at 32 samples and none at 64–512 in paired runs. That test excluded other instruments and did not measure ASIO dropouts.
+## Get started in FL Studio
 
-## Memory Update R3
+1. Add PitchNet before reverb or delay on your vocal mixer inserts.
+2. Click the pink **Transfer** ring to arm a take, or **Capture** to arm all eligible tracks. Play the vocals, then stop to analyse them.
+3. Enable **Edit** for the tracks you want to tune. Use **Ghost** for reference tracks; select and group takes to use **Unison** and **Timing**.
 
-- More compact lossless capture storage and reduced redundant memory copies.
-- Improved background render scheduling and Unison target restoration.
-- Tested playback alignment and installer payload; [technical QA report](docs/QA-2026-12-27.md).
+For silent playback from captured takes, the installer configures PitchNet's FL Studio Smart Disable exception. Existing projects may need an adjustment as described in the [Smart Disable guide](docs/FL-STUDIO-SMART-DISABLE.md).
 
-## Quick start in FL Studio
+## User Manual / Руководство
 
-1. Add PitchNet to each vocal mixer insert before reverb and delay. Enable the mixer effects chain and the slot. Open one PitchNet window.
-2. Click the pink **Transfer** ring to arm a track or a selection. The toolbar **Capture** button arms all eligible tracks (**Capture All**). Play the passage in FL Studio, then stop and wait for the notes to appear.
-3. Enable **Edit** for tracks you want to change and **Ghost** for references. With the Main Tool, select a note on the current track. Drag a diamond horizontally to set how far the left or right pitch slope extends into the note. **Shift + wheel** over the diamond adjusts the fade. Over the piano roll background it scrolls sideways.
-4. Select the lead and its doubles, then click **Group selected**. The star marks the lead. Click a track’s **D** to make it the lead. Adjust **Unison** for pitch and **Timing** for syllable alignment. To adjust just one double, leave **Edit** enabled only on its track and use **Ghost** for the lead.
+| Language | Full illustrated manual | Quick start |
+|---|---|---|
+| English | [Read / download PDF](https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/download/2026.12.27-memory-r3/PitchNet-StarsClique-Manual-EN.pdf) | [Quick start](docs/GUIDE.md) |
+| Русский | [Читать / скачать PDF](https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/download/2026.12.27-memory-r3/PitchNet-StarsClique-Manual-RU.pdf) | [Быстрый старт](docs/GUIDE.ru.md) |
 
-**Save a copy before recording over a take.** Both methods clear PitchNet’s undo history on success.
+Each manual has 21 pages covering installation, interface, capture, editing, lead and doubles, project compatibility and troubleshooting.
 
-- **Redo a phrase.** Arm **Transfer** again and play just that passage.
-- **Replace the entire take.** On the current track, right-click **Capture** and choose **Re-record**. Play the full new take and stop. This option requires a single take with one replace range and no pending analysis or render.
+## What's new in the Memory Update
 
-## User manual
+- Compact lossless storage for captured vocals.
+- Reduced redundant memory copies and deferred spectral processing.
+- Improved restoration of rendered Unison targets after reopening.
 
-- [English — PDF](https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/download/2026.12.27-memory-r3/PitchNet-StarsClique-Manual-EN.pdf)
-- [Русский — PDF](https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/download/2026.12.27-memory-r3/PitchNet-StarsClique-Manual-RU.pdf)
-- [Quick start (EN)](docs/GUIDE.md) · [Быстрый старт (RU)](docs/GUIDE.ru.md)
+R3 packages the tested memory-update engine with the current manuals and model-license notices. [Detailed changes](docs/RELEASE-2026-12-27-MEMORY.md) · [Technical QA report](docs/QA-2026-12-27.md).
 
-## Build from source
+## Developers
+
+<details>
+<summary>Build from source (Windows)</summary>
 
 Use Git and Visual Studio with **Desktop development with C++**. The tested Windows build used CMake 4.2 and Visual Studio 2026. With Visual Studio 2022, use CMake 3.22 or newer and substitute `"Visual Studio 17 2022"` for the generator below. 
 
@@ -127,7 +134,16 @@ CMake downloads ONNX Runtime and missing GAME models during configuration. Direc
 
 The VST3 is in `build/PitchNetPlugin_artefacts/Release/VST3/` and the standalone app is in `build/PitchNet_artefacts/Release/`. To package both, compile [PitchNetStarsClique.iss](packaging/windows/PitchNetStarsClique.iss) with [Inno Setup 6](https://jrsoftware.org/isinfo.php). The script uses the .NET Framework 4 C# compiler to build the FLP utility and writes Setup to `Output/`. To refresh the manuals and installer artwork, run `python tools/docs/build.py` with Microsoft Edge installed. To rebuild only the PDFs, run `python tools/docs/build.py en ru`.
 
-## Credits
+</details>
+
+## License & acknowledgements
+
+The source code is free and open under [GNU AGPLv3](LICENSE), like the upstream projects. Preserve copyright, licensing and attribution notices when distributing the code or modified versions; see [NOTICE](NOTICE.md).
+
+The third-party model weights have **separate licenses**. GAME and PC-NSF-HiFiGAN retain [CC BY-NC-SA 4.0](CC-BY-NC-SA-4.0.txt), with attribution to OpenVPI / DiffSinger Community. The package is distributed free of charge. See [model licensing and provenance](THIRD_PARTY_MODELS.md) and [third-party notices](THIRD_PARTY_NOTICES.txt) for the applicable terms.
+
+<details>
+<summary>Full credits</summary>
 
 - **PitchNet** (original authors): Session Loops and contributors: Jie Chen, 一支粉笔, KRKT, hrukalive, Steven Cooper, hyperrealist, 暗雨冥 ([SessionLoops/PitchNet](https://github.com/SessionLoops/PitchNet)).
 - **HachiTune**: the HachiTune contributors ([KCKT0112/HachiTune](https://github.com/KCKT0112/HachiTune)), the project PitchNet is derived from.
@@ -135,10 +151,4 @@ The VST3 is in `build/PitchNetPlugin_artefacts/Release/VST3/` and the standalone
 - **Models**: [GAME](https://github.com/openvpi/GAME) and [PC-NSF-HiFiGAN](https://github.com/openvpi/vocoders) by Team OpenVPI, [FCPE](https://github.com/CNChTu/FCPE) by CN_ChiTu, [RMVPE](https://github.com/yxlllc/RMVPE) by yxlllc.
 - **Libraries**: [JUCE](https://juce.com), [ONNX Runtime](https://onnxruntime.ai), [r8brain-free-src](https://github.com/avaneev/r8brain-free-src) by Aleksey Vaneev, the ARA SDK by Celemony Software GmbH and contributors.
 
-## License
-
-PitchNet Stars Clique Edition is free software under the [GNU Affero General Public License v3](LICENSE) (AGPLv3), like the PitchNet and HachiTune code it is derived from. You may use, study, change and share it. If you convey it or a modified version, you must provide the complete corresponding source under the same license and keep all copyright, license and attribution notices, **including the in-app Credits window**. See [NOTICE.md](NOTICE.md) for the attribution terms and [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) for third-party licenses.
-
-Third-party pretrained model weights have separate terms and are not automatically covered by the code’s AGPLv3 license. GAME and PC-NSF-HiFiGAN retain [CC BY-NC-SA 4.0](CC-BY-NC-SA-4.0.txt), with attribution to OpenVPI / DiffSinger Community. The package is distributed free; no model weights are sold. This is not a claim of additional commercial redistribution rights. See [THIRD_PARTY_MODELS.md](THIRD_PARTY_MODELS.md).
-
-This repository does not claim sole authorship of the derived work.
+</details>
