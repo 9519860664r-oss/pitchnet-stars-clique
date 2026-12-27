@@ -1,3 +1,5 @@
+> **New: 27 December 2026 memory update (ac60679).** The matching source, installation and downgrade instructions, updated requirements and bilingual manuals are available in the [public memory update branch](https://github.com/9519860664r-oss/pitchnet-stars-clique/tree/perf/memory-20261227). [English PDF](https://github.com/9519860664r-oss/pitchnet-stars-clique/blob/perf/memory-20261227/docs/PitchNet-StarsClique-Manual-EN.pdf) · [Руководство RU](https://github.com/9519860664r-oss/pitchnet-stars-clique/blob/perf/memory-20261227/docs/PitchNet-StarsClique-Manual-RU.pdf) · [Release notes / описание обновления](https://github.com/9519860664r-oss/pitchnet-stars-clique/blob/perf/memory-20261227/docs/RELEASE-2026-12-27-MEMORY.md). The previous version below remains available; a public installer for the new snapshot is not attached yet. Keep an original FLP backup before using compact v11 storage.
+
 <p align="center">
   <img src="docs/images/banner.png" alt="PitchNet Stars Clique Edition" width="100%">
 </p>
