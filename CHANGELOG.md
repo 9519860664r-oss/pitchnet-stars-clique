@@ -1,5 +1,10 @@
 # Changelog
 
+## Documentation and installer R2 (2026-12-27)
+
+- Updated both EN/RU manuals, requirements, compatibility and public links. R2 installer repackages the same verified ac60679 VST3 and standalone modules; no DSP changes.
+- Add separate model provenance to installer source and clarify clean-profile validation limits. Isolated file-only payload fixture: 37/37 VST3-type and 39/39 full-type files verified.
+
 ## Windows memory update (2026-12-27)
 
 PitchNet Stars Clique Edition 1.0.0 · Windows x64 · [`ac60679`](https://github.com/9519860664r-oss/pitchnet-stars-clique/tree/perf/memory-20261227)

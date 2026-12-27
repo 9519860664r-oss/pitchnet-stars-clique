@@ -75,11 +75,11 @@
     <tr><td>Typical AI session</td><td>Ryzen 5 3600 or similar<br>16 GB</td><td>GTX 1660 Super 6 GB or RX 6600 8 GB</td></tr>
     <tr><td>10+ tracks and long<br>takes with AI</td><td>6 or more cores<br>32 GB recommended</td><td>RX 6600 8 GB or RTX 3060 12 GB</td></tr>
   </table>
-  <p>These are planning estimates. Hardware minimums have not been benchmarked on these models. Leave room for other plug-ins. AI needs a DirectX 12 adapter with working DirectML support. If AI is unavailable, use Classic.</p>
+  <p>These are planning estimates. Hardware minimums have not been benchmarked on these models. Leave room for other plug-ins. AI needs a DirectX 12 adapter and working DirectML (Windows 10 version 1903 or later, or Windows 11). If AI is unavailable, use Classic.</p>
   <h3>Install on Windows</h3>
   <ol class="steps">
     <li>Save your work and close all hosts. Sign in with the Windows account you use for FL Studio.</li>
-    <li>Run <b>PitchNet-Memory-2026.12.27-Setup.exe</b> from a trusted source. Setup is unsigned. Check its SHA-256 against SHA256SUMS.txt before granting administrator approval. Select VST3 and optionally the standalone app and PDF manuals.</li>
+    <li>Run <b>PitchNet-Memory-2026.12.27-Setup.exe</b> from a trusted source. Setup is unsigned. Check its SHA-256 against SHA256SUMS.txt before granting administrator approval. Select VST3 and optionally the standalone app and PDF manuals. The previously built installer contains earlier PDFs; get the current PDFs from GitHub.</li>
     <li>In FL Studio, choose <b>Options › Manage plugins › Find more plugins</b>. Look for <b>PitchNet (Stars Clique ver)</b> by Session Loops.</li>
   </ol>
   <table class="paths">
@@ -96,7 +96,7 @@
   <div class="kicker">Chapter 2 · FL Studio</div>
   <h2>Playback and project compatibility</h2>
   <h3>When the input goes silent</h3>
-  <p>PitchNet can play a saved vocal even when the Playlist feeds it silence. Setup turns off <b>Wrapper › Processing › Allow smart disable</b> for new PitchNet instances in your Windows profile. Global FL settings and other plug-ins keep their settings. Copying the VST3 folder skips this step.</p>
+  <p>PitchNet can play a saved vocal even when the Playlist feeds it silence. Setup turns off <b>Wrapper › Processing › Allow smart disable</b> for new PitchNet instances in your Windows profile. Global FL settings and other plug-ins keep their settings. Copying the VST3 folder skips this step. A first installation on a completely clean Windows profile has not yet been validated.</p>
   <p>Enable both the mixer effects chain and the plug-in slot. In the slot menu, <b>Smart disable</b> should be greyed out and unchecked even after <b>Tools › Macros › Switch smart disable for all plugins</b>. Play through a gap in the vocal to check the next phrase.</p>
   <h3>Older sessions</h3>
   <p>Check Allow smart disable on each saved instance. If enabled, clear it and save the project under a new name.</p>

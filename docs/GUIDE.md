@@ -6,11 +6,11 @@ Windows build 1.0.0 · 27 December 2026 · `ac60679`
 
 ## 1. Install
 
-This is the 27 December 2026 source revision. A matching local installer was verified, but a new public installer asset is not attached yet. See [the update notes](RELEASE-2026-12-27-MEMORY.md).
+This is the 27 December 2026 source revision. A matching R2 local installer with current manuals was verified, but a new public installer asset is not attached yet. See [the update notes](RELEASE-2026-12-27-MEMORY.md).
 
 - Use **Windows 10 or 11 x64**. The plug-in needs a 64-bit VST3 host. The standalone app runs without a DAW. Allow about **400 MB** for a full install, plus space for the installer, projects and backups.
 - Check the [hardware guidance and measurements](../README.md#system-requirements) for a full DAW session. A smaller FLP does not guarantee lower physical RAM usage.
-- DirectML acceleration for AI Resynthesis needs a **DirectX 12** GPU. Try a buffer of **128–256 samples** and increase it if playback crackles.
+- DirectML acceleration for AI Resynthesis needs a **DirectX 12** GPU and system DirectML (Windows 10 1903 or later, or Windows 11). Try a buffer of **128–256 samples** and increase it if playback crackles.
 
 | Workload | Example CPU | Graphics |
 |---|---|---|

@@ -65,7 +65,7 @@
 
 **Public source update.** The matching Windows installer exists and was tested by the developer, but is not attached as a new public release asset yet. Previous releases are distinct. See [release notes and reported validation](docs/RELEASE-2026-12-27-MEMORY.md).
 
-The original December 27 installer is unsigned. Use a trusted copy and check its SHA-256 against `SHA256SUMS.txt` before running it. The prebuilt installer has this checksum (local rebuilds will differ).
+The original December 27 and documentation-refreshed R2 installers are unsigned. The R2 package includes the current PDF manuals and separate model provenance notice; the underlying VST3 and standalone binaries are identical to ac60679. R2 Setup SHA-256: `F0D0554E6889B0FDF5B272182ACA2D7F841FA0F10D2A21311FB2ADA860A139F4`. Use a trusted copy and check its SHA-256 against `SHA256SUMS.txt` before running it. The original prebuilt installer contains earlier PDF editions and has this checksum (repackaged installers will differ). The current PDFs are available separately in this branch. A new R2 repackaging passed Isolated payload verification: 37/37 VST3-type and 39/39 full-type files matched SHA-256. R2 has not been installed on a freshly provisioned system. See [QA audit](docs/QA-2026-12-27.md).
 
 ```text
 B80AF7D6A5DA606CFA772521C8E7DF404485BDB39E465342BF5FBD7A571730D5
@@ -75,7 +75,7 @@ B80AF7D6A5DA606CFA772521C8E7DF404485BDB39E465342BF5FBD7A571730D5
 2. Keep **VST3 plug-in** selected. The installer includes the neural models. Select the standalone app if you also want to work outside a DAW.
 3. Rescan plug-ins and add **PitchNet (Stars Clique ver)** by **Session Loops**.
 
-**FL Studio Smart Disable.** PitchNet may need to play a captured vocal while the input is silent. Setup turns off **Wrapper → Processing → Allow smart disable** for new PitchNet instances in your Windows profile. It leaves other plug-ins and FL Studio’s global setting alone. Copying the VST3 folder skips this step.
+**FL Studio Smart Disable.** PitchNet may need to play a captured vocal while the input is silent. Setup turns off **Wrapper → Processing → Allow smart disable** for new PitchNet instances in your Windows profile. It leaves other plug-ins and FL Studio’s global setting alone. Copying the VST3 folder skips this step. A fully clean Windows-profile first installation has not yet been verified; the profile mechanism and a real FL session with the global macro were tested.
 
 Older FLPs can restore their own settings. Turn off **Allow smart disable** on each PitchNet instance and save a copy. For FL Studio **26.2.1.5875** FLPs, the [Smart Disable utility](docs/FL-STUDIO-SMART-DISABLE.md) can create that copy for you.
 
@@ -85,7 +85,7 @@ Older FLPs can restore their own settings. Turn off **Allow smart disable** on e
 
 - **Windows 10 or 11 x64.** The plug-in needs a 64-bit VST3 host such as FL Studio or REAPER. The standalone app runs without a DAW.
 - **Storage.** Allow about 400 MB for a full installation, plus space for the installer, DAW, projects and backups. A Smart Disable copy needs the original FLP’s size again. A v10 copy can be considerably larger.
-- **CPU and graphics.** Pitch and note analysis can run on the CPU. Classic (PSOLA) renders on the CPU. To enable AI Resynthesis in this Windows build, PitchNet must detect DirectML and a hardware graphics adapter. Use a [DirectX 12-compatible GPU](https://learn.microsoft.com/en-us/windows/ai/directml) with a current driver.
+- **CPU and graphics.** Pitch and note analysis can run on the CPU. Classic (PSOLA) renders on the CPU. To enable AI Resynthesis in this Windows build, PitchNet must detect DirectML and a hardware graphics adapter. Use a [DirectX 12-compatible GPU](https://learn.microsoft.com/en-us/windows/ai/directml) with a current driver. The system DirectML runtime is available from Windows 10 version 1903 onward (or Windows 11); this does not establish an independently tested minimum OS build for PitchNet.
 
 These are planning estimates. We have not benchmarked every configuration or established a minimum CPU, RAM or VRAM requirement.
 
