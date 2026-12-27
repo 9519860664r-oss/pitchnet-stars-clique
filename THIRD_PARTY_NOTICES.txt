@@ -141,3 +141,5 @@ applicable, GPLv3. See https://developer.avid.com/aax for its terms.
 Bundled fonts and machine-learning model files retain their respective
 upstream licenses and attribution requirements. Their licenses must be
 reviewed for each release before distributing new or changed assets.
+
+MODEL WEIGHTS: the above code license references do not relicense pretrained weights. GAME and PC-NSF-HiFiGAN are supplied under CC BY-NC-SA 4.0. Provided by OpenVPI / DiffSinger Community (https://openvpi.github.io/vocoders/#license and https://github.com/openvpi/GAME/releases/tag/v1.0.0). See CC-BY-NC-SA-4.0.txt and THIRD_PARTY_MODELS.md for full terms, identity and provenance. No weights were modified by Stars Clique.

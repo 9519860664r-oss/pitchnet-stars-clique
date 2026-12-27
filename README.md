@@ -63,13 +63,15 @@
 
 ## Install
 
-**Public source update.** The matching Windows installer exists and was tested by the developer, but is not attached as a new public release asset yet. Previous releases are distinct. See [release notes and reported validation](docs/RELEASE-2026-12-27-MEMORY.md).
+**Free Memory Update (R3, 27 December 2026).** [Download Windows x64 installer and EN/RU manuals](https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/tag/2026.12.27-memory-r3). Source/audio engine is the tested ac60679 revision; R3 repackages the same VST3 and standalone with completed manuals and full model-license text. Read [release notes and QA](docs/QA-2026-12-27.md). Previous releases are distinct.
 
-The original December 27 and documentation-refreshed R2 installers are unsigned. The R2 package includes the current PDF manuals and separate model provenance notice; the underlying VST3 and standalone binaries are identical to ac60679. R2 Setup SHA-256: `F0D0554E6889B0FDF5B272182ACA2D7F841FA0F10D2A21311FB2ADA860A139F4`. Use a trusted copy and check its SHA-256 against `SHA256SUMS.txt` before running it. The original prebuilt installer contains earlier PDF editions and has this checksum (repackaged installers will differ). The current PDFs are available separately in this branch. A new R2 repackaging passed Isolated payload verification: 37/37 VST3-type and 39/39 full-type files matched SHA-256. R2 has not been installed on a freshly provisioned system. See [QA audit](docs/QA-2026-12-27.md).
+The R3 installer is unsigned. It contains the current English and Russian PDFs, separate model notices and the official CC BY-NC-SA 4.0 license. The VST3 and standalone are byte-identical to ac60679. Verify Setup against the release SHA256SUMS.txt:
 
 ```text
-B80AF7D6A5DA606CFA772521C8E7DF404485BDB39E465342BF5FBD7A571730D5
+9957C1486EFF4C9221F655A8EC2046A764F568540E2C2AC72E14D273F553BA21
 ```
+
+R3 compiled successfully. The isolated verification of matching file payloads passed **38/38** for VST3-only and **40/40** for full install. A new administrator install on a completely clean Windows profile has not yet been tested. See [QA audit](docs/QA-2026-12-27.md).
 
 1. Save a separate copy of your project and close your DAW. Run `PitchNet-Memory-2026.12.27-Setup.exe` supplied with this build from the account you use for FL Studio. Setup needs administrator permission.
 2. Keep **VST3 plug-in** selected. The installer includes the neural models. Select the standalone app if you also want to work outside a DAW.
@@ -142,6 +144,6 @@ The VST3 is in `build/PitchNetPlugin_artefacts/Release/VST3/` and the standalone
 
 PitchNet Stars Clique Edition is free software under the [GNU Affero General Public License v3](LICENSE) (AGPLv3), like the PitchNet and HachiTune code it is derived from. You may use, study, change and share it. If you convey it or a modified version, you must provide the complete corresponding source under the same license and keep all copyright, license and attribution notices, **including the in-app Credits window**. See [NOTICE.md](NOTICE.md) for the attribution terms and [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) for third-party licenses.
 
-Third-party pretrained model weights have separate terms and are not automatically covered by the code’s AGPLv3 license. See [THIRD_PARTY_MODELS.md](THIRD_PARTY_MODELS.md).
+Third-party pretrained model weights have separate terms and are not automatically covered by the code’s AGPLv3 license. GAME and PC-NSF-HiFiGAN retain [CC BY-NC-SA 4.0](CC-BY-NC-SA-4.0.txt), with attribution to OpenVPI / DiffSinger Community. The package is distributed free; no model weights are sold. This is not a claim of additional commercial redistribution rights. See [THIRD_PARTY_MODELS.md](THIRD_PARTY_MODELS.md).
 
 This repository does not claim sole authorship of the derived work.

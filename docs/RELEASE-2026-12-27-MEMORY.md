@@ -1,6 +1,6 @@
 # Memory and Smart Disable update — 2026-12-27
 
-Public source snapshot of `ac606791d46ddedd90acbd308d7476de90b2ce7a`. The DSP, editor, project serialization, tests and installer source match that development revision; the public branch retains existing licensing/provenance notices. Previous public releases remain available. The matching local installer is verified against its manifest (SHA-256 `B80AF7D6A5DA606CFA772521C8E7DF404485BDB39E465342BF5FBD7A571730D5`; unsigned). The refreshed R2 installer has SHA-256 `F0D0554E6889B0FDF5B272182ACA2D7F841FA0F10D2A21311FB2ADA860A139F4` and contains the updated PDF manuals. Neither installer is attached to this public source release yet. The R2 installer passed compilation; a separate file-only payload fixture verified 37/37 plug-in-type files and 39/39 full-type files. No fresh administrator installation has been executed. Do not mistake the previous installer for this revision.
+Public source snapshot of `ac606791d46ddedd90acbd308d7476de90b2ce7a`. The DSP, editor, project serialization and tests match that development revision. Installer source has documentation and licensing-only packaging updates; the public branch retains existing notices. Previous public releases remain available. The [free public R3 installer](https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/tag/2026.12.27-memory-r3) contains the unchanged ac60679 VST3 and standalone binaries, both revised manuals and full CC model license. SHA-256: `9957C1486EFF4C9221F655A8EC2046A764F568540E2C2AC72E14D273F553BA21` (unsigned). The earlier R2 setup and previous Stable release remain distinct; do not mistake them for R3.
 
 ## What's new / Что нового
 
@@ -39,8 +39,12 @@ Save As before upgrading; keep all external samples. A v10-only plug-in will not
 - [FL Studio Smart Disable / инструкция](FL-STUDIO-SMART-DISABLE.md)
 - [v10/v11 compatibility / откат](FL-STUDIO-PROJECT-COMPATIBILITY.md)
 - [Updated full manual EN (PDF)](PitchNet-StarsClique-Manual-EN.pdf) · [Актуальное руководство RU (PDF)](PitchNet-StarsClique-Manual-RU.pdf)
-- Full manual HTML source is in `tools/docs/manual-en.html` and `tools/docs/manual-ru.html`. Both PDFs were rebuilt and all 42 rendered pages checked; revised chapters 2 and 14 clarify DirectML, the first-install test limitation, public links and separate model terms. The original local installer contains earlier manuals.
+- Full manual HTML source is in `tools/docs/manual-en.html` and `tools/docs/manual-ru.html`. Both PDFs were rebuilt and all 42 rendered pages checked; revised chapters 2 and 14 clarify DirectML, the first-install test limitation, public links and separate model terms. R3 bundles those same verified PDFs.
 
 ## Attribution and distribution
 
-Retain [LICENSE](../LICENSE), [NOTICE](../NOTICE.md), [third-party notices](../THIRD_PARTY_NOTICES.txt), and [separate model provenance](../THIRD_PARTY_MODELS.md). Model weights are not automatically licensed under the code's AGPLv3; this snapshot adds no model weight changes. Verify the exact model inventory and redistribution rights before uploading a new installer. The released candidate should have a verified binary hash and correspond to this audited source.
+Retain [LICENSE](../LICENSE), [NOTICE](../NOTICE.md), [third-party notices](../THIRD_PARTY_NOTICES.txt), and [separate model provenance](../THIRD_PARTY_MODELS.md). Model weights are not automatically licensed under the code's AGPLv3; this snapshot adds no model weight changes. R3 is a free package with the full CC BY-NC-SA 4.0 text, model attribution and separate notices. The FCPE, PC-NSF-HiFiGAN and two auxiliary tables match upstream PitchNet v0.7.2 byte-for-byte; Stars Clique has not changed model weights. Upstream conversion history remains documented as uncertain; this package does not grant additional commercial rights.
+
+## Final R3 payload gate
+
+The installed-source hashes remain unchanged. Inno Setup completed successfully; a matching isolated file-only fixture passed 38/38 plug-in-type files and 40/40 full-type files, all by SHA-256. This does not execute the administrator installer or prove clean Windows-profile FL first load. See [QA audit](QA-2026-12-27.md).

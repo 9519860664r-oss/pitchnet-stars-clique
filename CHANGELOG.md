@@ -1,5 +1,9 @@
 # Changelog
 
+## Free distribution packaging R3 (2026-12-27)
+
+- Published the tested ac60679 Windows binary in a repackaged installer with both updated manuals, upstream model attribution, and the complete CC BY-NC-SA 4.0 text. No audio-engine, weights, VST3 or standalone binary changes.
+
 ## Documentation and installer R2 (2026-12-27)
 
 - Updated both EN/RU manuals, requirements, compatibility and public links. R2 installer repackages the same verified ac60679 VST3 and standalone modules; no DSP changes.

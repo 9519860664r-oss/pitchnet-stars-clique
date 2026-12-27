@@ -6,7 +6,7 @@ Windows build 1.0.0 · 27 December 2026 · `ac60679`
 
 ## 1. Install
 
-This is the 27 December 2026 source revision. A matching R2 local installer with current manuals was verified, but a new public installer asset is not attached yet. See [the update notes](RELEASE-2026-12-27-MEMORY.md).
+The matching free [R3 installer dated 27 December 2026](https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/tag/2026.12.27-memory-r3) includes the current manuals and separate model license. Verify SHA256SUMS.txt. See [the update notes](RELEASE-2026-12-27-MEMORY.md).
 
 - Use **Windows 10 or 11 x64**. The plug-in needs a 64-bit VST3 host. The standalone app runs without a DAW. Allow about **400 MB** for a full install, plus space for the installer, projects and backups.
 - Check the [hardware guidance and measurements](../README.md#system-requirements) for a full DAW session. A smaller FLP does not guarantee lower physical RAM usage.

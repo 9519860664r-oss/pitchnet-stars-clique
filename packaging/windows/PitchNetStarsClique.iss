@@ -1,4 +1,4 @@
-﻿; PitchNet Stars Clique Edition: Windows installer (Inno Setup 6).
+; PitchNet Stars Clique Edition: Windows installer (Inno Setup 6).
 ;
 ; Build the Release configuration first, then:
 ;   ISCC.exe packaging\windows\PitchNetStarsClique.iss
@@ -140,6 +140,7 @@ Source: "LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversi
 Source: "NOTICE.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "THIRD_PARTY_NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "THIRD_PARTY_MODELS.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "CC-BY-NC-SA-4.0.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "CHANGELOG.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
