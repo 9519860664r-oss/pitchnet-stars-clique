@@ -9,6 +9,7 @@
 #include "Main/ExportHelper.h"
 #include "Main/MacMenuIconHelper.h"
 #include "Components/DarkLookAndFeel.h"
+#include "Components/LinkedTextView.h"
 #include "../Audio/RealtimePitchProcessor.h"
 #include "../Audio/IO/MidiExporter.h"
 #include "../Models/ProjectSerializer.h"
@@ -24,7 +25,6 @@
 #if JUCE_WINDOWS
 #include "../Utils/WindowsRelease.h"
 #endif
-#include "BinaryData.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -43,7 +43,8 @@ public:
   {
     for (auto *ancestor = &component; ancestor != nullptr;
          ancestor = ancestor->getParentComponent())
-      if (dynamic_cast<MainComponent *>(ancestor) != nullptr)
+      if (dynamic_cast<MainComponent *>(ancestor) != nullptr
+          || dynamic_cast<LinkedTextView *>(ancestor) != nullptr)
         return juce::TooltipWindow::getTipFor(component);
 
     return {};
@@ -188,32 +189,10 @@ public:
         current(currentVersion),
         cancelButton(TR("update.ask_later")),
         skipButton(TR("update.skip_version")),
-        downloadButton(TR("update.download_now"))
+        downloadButton(TR("update.download_now")),
+        releaseNotesEditor(releaseNotes, updateSubtitleFontSize, Skin::colour(0xFF191717u))
   {
-    releaseNotesEditor.setMultiLine(true);
-    releaseNotesEditor.setReadOnly(true);
-    releaseNotesEditor.setScrollbarsShown(true);
     releaseNotesEditor.setScrollBarThickness(8);
-    releaseNotesEditor.setCaretVisible(false);
-    releaseNotesEditor.setPopupMenuEnabled(false);
-    releaseNotesEditor.setText(releaseNotes, juce::dontSendNotification);
-    releaseNotesEditor.applyFontToAllText(AppFont::getFont(updateSubtitleFontSize));
-    releaseNotesEditor.setColour(juce::TextEditor::backgroundColourId,
-                                 Skin::colour(0xFF191717u));
-    releaseNotesEditor.setColour(juce::TextEditor::textColourId,
-                                 APP_COLOR_TEXT_PRIMARY);
-    releaseNotesEditor.setColour(juce::TextEditor::outlineColourId,
-                                 juce::Colours::transparentBlack);
-    releaseNotesEditor.setColour(juce::TextEditor::focusedOutlineColourId,
-                                 juce::Colours::transparentBlack);
-    releaseNotesEditor.setColour(juce::TextEditor::shadowColourId,
-                                 juce::Colours::transparentBlack);
-    releaseNotesEditor.setColour(juce::ScrollBar::backgroundColourId,
-                                 updateLogScrollbarTrack);
-    releaseNotesEditor.setColour(juce::ScrollBar::trackColourId,
-                                 updateLogScrollbarTrack);
-    releaseNotesEditor.setColour(juce::ScrollBar::thumbColourId,
-                                 updateLogScrollbarThumb);
     releaseNotesEditor.setLookAndFeel(&DarkLookAndFeel::getInstance());
     styleUpdateLogScrollBars(releaseNotesEditor);
     addAndMakeVisible(releaseNotesEditor);
@@ -289,7 +268,7 @@ public:
 private:
   juce::String latest;
   juce::String current;
-  juce::TextEditor releaseNotesEditor;
+  LinkedTextView releaseNotesEditor;
 };
 
 class UpdateAvailableDialog : public juce::DialogWindow
@@ -384,35 +363,11 @@ class AboutContent : public juce::Component
 {
 public:
   AboutContent()
-      : closeButton(TR("dialog.close"))
+      : closeButton(TR("dialog.close")),
+        noticesEditor(CreditsDialog::aboutText(), aboutNoticesFontSize,
+                      Skin::colour(0xFF191717u))
   {
-    noticesEditor.setMultiLine(true);
-    noticesEditor.setReadOnly(true);
-    noticesEditor.setScrollbarsShown(true);
     noticesEditor.setScrollBarThickness(APP_SCROLLBAR_THICKNESS);
-    noticesEditor.setCaretVisible(false);
-    noticesEditor.setPopupMenuEnabled(false);
-    noticesEditor.setText(
-        juce::String::fromUTF8(BinaryData::THIRD_PARTY_NOTICES_txt,
-                               BinaryData::THIRD_PARTY_NOTICES_txtSize),
-        juce::dontSendNotification);
-    noticesEditor.applyFontToAllText(AppFont::getFont(aboutNoticesFontSize));
-    noticesEditor.setColour(juce::TextEditor::backgroundColourId,
-                            Skin::colour(0xFF191717u));
-    noticesEditor.setColour(juce::TextEditor::textColourId,
-                            APP_COLOR_TEXT_PRIMARY);
-    noticesEditor.setColour(juce::TextEditor::outlineColourId,
-                            juce::Colours::transparentBlack);
-    noticesEditor.setColour(juce::TextEditor::focusedOutlineColourId,
-                            juce::Colours::transparentBlack);
-    noticesEditor.setColour(juce::TextEditor::shadowColourId,
-                            juce::Colours::transparentBlack);
-    noticesEditor.setColour(juce::ScrollBar::backgroundColourId,
-                            APP_COLOR_SCROLLBAR_TRACK);
-    noticesEditor.setColour(juce::ScrollBar::trackColourId,
-                            APP_COLOR_SCROLLBAR_TRACK);
-    noticesEditor.setColour(juce::ScrollBar::thumbColourId,
-                            APP_COLOR_SCROLLBAR_THUMB);
     noticesEditor.setLookAndFeel(&lookAndFeel);
     styleAboutScrollBars(noticesEditor);
     addAndMakeVisible(noticesEditor);
@@ -454,7 +409,7 @@ public:
 
 private:
   AboutLookAndFeel lookAndFeel;
-  juce::TextEditor noticesEditor;
+  LinkedTextView noticesEditor;
 };
 
 class AboutDialog : public juce::DialogWindow

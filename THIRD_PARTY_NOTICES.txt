@@ -6,7 +6,8 @@ PitchNet is distributed under the GNU Affero General Public License, version 3.
 The complete AGPLv3 text is provided in the installer License page.
 
 Corresponding source for this release is available at:
-https://github.com/SessionLoops/PitchNet
+https://github.com/9519860664r-oss/pitchnet-stars-clique/tree/2026.12.28-credits
+Upstream source: https://github.com/SessionLoops/PitchNet
 
 Third-party components
 ========================

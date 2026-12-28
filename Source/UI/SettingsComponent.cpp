@@ -1,4 +1,5 @@
 #include "SettingsComponent.h"
+#include "Components/LinkedTextView.h"
 #include "GpuDeviceList.h"
 #include "../Utils/Constants.h"
 #include "../Utils/UI/Theme.h"
@@ -65,6 +66,14 @@ SettingsComponent::SettingsComponent(
   titleLabel.setFont(AppFont::getBoldFont(20.0f));
   titleLabel.setColour(juce::Label::textColourId, APP_COLOR_TEXT_PRIMARY);
   addAndMakeVisible(titleLabel);
+
+  telegram.setButtonText("Telegram");
+  telegram.setName(telegram.getButtonText());
+  telegram.setURL(juce::URL(StarsClique::telegram));
+  telegram.setTooltip(StarsClique::telegram);
+  telegram.setFont(AppFont::getFont(13.0f), false, juce::Justification::centredRight);
+  telegram.setColour(juce::HyperlinkButton::textColourId, StarsClique::linkColour);
+  addAndMakeVisible(telegram);
 
   auto configureTabButton = [this](juce::TextButton &button)
   {
@@ -459,6 +468,8 @@ void SettingsComponent::resized()
   }
 
   auto titleArea = bounds.removeFromTop(34);
+  titleArea.removeFromRight(28); // Keep clear of the overlay's Close button.
+  telegram.setBounds(titleArea.removeFromRight(juce::jmin(78, titleArea.getWidth() / 2)));
   titleLabel.setBounds(titleArea);
   bounds.removeFromTop(6);
 

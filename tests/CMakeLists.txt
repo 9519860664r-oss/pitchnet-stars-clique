@@ -149,6 +149,11 @@ target_link_libraries(TrackGestureTests PRIVATE pitchnet_ui)
 target_compile_features(TrackGestureTests PRIVATE cxx_std_17)
 add_test(NAME TrackGestureTests COMMAND TrackGestureTests)
 
+add_executable(CreditsLinkTests CreditsLinkTests.cpp)
+target_link_libraries(CreditsLinkTests PRIVATE pitchnet_ui)
+target_compile_features(CreditsLinkTests PRIVATE cxx_std_17)
+add_test(NAME CreditsLinkTests COMMAND CreditsLinkTests)
+
 add_executable(PitchMacroRenderTests PitchMacroRenderTests.cpp)
 target_link_libraries(PitchMacroRenderTests PRIVATE pitchnet_ui)
 target_compile_features(PitchMacroRenderTests PRIVATE cxx_std_17)

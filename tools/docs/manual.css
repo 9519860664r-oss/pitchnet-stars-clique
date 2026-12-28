@@ -85,6 +85,7 @@ code, kbd {
   border: 1px solid rgba(255,255,255,0.13); color: #FFFFFF; white-space: nowrap;
 }
 a { color: var(--lilac); text-decoration: none; }
+a[href^="https://"] { color: #73C5FF; }
 
 .lead { font-size: 11.5pt; color: var(--muted); margin-bottom: 6mm; }
 
@@ -128,3 +129,35 @@ td:first-child { white-space: nowrap; }
   display: flex; align-items: center; justify-content: center;
 }
 .end { margin-top: 10mm; text-align: center; color: var(--dim); font-size: 9pt; }
+
+/* Visual companion: separate 1-page subjects, numbered overlays on actual editor views. */
+.visual-intro { break-before:page; }
+.visual-page { break-before:page; }
+.visual-page h2 {font-size:21pt;margin-bottom:3mm}
+.visual-page .lead {font-size:10.6pt;margin-bottom:3mm}
+.visual-page p,.visual-page li {line-height:1.37}
+.visual-page h3{margin-top:4mm}
+.visual-page .vmap{position:relative;margin:3mm 0 2mm;border:1px solid #665185;border-radius:3mm;overflow:hidden}
+.vmap img {display:block;width:100%}
+.vmap .tag{position:absolute;transform:translate(-50%,-50%);border:1px solid #fff;width:6mm;height:6mm;background:#a970f5;color:white;border-radius:50%;display:grid;place-items:center;font-weight:700;font-size:9pt;box-shadow:0 0 1.8mm #000}
+.visual-page .vgrid {display:grid;grid-template-columns:1fr 1fr;gap:3mm;margin:3mm 0}
+.visual-page .vgrid .card{padding:3mm;margin:0}
+.visual-page .compact {font-size:9pt;line-height:1.4}
+.visual-page figcaption{color:#c4b2de}
+.visual-page .diagram{background:#21172e;border:1px solid #685383;border-radius:3mm;padding:3mm;margin:3mm 0;break-inside:avoid}
+.visual-page .diagram .small{font-size:8pt;color:#c6b4e1;letter-spacing:.3px}
+.visual-page .menurow{display:flex;justify-content:space-between;gap:2mm;padding:1.5mm 2mm;border-bottom:1px solid #493655;font-size:9pt}
+.visual-page .menurow:last-child{border:0}
+.visual-page .slider{display:inline-block;background:#51385e;border-radius:2mm;width:29mm;height:2mm;vertical-align:middle;margin-right:1mm;position:relative}
+.visual-page .slider:before{content:"";position:absolute;left:0;top:0;width:var(--v);height:2mm;background:#caa1ff;border-radius:2mm}
+.visual-page .slider:after{content:"";position:absolute;left:var(--v);top:-1mm;background:#fff;width:4mm;height:4mm;border-radius:50%}
+.visual-page svg{display:block;width:100%;height:auto}
+.visual-page table {font-size:8.9pt;margin:2mm 0}
+.visual-page td,.visual-page th{padding:1.4mm 2mm}
+.visual-page td:first-child {white-space:normal}
+.visual-page .taglist {display:grid;grid-template-columns:1fr 1fr;gap:1.4mm 4mm;padding:0;list-style:none}
+.visual-page .taglist li{margin:0}
+.visual-page .n{display:inline-grid;place-items:center;margin-right:1.2mm;color:white;background:#8755c7;width:5mm;height:5mm;border-radius:50%;font-weight:700;font-size:8pt}
+.visual-page .thumb {border:1px solid #5c4b72;border-radius:2mm;overflow:hidden;margin:2mm 0}
+.visual-page .thumb img {width:100%;display:block}
+.visual-page .vnote{font-size:8.6pt;color:#c6b4df;margin:1mm 0}

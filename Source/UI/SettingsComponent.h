@@ -140,6 +140,7 @@ private:
   SettingsLookAndFeel settingsLookAndFeel;
 
   juce::Label titleLabel;
+  juce::HyperlinkButton telegram;
 
   juce::Label deviceLabel;
   StyledComboBox deviceComboBox;

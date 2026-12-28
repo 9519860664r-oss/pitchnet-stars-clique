@@ -2,14 +2,15 @@
 
 PitchNet Stars Clique Edition
 
+Modifications:
+  Copyright (C) 2026 Goth Angel (Mikhail Mikhalchenko), Stars Clique.
+  [Telegram](https://t.me/GothAngelsss)
+
 Original work:
   PitchNet, by Session Loops and contributors
   (https://github.com/SessionLoops/PitchNet), derived from
   HachiTune, by the HachiTune contributors
   (https://github.com/KCKT0112/HachiTune).
-
-Modifications:
-  Copyright (C) 2026 Goth Angel (Mikhail Mikhalchenko), Stars Clique.
 
 This program is a modified version of PitchNet. The original authors keep the
 copyright in their work; the modifications are listed in CHANGELOG.md.

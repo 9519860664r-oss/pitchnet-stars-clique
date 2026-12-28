@@ -1,6 +1,8 @@
 #include "CreditsDialog.h"
+#include "BinaryData.h"
 
 #include "../Components/AppFont.h"
+#include "../Components/LinkedTextView.h"
 #include "../Components/DarkLookAndFeel.h"
 #include "../../Utils/UI/Theme.h"
 
@@ -9,21 +11,22 @@
 #elif defined(JucePlugin_VersionString)
 #define PITCHNET_CREDITS_VERSION JucePlugin_VersionString
 #else
-#define PITCHNET_CREDITS_VERSION ""
+#define PITCHNET_CREDITS_VERSION "1.0.0"
 #endif
 
 namespace CreditsDialog
 {
 namespace
 {
-const char* const releasesUrl = "https://github.com/9519860664r-oss/pitchnet-stars-clique/releases";
-
 // From the repository: its authors (git history), README and
 // THIRD_PARTY_NOTICES.txt.
-const char* creditsText()
+juce::String creditsText()
 {
-    return "PitchNet (Stars Clique ver) " PITCHNET_CREDITS_VERSION "\n"
-           "\n"
+    return juce::String("Stars Clique edition - PitchNet " PITCHNET_CREDITS_VERSION "\n"
+                        "  Modified and extended by Goth Angel (Mikhail Mikhalchenko), Stars Clique\n"
+                        "  Multitrack editing, recording, tuning tools and the Stars Clique skin.\n"
+                        "  ") + StarsClique::telegram + juce::String::fromUTF8("   \xc2\xb7   ") + StarsClique::project + "\n\n"
+        + juce::String::fromUTF8(
            "Original authors\n"
            "  PitchNet was created by Session Loops and contributors:\n"
            "  Jie Chen, \xe4\xb8\x80\xe6\x94\xaf\xe7\xb2\x89\xe7\xac\x94, KRKT, hrukalive, Steven Cooper,\n"
@@ -31,12 +34,6 @@ const char* creditsText()
            "  github.com/SessionLoops/PitchNet\n"
            "  PitchNet is based on HachiTune by the HachiTune contributors\n"
            "  github.com/KCKT0112/HachiTune\n"
-           "\n"
-           "Stars Clique edition\n"
-           "  Modified and extended by Goth Angel (Mikhail Mikhalchenko), Stars Clique:\n"
-           "  multitrack editing, recording, tuning tools and the new skin.\n"
-           "  Releases and source code:\n"
-           "  github.com/9519860664r-oss/pitchnet-stars-clique\n"
            "\n"
            "Models\n"
            "  PC-NSF-HiFiGAN vocoder and GAME note segmentation - Team OpenVPI\n"
@@ -51,35 +48,27 @@ const char* creditsText()
            "  AAX SDK - Avid Technology\n"
            "\n"
            "License: GNU Affero General Public License v3 (AGPLv3).\n"
-           "Full notices: THIRD_PARTY_NOTICES.txt.";
+           "Full notices: THIRD_PARTY_NOTICES.txt.");
 }
 
-class Content final : public juce::Component
+class Content final : public juce::Component, private juce::ComponentListener
 {
 public:
-    Content()
+    explicit Content(juce::Component& owner)
     {
+        owner.addComponentListener(this);
         title.setText("Credits", juce::dontSendNotification);
         title.setFont(AppFont::getFont(17.0f));
         title.setColour(juce::Label::textColourId, APP_COLOR_TEXT_PRIMARY);
         addAndMakeVisible(title);
 
-        text.setMultiLine(true);
-        text.setReadOnly(true);
-        text.setCaretVisible(false);
-        text.setScrollbarsShown(true);
-        text.setFont(AppFont::getFont(13.0f));
-        text.setColour(juce::TextEditor::backgroundColourId, juce::Colours::transparentBlack);
-        text.setColour(juce::TextEditor::outlineColourId, juce::Colours::transparentBlack);
-        text.setColour(juce::TextEditor::focusedOutlineColourId, juce::Colours::transparentBlack);
-        text.setColour(juce::TextEditor::textColourId, APP_COLOR_TEXT_PRIMARY);
-        text.setText(juce::String::fromUTF8(creditsText()), false);
         addAndMakeVisible(text);
 
-        releases.setButtonText("Download / releases on GitHub");
-        releases.setURL(juce::URL(releasesUrl));
+        releases.setButtonText("GitHub Releases");
+        releases.setName(releases.getButtonText());
+        releases.setURL(juce::URL(juce::String(StarsClique::project) + "/releases"));
         releases.setFont(AppFont::getFont(13.0f), false, juce::Justification::centredLeft);
-        releases.setColour(juce::HyperlinkButton::textColourId, juce::Colour(0xFFC084FCu));
+        releases.setColour(juce::HyperlinkButton::textColourId, StarsClique::linkColour);
         addAndMakeVisible(releases);
 
         close.setButtonText("Close");
@@ -88,18 +77,35 @@ public:
         addAndMakeVisible(close);
     }
 
-    ~Content() override { close.setLookAndFeel(nullptr); }
+    ~Content() override
+    {
+        if (auto* parent = getParentComponent())
+            parent->removeComponentListener(this);
+        close.setLookAndFeel(nullptr);
+    }
+
+    // JUCE does not own child components. The editor may close before the
+    // asynchronous Close callback fires.
+    void componentBeingDeleted(juce::Component&) override { delete this; }
+
+    void componentMovedOrResized(juce::Component& owner, bool, bool wasResized) override
+    {
+        if (wasResized)
+            centreInOwner(owner);
+    }
+
+    void centreInOwner(const juce::Component& owner)
+    {
+        const auto space = owner.getLocalBounds().reduced(12);
+        setBounds(space.withSizeKeepingCentre(juce::jmin(520, space.getWidth()),
+                                              juce::jmin(540, space.getHeight())));
+    }
 
     void dismiss()
     {
         auto safe = juce::Component::SafePointer<Content>(this);
         juce::MessageManager::callAsync([safe] {
-            if (auto* content = safe.getComponent())
-            {
-                if (auto* parent = content->getParentComponent())
-                    parent->removeChildComponent(content);
-                delete content;
-            }
+            delete safe.getComponent();
         });
     }
 
@@ -124,13 +130,23 @@ public:
 
 private:
     juce::Label title;
-    juce::TextEditor text;
+    LinkedTextView text{creditsText(), 13.0f};
     juce::HyperlinkButton releases;
     juce::TextButton close;
 };
 
 juce::Component::SafePointer<Content> active;
 } // namespace
+
+juce::String aboutText()
+{
+    return juce::String("Stars Clique edition - PitchNet " PITCHNET_CREDITS_VERSION "\n"
+                        "Modified by Goth Angel (Mikhail Mikhalchenko), Stars Clique\n")
+         + StarsClique::telegram + juce::String::fromUTF8("   \xc2\xb7   ") + StarsClique::project
+         + "\n\nOriginal project and third-party notices\n"
+         + juce::String::fromUTF8(BinaryData::THIRD_PARTY_NOTICES_txt,
+                                  BinaryData::THIRD_PARTY_NOTICES_txtSize);
+}
 
 void dismissPopup()
 {
@@ -143,12 +159,9 @@ void showPopup(juce::Component* parent)
     if (parent == nullptr)
         return;
     dismissPopup();
-    auto* content = new Content();
-    const int width = juce::jmin(520, parent->getWidth() - 24);
-    const int height = juce::jmin(540, parent->getHeight() - 24);
+    auto* content = new Content(*parent);
     parent->addAndMakeVisible(content);
-    content->setBounds((parent->getWidth() - width) / 2, (parent->getHeight() - height) / 2,
-                       width, height);
+    content->centreInOwner(*parent);
     content->toFront(true);
     active = content;
 }

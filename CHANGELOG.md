@@ -1,5 +1,11 @@
 # Changelog
 
+## Credits and links (2026-12-28)
+
+- Stars Clique appears first in Credits. Open the [Telegram channel](https://t.me/GothAngelsss) from Settings, Credits or the standalone About window.
+- Blue resource names in Credits, third-party notices and update notes open in the default browser. Hover for the address or use Tab and Enter to open the link from the keyboard.
+- Updated both 27-page manuals with visual controls, key and tuning, note editing and lead/doubles. Model-license notices remain included.
+
 ## Free distribution packaging R3 (2026-12-27)
 
 - Published the tested ac60679 Windows binary in a repackaged installer with both updated manuals, upstream model attribution, and the complete CC BY-NC-SA 4.0 text. No audio-engine, weights, VST3 or standalone binary changes.

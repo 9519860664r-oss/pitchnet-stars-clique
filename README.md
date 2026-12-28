@@ -10,25 +10,25 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/tag/2026.12.27-memory-r3"><img alt="Version 1.0.0" src="https://img.shields.io/badge/Version-1.0.0-9B74E4?style=flat-square"></a>
+  <a href="https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/tag/2026.12.28-credits"><img alt="Version 1.0.0" src="https://img.shields.io/badge/Version-1.0.0-9B74E4?style=flat-square"></a>
   <img alt="Windows x64 VST3" src="https://img.shields.io/badge/Windows%20x64-VST3-C084FC?style=flat-square">
   <a href="LICENSE"><img alt="Code license AGPLv3" src="https://img.shields.io/badge/Code-AGPLv3-8098FF?style=flat-square"></a>
 </p>
 
 <p align="center">
-  <b>Memory Update · Windows package R3 · 27 December 2026</b><br>
+  <b>Credits &amp; Memory Update · 28 December 2026</b><br>
   <sub>Plugin version 1.0.0 · Prerelease · FL Studio / REAPER</sub>
 </p>
 
 <p align="center">
-  <a href="https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/download/2026.12.27-memory-r3/PitchNet-Memory-2026.12.27-Setup.exe"><img alt="Download for Windows" src="https://img.shields.io/badge/Download%20for%20Windows-EXE-8B5CF6?style=for-the-badge&logo=windows&logoColor=white"></a><br>
-  <a href="https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/download/2026.12.27-memory-r3/PitchNet-StarsClique-Manual-EN.pdf"><b>User Manual (EN)</b></a> ·
-  <a href="https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/download/2026.12.27-memory-r3/PitchNet-StarsClique-Manual-RU.pdf"><b>Руководство (RU)</b></a> ·
+  <a href="https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/download/2026.12.28-credits/PitchNet-Credits-2026.12.28-Setup.exe"><img alt="Download for Windows" src="https://img.shields.io/badge/Download%20for%20Windows-EXE-8B5CF6?style=for-the-badge&logo=windows&logoColor=white"></a><br>
+  <a href="https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/download/2026.12.28-credits/PitchNet-StarsClique-Manual-EN.pdf"><b>User Manual (EN)</b></a> ·
+  <a href="https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/download/2026.12.28-credits/PitchNet-StarsClique-Manual-RU.pdf"><b>Руководство (RU)</b></a> ·
   <a href="#system-requirements">System requirements</a>
 </p>
 
 <p align="center">
-  <sub>Based on <a href="https://github.com/SessionLoops/PitchNet">PitchNet</a> by Session Loops and contributors, derived from <a href="https://github.com/KCKT0112/HachiTune">HachiTune</a>. Modified by Goth Angel (Stars Clique).</sub>
+  <sub>Based on <a href="https://github.com/SessionLoops/PitchNet">PitchNet</a> by Session Loops and contributors, derived from <a href="https://github.com/KCKT0112/HachiTune">HachiTune</a>. Modified by Goth Angel (Stars Clique) · <a href="https://t.me/GothAngelsss">Telegram</a>.</sub>
 </p>
 
 ---
@@ -60,13 +60,13 @@
 
 ## Download & install
 
-**[PitchNet 1.0.0 — Memory Update R3 (Windows x64)](https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/download/2026.12.27-memory-r3/PitchNet-Memory-2026.12.27-Setup.exe)** · ~154 MB · includes VST3, optional standalone application, models and both PDF manuals.
+**[PitchNet 1.0.0 — Credits & Memory Update (Windows x64)](https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/download/2026.12.28-credits/PitchNet-Credits-2026.12.28-Setup.exe)** · ~154 MB · includes VST3, optional standalone application, models and both PDF manuals.
 
 1. Close your DAW after backing up your projects.
 2. Run the installer from your usual Windows account (administrator permission required).
 3. Rescan plug-ins in the DAW and select **PitchNet (Stars Clique ver)**.
 
-The installer is unsigned. [Verify SHA-256](https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/download/2026.12.27-memory-r3/SHA256SUMS.txt) · [Release notes](https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/tag/2026.12.27-memory-r3) · [Installation and compatibility guide](docs/FL-STUDIO-PROJECT-COMPATIBILITY.md).
+The installer is unsigned. [Verify SHA-256](https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/download/2026.12.28-credits/SHA256SUMS.txt) · [Release notes](https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/tag/2026.12.28-credits) · [Installation and compatibility guide](docs/FL-STUDIO-PROJECT-COMPATIBILITY.md).
 
 > **Prerelease:** playback and package contents have been tested; a completely clean Windows-profile installation is not yet independently verified.
 
@@ -102,18 +102,18 @@ For silent playback from captured takes, the installer configures PitchNet's FL 
 
 | Language | Full illustrated manual | Quick start |
 |---|---|---|
-| English | [Read / download PDF](https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/download/2026.12.27-memory-r3/PitchNet-StarsClique-Manual-EN.pdf) | [Quick start](docs/GUIDE.md) |
-| Русский | [Читать / скачать PDF](https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/download/2026.12.27-memory-r3/PitchNet-StarsClique-Manual-RU.pdf) | [Быстрый старт](docs/GUIDE.ru.md) |
+| English | [Read / download PDF](https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/download/2026.12.28-credits/PitchNet-StarsClique-Manual-EN.pdf) | [Quick start](docs/GUIDE.md) |
+| Русский | [Читать / скачать PDF](https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/download/2026.12.28-credits/PitchNet-StarsClique-Manual-RU.pdf) | [Быстрый старт](docs/GUIDE.ru.md) |
 
-Each manual has 21 pages covering installation, interface, capture, editing, lead and doubles, project compatibility and troubleshooting.
+Each manual has 27 pages covering installation, interface, capture, editing, lead and doubles, project compatibility and troubleshooting.
 
-## What's new in the Memory Update
+## What's new in this build
 
 - Compact lossless storage for captured vocals.
 - Reduced redundant memory copies and deferred spectral processing.
 - Improved restoration of rendered Unison targets after reopening.
 
-R3 packages the tested memory-update engine with the current manuals and model-license notices. [Detailed changes](docs/RELEASE-2026-12-27-MEMORY.md) · [Technical QA report](docs/QA-2026-12-27.md).
+The December 28 build adds blue clickable resource names, Stars Clique first in Credits, and updated visual manuals. [December 28 QA](docs/QA-2026-12-28.md). The previous memory-update engine and model weights are unchanged. [Detailed changes](docs/RELEASE-2026-12-27-MEMORY.md) · [Technical QA report](docs/QA-2026-12-27.md).
 
 ## Developers
 
@@ -145,9 +145,9 @@ The third-party model weights have **separate licenses**. GAME and PC-NSF-HiFiGA
 <details>
 <summary>Full credits</summary>
 
+- **Stars Clique Edition** (modifications): Goth Angel (Mikhail Mikhalchenko), Stars Clique. [Telegram](https://t.me/GothAngelsss).
 - **PitchNet** (original authors): Session Loops and contributors: Jie Chen, 一支粉笔, KRKT, hrukalive, Steven Cooper, hyperrealist, 暗雨冥 ([SessionLoops/PitchNet](https://github.com/SessionLoops/PitchNet)).
 - **HachiTune**: the HachiTune contributors ([KCKT0112/HachiTune](https://github.com/KCKT0112/HachiTune)), the project PitchNet is derived from.
-- **Stars Clique Edition** (modifications): Goth Angel (Mikhail Mikhalchenko), Stars Clique.
 - **Models**: [GAME](https://github.com/openvpi/GAME) and [PC-NSF-HiFiGAN](https://github.com/openvpi/vocoders) by Team OpenVPI, [FCPE](https://github.com/CNChTu/FCPE) by CN_ChiTu, [RMVPE](https://github.com/yxlllc/RMVPE) by yxlllc.
 - **Libraries**: [JUCE](https://juce.com), [ONNX Runtime](https://onnxruntime.ai), [r8brain-free-src](https://github.com/avaneev/r8brain-free-src) by Aleksey Vaneev, the ARA SDK by Celemony Software GmbH and contributors.
 

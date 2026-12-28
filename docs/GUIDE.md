@@ -2,15 +2,17 @@
 
 **English** · [Русский](GUIDE.ru.md) · [Manual (EN)](PitchNet-StarsClique-Manual-EN.pdf) · [Руководство (RU)](PitchNet-StarsClique-Manual-RU.pdf)
 
-Windows build 1.0.0 · 27 December 2026 · `ac60679`
+Windows 1.0.0 · 28 December 2026 · Based on `ac60679`
+
+**Stars Clique · Goth Angel** · [Telegram](https://t.me/GothAngelsss)
+
+Open **Settings** or click the PitchNet logo and select **Credits**. In the standalone app, you can also use **File → About**. Click a link or select it with **Tab** and press **Enter**.
 
 ## 1. Install
 
-The matching free [R3 installer dated 27 December 2026](https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/tag/2026.12.27-memory-r3) includes the current manuals and separate model license. Verify SHA256SUMS.txt. See [the update notes](RELEASE-2026-12-27-MEMORY.md).
-
 - Use **Windows 10 or 11 x64**. The plug-in needs a 64-bit VST3 host. The standalone app runs without a DAW. Allow about **400 MB** for a full install, plus space for the installer, projects and backups.
 - Check the [hardware guidance and measurements](../README.md#system-requirements) for a full DAW session. A smaller FLP does not guarantee lower physical RAM usage.
-- DirectML acceleration for AI Resynthesis needs a **DirectX 12** GPU and system DirectML (Windows 10 1903 or later, or Windows 11). Try a buffer of **128–256 samples** and increase it if playback crackles.
+- DirectML acceleration for AI Resynthesis needs a **DirectX 12** GPU. Try a buffer of **128–256 samples** and increase it if playback crackles.
 
 | Workload | Example CPU | Graphics |
 |---|---|---|
@@ -20,7 +22,7 @@ The matching free [R3 installer dated 27 December 2026](https://github.com/95198
 
 These are estimates. We have not measured a hardware minimum on these models. Analysis and Classic can use the CPU. Keep the bundled models installed.
 
-1. Close your DAW. Setup is unsigned. Use a trusted copy and check its SHA-256 against `SHA256SUMS.txt`. Run `PitchNet-Memory-2026.12.27-Setup.exe` from the account you use for FL Studio. Keep **VST3 plug-in** selected.
+1. Close your DAW. Setup is unsigned. Use a trusted copy and check its SHA-256 against `SHA256SUMS.txt`. Run `PitchNet-Credits-2026.12.28-Setup.exe` from the account you use for FL Studio. Keep **VST3 plug-in** selected.
 2. Rescan plug-ins in the DAW and add **PitchNet (Stars Clique ver)** by **Session Loops**.
 3. In FL Studio, check that **Wrapper → Processing → Allow smart disable** is off for PitchNet. Setup configures new inserts for this user without changing the global setting. Copying the VST3 folder skips this step.
 
