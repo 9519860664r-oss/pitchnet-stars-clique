@@ -48,6 +48,11 @@ public:
                     row->slider->onValueChange = [this] { changed(); };
                     addAndMakeVisible(*row->slider);
                     break;
+                case Field::Kind::Custom:
+                    row->label.setVisible(false);
+                    field.custom->onChange = [this](bool held) { dragging = held; changed(); };
+                    addAndMakeVisible(*field.custom);
+                    break;
                 case Field::Kind::Choice:
                     row->choice = std::make_unique<juce::ComboBox>();
                     row->choice->setLookAndFeel(&DarkLookAndFeel::getInstance());
@@ -87,7 +92,10 @@ public:
 
     int idealHeight() const
     {
-        return 10 + 26 + static_cast<int>(rows.size()) * (rowHeight + rowGap) + 8 + 26 + 12;
+        int height = 10 + 26 + 8 + 26 + 12;
+        for (const auto& field : fields)
+            height += heightOf(field) + rowGap;
+        return height;
     }
 
     void cancel() { finish(false); }
@@ -102,6 +110,8 @@ public:
                 if (row.choice) row.choice->setSelectedItemIndex(static_cast<int>(v), juce::sendNotificationSync);
                 if (row.toggle) row.toggle->setToggleState(v > 0.5, juce::sendNotificationSync);
             }
+            else if (fields[i].custom)
+                fields[i].custom->set(id, v);
     }
 
     void paint(juce::Graphics& g) override
@@ -118,8 +128,13 @@ public:
         title.setBounds(area.removeFromTop(26));
         for (size_t i = 0; i < rows.size(); ++i)
         {
-            auto row = area.removeFromTop(rowHeight);
+            auto row = area.removeFromTop(heightOf(fields[i]));
             area.removeFromTop(rowGap);
+            if (fields[i].custom)
+            {
+                fields[i].custom->setBounds(row);
+                continue;
+            }
             rows[i]->label.setBounds(row.removeFromLeft(labelWidth));
             if (rows[i]->slider) rows[i]->slider->setBounds(row);
             if (rows[i]->choice) rows[i]->choice->setBounds(row.reduced(0, 2));
@@ -141,6 +156,11 @@ private:
         std::unique_ptr<StyledToggleButton> toggle;
     };
 
+    static int heightOf(const Field& field)
+    {
+        return field.custom ? field.custom->idealHeight() : rowHeight;
+    }
+
     static void setupButton(juce::TextButton& button, const juce::String& text)
     {
         button.setButtonText(text);
@@ -161,7 +181,10 @@ private:
             if (row.slider) v = row.slider->getValue();
             if (row.choice) v = row.choice->getSelectedItemIndex();
             if (row.toggle) v = row.toggle->getToggleState() ? 1.0 : 0.0;
-            result[fields[i].id] = v;
+            if (fields[i].custom)
+                fields[i].custom->read(result);
+            else
+                result[fields[i].id] = v;
         }
         return result;
     }
@@ -203,10 +226,11 @@ private:
 juce::Component::SafePointer<Content> activePopup;
 } // namespace
 
-void dismissPopup()
+void dismissPopup(const juce::Component* within)
 {
     if (auto* content = activePopup.getComponent())
-        content->cancel();
+        if (within == nullptr || within->isParentOf(content))
+            content->cancel();
 }
 
 void acceptPopup()

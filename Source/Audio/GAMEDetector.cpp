@@ -184,6 +184,7 @@ GAMEDetector::createSessionOptions(GPUProvider provider, int deviceId)
         }
         catch (const Ort::Exception &)
         {
+            return createSessionOptions(GPUProvider::CPU, 0);
         }
     }
     else

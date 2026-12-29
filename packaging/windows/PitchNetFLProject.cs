@@ -13,7 +13,9 @@ internal static class PitchNetFLProject
     const string Title = "PitchNet • Stars Clique";
     static readonly byte[] Cid = { 1, 0xef, 0xcd, 0xab, 0x82, 0x91, 0xeb, 0xfa,
         0x53, 0x4c, 0x50, 0x53, 0x50, 0x54, 0x53, 0x43 };
-    static readonly byte[] Name = Encoding.ASCII.GetBytes("PitchNet (Stars Clique ver)");
+    static readonly byte[] Name = Encoding.ASCII.GetBytes("PitchNet (by Stars Clique)");
+    // The product name before January 2027. Projects saved then still carry it.
+    static readonly byte[] OldName = Encoding.ASCII.GetBytes("PitchNet (Stars Clique ver)");
     static readonly byte[] Wrapper = Encoding.Unicode.GetBytes("Fruity Wrapper\0");
     static readonly byte[] Version = Encoding.ASCII.GetBytes("26.2.1.5875\0");
 
@@ -82,7 +84,13 @@ internal static class PitchNetFLProject
             long next = s.Position + (long)length;
             if (id == 52 || id == 54 || id == 2 || id == 53) Require(seen.Add(id));
             if (id == 52) cid = Match(r, (long)length, Cid);
-            if (id == 54) name = Match(r, (long)length, Name);
+            if (id == 54)
+            {
+                long start = s.Position;
+                name = Match(r, (long)length, Name);
+                s.Position = start;
+                name = name || Match(r, (long)length, OldName);
+            }
             if (id == 53) state = length > 0;
             if (id == 2 && length == 25) allow = s.Position + 9 + 3;
             if (s.Position != next) s.Position = next;
@@ -223,8 +231,8 @@ internal static class PitchNetFLProject
                 plan = Inspect(input);
                 if (plan.Count == 0)
                 {
-                    message = L("В микшере нет PitchNet (Stars Clique ver).",
-                        "No PitchNet (Stars Clique ver) found in the mixer.") + "\n" + source;
+                    message = L("В микшере нет PitchNet (by Stars Clique).",
+                        "No PitchNet (by Stars Clique) found in the mixer.") + "\n" + source;
                     return 11;
                 }
                 // FL can save a dormant slot request after the global macro.

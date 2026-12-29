@@ -206,13 +206,13 @@ void DarkLookAndFeel::drawTickBox(juce::Graphics& g, juce::Component& component,
 
     if (ticked)
     {
-        g.setColour((Skin::starsClique() ? juce::Colour(0xFFA970F5u) : Skin::colour(0xFF575757u))
+        g.setColour((juce::Colour(0xFFA970F5u))
                         .withMultipliedAlpha(alpha));
         g.fillRoundedRectangle(track, trackRadius);
     }
     else
     {
-        g.setColour((Skin::starsClique() ? juce::Colour(0x26FFFFFFu) : Skin::colour(0xFF30302Eu))
+        g.setColour((juce::Colour(0x26FFFFFFu))
                         .withMultipliedAlpha(alpha));
         g.fillRoundedRectangle(track, trackRadius);
     }

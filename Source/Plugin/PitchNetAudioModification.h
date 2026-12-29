@@ -76,8 +76,7 @@ public:
     if (const auto *sourceModification =
             dynamic_cast<const PitchNetAudioModification *>(
                 optionalModificationToClone)) {
-      const juce::SpinLock::ScopedLockType lock(
-          sourceModification->processedAudioLock);
+      const juce::ScopedLock lock(sourceModification->contentLock);
       if (sourceModification->processedAudio != nullptr &&
           sourceModification->processedAudio->hasAudio()) {
         processedAudio = std::make_unique<ProcessedRegionData>();
@@ -106,29 +105,34 @@ public:
   void setProcessedAudio(const juce::AudioBuffer<float> &buffer,
                          double sampleRateIn,
                          juce::int64 startSampleInModificationIn) {
-    const juce::SpinLock::ScopedLockType lock(processedAudioLock);
-    if (processedAudio == nullptr)
-      processedAudio = std::make_unique<ProcessedRegionData>();
-    processedAudio->setAudio(buffer, sampleRateIn, startSampleInModificationIn);
+    // Copying a long take takes milliseconds. Do it before the audio thread
+    // is asked to wait, or it would play the unedited source for a block.
+    auto next = std::make_unique<ProcessedRegionData>();
+    next->setAudio(buffer, sampleRateIn, startSampleInModificationIn);
+    replaceProcessedAudio(std::move(next));
   }
 
-  void clearProcessedAudio() {
-    const juce::SpinLock::ScopedLockType lock(processedAudioLock);
-    processedAudio.reset();
-  }
+  void clearProcessedAudio() { replaceProcessedAudio(nullptr); }
 
-  void setProjectArchive(const void *data, size_t sizeInBytes) const {
+  // Returns the revision of the archive now held. Several plug-in instances
+  // can edit one modification; each compares this with the one it last saw.
+  std::uint64_t setProjectArchive(const void *data, size_t sizeInBytes) const {
+    const juce::ScopedLock lock(contentLock);
     if (data == nullptr || sizeInBytes == 0)
-      return;
-
-    const juce::SpinLock::ScopedLockType lock(processedAudioLock);
+      return archiveRevision;
     projectArchive = juce::MemoryBlock(data, sizeInBytes);
+    return ++archiveRevision;
+  }
+
+  std::uint64_t getArchiveRevision() const {
+    const juce::ScopedLock lock(contentLock);
+    return archiveRevision;
   }
 
   //============================================================================
   // Queries
   bool copyProjectArchive(juce::MemoryBlock &dest) const {
-    const juce::SpinLock::ScopedLockType lock(processedAudioLock);
+    const juce::ScopedLock lock(contentLock);
     if (projectArchive.getSize() == 0)
       return false;
 
@@ -137,19 +141,19 @@ public:
   }
 
   bool hasProjectArchive() const {
-    const juce::SpinLock::ScopedLockType lock(processedAudioLock);
+    const juce::ScopedLock lock(contentLock);
     return projectArchive.getSize() > 0;
   }
 
   bool hasProcessedAudio() const {
-    const juce::SpinLock::ScopedLockType lock(processedAudioLock);
+    const juce::ScopedLock lock(contentLock);
     return processedAudio != nullptr && processedAudio->hasAudio();
   }
 
   bool copyProcessedAudio(juce::AudioBuffer<float> &buffer,
                           double &sampleRateOut,
                           juce::int64 &startSampleOut) const {
-    const juce::SpinLock::ScopedLockType lock(processedAudioLock);
+    const juce::ScopedLock lock(contentLock);
     if (processedAudio == nullptr || !processedAudio->hasAudio())
       return false;
 
@@ -160,10 +164,12 @@ public:
   }
 
   // Read access must hold the lock while the returned pointer is used on the
-  // audio thread. tryLockProcessedAudio() gives a try-lock for the renderer so
-  // it never blocks; getProcessedData() returns the raw pointer.
-  juce::SpinLock::ScopedTryLockType tryLockProcessedAudio() const {
-    return juce::SpinLock::ScopedTryLockType(processedAudioLock);
+  // audio thread. tryLockProcessedAudio() gives a shared try-lock for the
+  // renderers so they never block, nor get in each other's way; it can only
+  // fail while the pointer itself is being replaced. getProcessedData()
+  // returns the raw pointer.
+  juce::ScopedTryReadLock tryLockProcessedAudio() const {
+    return juce::ScopedTryReadLock(processedAudioLock);
   }
 
   const ProcessedRegionData *getProcessedData() const noexcept {
@@ -182,7 +188,7 @@ public:
   //============================================================================
   // Persistence. Stream this modification's processed audio.
   bool writeProcessedAudioToStream(juce::OutputStream &output) const {
-    const juce::SpinLock::ScopedLockType lock(processedAudioLock);
+    const juce::ScopedLock lock(contentLock);
     if (processedAudio == nullptr || !processedAudio->hasAudio())
       return false;
 
@@ -243,10 +249,23 @@ private:
     return serial;
   }
 
+  void replaceProcessedAudio(std::unique_ptr<ProcessedRegionData> next) {
+    const juce::ScopedLock content(contentLock);
+    {
+      const juce::ScopedWriteLock lock(processedAudioLock);
+      processedAudio.swap(next);
+    }
+    // The previous take is freed here, off the audio thread.
+  }
+
   const juce::String liveKey;
-  mutable juce::SpinLock processedAudioLock;
+  // Everything this object holds, for threads that may wait. The renderers
+  // use only processedAudioLock, held for writing just while the pointer moves.
+  juce::CriticalSection contentLock;
+  mutable juce::ReadWriteLock processedAudioLock;
   std::unique_ptr<ProcessedRegionData> processedAudio;
   mutable juce::MemoryBlock projectArchive;
+  mutable std::uint64_t archiveRevision = 0;
 };
 
 #endif // JucePlugin_Enable_ARA

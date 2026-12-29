@@ -34,6 +34,9 @@ public:
             onHistoryChanged();
     }
     
+    /** The step the edits stand at; 0 before the first. */
+    std::uint64_t currentStep() const { return undoStack.empty() ? 0 : undoStack.back()->serial; }
+
     bool canUndo() const { return !undoStack.empty(); }
     bool canRedo() const { return !redoStack.empty(); }
     
@@ -92,6 +95,24 @@ public:
         return redoStack.empty() ? "" : redoStack.back()->getName();
     }
     
+    /** The window behind these steps is closing. Steps that only it could
+        perform go, and with them the ones that lie beyond them. */
+    void releaseView()
+    {
+        const auto release = [](auto& stack) {
+            size_t usable = stack.size();
+            bool reachable = true;
+            for (size_t i = stack.size(); i-- > 0;)
+                if (reachable = stack[i]->releaseView() && reachable; reachable)
+                    usable = i;
+            stack.erase(stack.begin(), stack.begin() + static_cast<std::ptrdiff_t>(usable));
+        };
+        release(undoStack);
+        release(redoStack);
+        decorateAction = nullptr;
+        onHistoryChanged = nullptr;
+    }
+
     void removeContext(const juce::String& key)
     {
         const auto remove = [&key](auto& stack) {

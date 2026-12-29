@@ -458,6 +458,26 @@ std::vector<float> Vocoder::inferRange(
                              " frames (waited " + juce::String(PerfTrace::now() - perfWait, 1) + " ms)" +
                              (juce::MessageManager::getInstance()->isThisTheMessageThread() ? " ON UI THREAD" : ""));
 
+  auto result = inferRangeLocked(mel, f0, firstFrame, numFrames, cancelFlag);
+#ifdef HAVE_ONNXRUNTIME
+  // A graphics driver can reset or run out of memory at any moment. Edits
+  // must keep sounding: carry on with the processor from here.
+  if (result.empty() && !inferenceCancelled(cancelFlag) &&
+      getExecutionDevice() != "CPU")
+  {
+    log("Inference failed on " + getExecutionDevice().toStdString() + ", continuing on CPU");
+    setExecutionDevice("CPU");
+    if (loadModelLocked(modelFile, true))
+      result = inferRangeLocked(mel, f0, firstFrame, numFrames, cancelFlag);
+  }
+#endif
+  return result;
+}
+
+std::vector<float> Vocoder::inferRangeLocked(
+    const std::vector<std::vector<float>> &mel, const std::vector<float> &f0,
+    size_t firstFrame, size_t numFrames, const std::atomic<bool> *cancelFlag)
+{
   if (inferenceCancelled(cancelFlag))
     return {};
 
@@ -1159,6 +1179,7 @@ Ort::SessionOptions Vocoder::createSessionOptions(
     {
       log("Failed to add CUDA provider: " + std::string(e.what()));
       log("Falling back to CPU");
+      sessionOptions = createCpuFallbackSessionOptions();
     }
   }
   else
@@ -1185,6 +1206,7 @@ Ort::SessionOptions Vocoder::createSessionOptions(
     {
       log("Failed to add DirectML provider: " + std::string(e.what()));
       log("Falling back to CPU");
+      sessionOptions = createCpuFallbackSessionOptions();
     }
   }
   else
@@ -1201,6 +1223,7 @@ Ort::SessionOptions Vocoder::createSessionOptions(
     {
       log("Failed to add CoreML provider: " + std::string(e.what()));
       log("Falling back to CPU");
+      sessionOptions = createCpuFallbackSessionOptions();
     }
   }
 #ifdef USE_TENSORRT
@@ -1216,6 +1239,7 @@ Ort::SessionOptions Vocoder::createSessionOptions(
     {
       log("Failed to add TensorRT provider: " + std::string(e.what()));
       log("Falling back to CPU");
+      sessionOptions = createCpuFallbackSessionOptions();
     }
   }
 #endif

@@ -2,7 +2,7 @@
 
 #include "../../JuceHeader.h"
 
-/** Credits: the people and projects PitchNet (Stars Clique ver) is built on. */
+/** Credits: the people and projects PitchNet (by Stars Clique) is built on. */
 namespace CreditsDialog
 {
 juce::String aboutText();

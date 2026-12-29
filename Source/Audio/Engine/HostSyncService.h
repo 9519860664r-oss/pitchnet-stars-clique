@@ -295,6 +295,7 @@ private:
         std::atomic<bool> positionPending{false};
         std::atomic<bool> transportPending{false};
         std::atomic<bool> tempoPending{false};
+        std::atomic<bool> loopPending{false};
         // Queued notifications keep this state alive and check that their
         // callback is still registered before invoking it.
         std::shared_ptr<TransportCallback> transportCallback;
@@ -323,11 +324,18 @@ private:
     // Throttling
     juce::int64 lastPositionCallbackTime = 0;
 
-    // Internal methods
-    void notifyTransportChange();
-    void notifyPositionUpdate(double seconds);
-    void notifyTempoChange(const TempoInfo& tempo);
-    void notifyLoopChange(const LoopInfo& loop);
+    // The audio thread only raises a flag; this timer, running while anybody
+    // listens, tells them on the message thread.
+    struct Delivery final : juce::Timer
+    {
+        explicit Delivery(HostSyncService& s) : service(s) {}
+        ~Delivery() override { stopTimer(); }
+        void timerCallback() override { service.deliverChanges(); }
+        HostSyncService& service;
+    };
+    Delivery delivery{*this};
+    void deliverChanges();
+    void listenersChanged();
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(HostSyncService)
 };

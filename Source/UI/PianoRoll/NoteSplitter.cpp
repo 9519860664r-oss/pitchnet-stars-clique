@@ -1,5 +1,6 @@
 #include "NoteSplitter.h"
 #include "../../Utils/NoteAmplitude.h"
+#include "../../Utils/NoteCut.h"
 #include "../../Utils/Constants.h"
 #include "../../Utils/NoteTimeMap.h"
 #include <algorithm>
@@ -57,58 +58,6 @@ void rebasePitchDeviation(Note& note, float amount)
             value += amount;
         note.setBakedDeltaPitch(std::move(delta));
     }
-}
-
-// A cut has one source position but may have different playback positions
-// in the recording, the last automatic alignment and the hand-edited take.
-// Split each timing map at the same source sample, normalising its anchors
-// to the two new spans.
-void splitTimingMaps(const Note& original, Note& left, Note& right)
-{
-    const int boundary = right.getSrcStartFrame();
-    if (original.getSrcDurationFrames() <= 0) return;
-    const float sourceCut = static_cast<float>(boundary - original.getSrcStartFrame()) /
-                            original.getSrcDurationFrames();
-    const auto anchorsFor = [sourceCut](const std::vector<Note::WarpAnchor>& anchors, float outputCut)
-    {
-        std::pair<std::vector<Note::WarpAnchor>, std::vector<Note::WarpAnchor>> parts;
-        for (const auto& a : anchors)
-        {
-            if (a.src < sourceCut && a.dst < outputCut)
-                parts.first.push_back({a.src / sourceCut, a.dst / outputCut});
-            else if (a.src > sourceCut && a.dst > outputCut)
-                parts.second.push_back({(a.src - sourceCut) / (1.0f - sourceCut),
-                                        (a.dst - outputCut) / (1.0f - outputCut)});
-        }
-        return parts;
-    };
-    auto current = anchorsFor(original.getWarpAnchors(),
-                              static_cast<float>(left.getDurationFrames()) / original.getDurationFrames());
-    left.setWarpAnchors(std::move(current.first));
-    right.setWarpAnchors(std::move(current.second));
-    if (!original.hasAlignSource()) return;
-
-    Note map = original;
-    const auto splitMap = [&](int start, int end, const std::vector<Note::WarpAnchor>& anchors,
-                              auto setter)
-    {
-        map.setStartFrame(start);
-        map.setEndFrame(end);
-        map.setWarpAnchors(anchors);
-        const int cut = std::clamp(static_cast<int>(std::lround(
-            NoteTimeMap::outputAt(NoteTimeMap::knots(map), boundary))), start + 1, end - 1);
-        auto parts = anchorsFor(anchors, static_cast<float>(cut - start) / (end - start));
-        (left.*setter)(start, cut, std::move(parts.first));
-        (right.*setter)(cut, end, std::move(parts.second));
-    };
-    left.clearAlignSource();
-    right.clearAlignSource();
-    if (original.getAlignSourceEnd() - original.getAlignSourceStart() < 2) return;
-    splitMap(original.getAlignSourceStart(), original.getAlignSourceEnd(),
-             original.getAlignSourceAnchors(), &Note::setAlignSource);
-    if (original.getAlignTargetEnd() - original.getAlignTargetStart() >= 2)
-        splitMap(original.getAlignTargetStart(), original.getAlignTargetEnd(),
-                 original.getAlignTargetAnchors(), &Note::setAlignTarget);
 }
 
 void joinTimingMaps(const Note& left, const Note& right, Note& joined)
@@ -183,42 +132,10 @@ bool NoteSplitter::splitNoteAtFrame(Note* note, int splitFrame) {
     // Store original note data for undo
     Note originalNote = *note;
 
-    // Create the second note (right part)
-    Note secondNote = originalNote;
-    secondNote.clearTimingPreview();
-    secondNote.setStartFrame(splitFrame);
-    secondNote.setEndFrame(endFrame);
-    const int srcStartFrame = note->getSrcStartFrame();
-    const int srcEndFrame = note->getSrcEndFrame();
-    const double splitRatio = static_cast<double>(splitFrame - startFrame) /
-                              static_cast<double>(endFrame - startFrame);
-    const int sourceDuration = srcEndFrame - srcStartFrame;
-    const int sourceSplitCandidate = static_cast<int>(std::lround(
-        NoteTimeMap::sourceAt(NoteTimeMap::knots(originalNote), splitFrame)));
-    const int srcSplitFrame = sourceDuration >= 2
-                                  ? std::clamp(sourceSplitCandidate,
-                                               srcStartFrame + 1,
-                                               srcEndFrame - 1)
-                                  : std::clamp(sourceSplitCandidate,
-                                               srcStartFrame, srcEndFrame);
-    secondNote.setSrcStartFrame(srcSplitFrame);
-    secondNote.setSrcEndFrame(srcEndFrame);
+    auto [firstPart, secondNote] = NoteCut::cut(originalNote, splitFrame);
+    *note = std::move(firstPart);
 
-    // Source-length curves use the warp map. Newly drawn curves on a
-    // stretched note can instead be stored in output frames.
-    const auto splitCurve = [&](const std::vector<float>& curve) {
-        const auto cut = static_cast<int>(curve.size()) == sourceDuration
-            ? srcSplitFrame - srcStartFrame : static_cast<int>(std::lround(splitRatio * curve.size()));
-        return std::make_pair(std::vector<float>(curve.begin(), curve.begin() + cut),
-                              std::vector<float>(curve.begin() + cut, curve.end()));
-    };
-
-    // Split originalDeltaPitch if available.
-    if (note->hasOriginalDeltaPitch()) {
-        auto [leftDelta, rightDelta] = splitCurve(originalNote.getOriginalDeltaPitch());
-        note->setOriginalDeltaPitch(std::move(leftDelta));
-        secondNote.setOriginalDeltaPitch(std::move(rightDelta));
-    } else {
+    if (!originalNote.hasOriginalDeltaPitch()) {
         // Fallback: extract from global deltaPitch if originalDeltaPitch is missing
         auto& audioData = project->getAudioData();
         const int totalFrames = static_cast<int>(audioData.deltaPitch.size());
@@ -246,56 +163,23 @@ bool NoteSplitter::splitNoteAtFrame(Note* note, int splitFrame) {
         }
     }
 
-    // Keep per-note pitch data aligned with the new frame ranges.
-    if (note->hasDeltaPitch()) {
-        auto [leftDelta, rightDelta] = splitCurve(originalNote.getDeltaPitch());
-        note->setDeltaPitch(std::move(leftDelta));
-        secondNote.setDeltaPitch(std::move(rightDelta));
-    }
-
-    if (note->hasBakedDeltaPitch()) {
-        auto [leftDelta, rightDelta] = splitCurve(originalNote.getBakedDeltaPitch());
-        note->setBakedDeltaPitch(std::move(leftDelta));
-        secondNote.setBakedDeltaPitch(std::move(rightDelta));
-    }
-
-    const auto& f0Values = note->getF0Values();
-    if (!f0Values.empty()) {
-        auto [leftF0, rightF0] = splitCurve(f0Values);
-        note->setF0Values(std::move(leftF0));
-        secondNote.setF0Values(std::move(rightF0));
-    }
-
     // Keep linked centres paired with their baselines. Recentring them on
     // already corrected F0 would turn part of the lead into a manual edit.
     const auto& audioData = project->getAudioData();
-    if (originalNote.hasUnisonSource()) {
-        auto [left, right] = splitCurve(originalNote.getUnisonSourceDelta());
-        note->setUnisonSourceDelta(std::move(left), originalNote.getUnisonSourceWasBaked());
-        secondNote.setUnisonSourceDelta(std::move(right), originalNote.getUnisonSourceWasBaked());
-        if (originalNote.hasUnisonTarget()) {
-            auto [leftTarget, rightTarget] = splitCurve(originalNote.getUnisonTargetDelta());
-            note->setUnisonTarget(originalNote.getUnisonTargetMidi(), std::move(leftTarget),
-                                  originalNote.hasLegacyUnisonTarget());
-            secondNote.setUnisonTarget(originalNote.getUnisonTargetMidi(), std::move(rightTarget),
-                                       originalNote.hasLegacyUnisonTarget());
-        }
-    } else if (!originalNote.isDoubleLocked()) {
+    if (!originalNote.hasUnisonSource() && !originalNote.isDoubleLocked()) {
         const auto recenter = [&](Note& part, int start, int end) {
             const float centre = calculatePitchCenter(audioData, start, end, previousPitchCenter);
             rebasePitchDeviation(part, previousPitchCenter - centre);
+            // The sung pitch stays where it was: the original centre moves
+            // with the shown one, so Restore Pitch still finds it.
+            const float shift = previousPitchCenter - originalNote.getOriginalMidiNote();
             part.setMidiNote(centre);
-            part.setOriginalMidiNote(centre);
+            part.setOriginalMidiNote(std::abs(shift) < 0.0001f ? centre : centre - shift);
             part.setPitchOffset(0.0f);
         };
         recenter(*note, startFrame, splitFrame);
         recenter(secondNote, splitFrame, endFrame);
     }
-
-    // Modify the first note (left part)
-    note->setEndFrame(splitFrame);
-    note->setSrcEndFrame(srcSplitFrame);
-    splitTimingMaps(originalNote, *note, secondNote);
 
     NoteAmplitude::update(*note, audioData);
     NoteAmplitude::update(secondNote, audioData);
@@ -439,7 +323,17 @@ bool NoteSplitter::mergeNotes(Note *first, Note *second)
     const float mergedPitchCenter = keepCenter ? firstNote.getAdjustedMidiNote() : calculatePitchCenter(
         project->getAudioData(), mergedNote.getStartFrame(), mergedNote.getEndFrame(),
         firstNote.getAdjustedMidiNote());
-    const float originalCenter = keepCenter ? firstNote.getOriginalMidiNote() : mergedPitchCenter;
+    // How far each half was moved from its sung pitch. The merged note keeps
+    // that move; halves moved by different amounts need a curve of their own.
+    const float firstShift = firstNote.getAdjustedMidiNote() - firstNote.getOriginalMidiNote();
+    const float secondShift = secondNote.getAdjustedMidiNote() - secondNote.getOriginalMidiNote();
+    const bool unevenShift = !keepCenter && std::abs(firstShift - secondShift) > 0.001f;
+    const float firstShare = static_cast<float>(firstNote.getDurationFrames()) /
+                             std::max(1, mergedNote.getDurationFrames());
+    const float mergedShift = unevenShift
+        ? firstShift * firstShare + secondShift * (1.0f - firstShare) : firstShift;
+    const float originalCenter = keepCenter ? firstNote.getOriginalMidiNote()
+        : std::abs(mergedShift) < 0.0001f ? mergedPitchCenter : mergedPitchCenter - mergedShift;
     const auto mergeDeviation = [](float center,
                                   const std::vector<float> &firstValues,
                                   float firstCenter,
@@ -460,7 +354,7 @@ bool NoteSplitter::mergeNotes(Note *first, Note *second)
     mergedNote.setDeltaPitch(mergeDeviation(mergedPitchCenter,
         firstNote.getDeltaPitch(), firstNote.getAdjustedMidiNote(),
         secondNote.getDeltaPitch(), secondNote.getAdjustedMidiNote()));
-    if (firstNote.hasBakedDeltaPitch() || secondNote.hasBakedDeltaPitch()) {
+    if (unevenShift || firstNote.hasBakedDeltaPitch() || secondNote.hasBakedDeltaPitch()) {
         const auto& firstActive = firstNote.hasBakedDeltaPitch()
                                       ? firstNote.getBakedDeltaPitch()
                                       : firstNote.getOriginalDeltaPitch();
@@ -489,7 +383,7 @@ bool NoteSplitter::mergeNotes(Note *first, Note *second)
     }
     if (!keepCenter) {
         mergedNote.setMidiNote(mergedPitchCenter);
-        mergedNote.setOriginalMidiNote(mergedPitchCenter);
+        mergedNote.setOriginalMidiNote(originalCenter);
         mergedNote.setPitchOffset(0.0f);
     }
     const bool isDirty = firstNote.isDirty() || secondNote.isDirty();
@@ -502,8 +396,10 @@ bool NoteSplitter::mergeNotes(Note *first, Note *second)
     else
         mergedNote.setSynthDirty(false);
 
+    // By place, not by start: another note may begin on the same frame.
     *first = mergedNote;
-    project->removeNoteByStartFrame(secondNote.getStartFrame());
+    auto& all = project->getNotes();
+    all.erase(all.begin() + (second - all.data()));
 
     if (undoManager)
         undoManager->addAction(std::make_unique<NoteMergeAction>(

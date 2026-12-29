@@ -78,7 +78,6 @@ juce::String PitchToolHandles::valueFor(HandleType type, const Note& note) {
 
 void PitchToolHandles::drawTip(juce::Graphics& g, const juce::String& caption,
                                const juce::String& value, float centreX, float top) {
-  const bool sc = Skin::starsClique();
   const auto captionFont = AppFont::getFont(11.0f);
   const auto valueFont = AppFont::getBoldFont(11.0f);
   const float captionWidth =
@@ -87,22 +86,20 @@ void PitchToolHandles::drawTip(juce::Graphics& g, const juce::String& caption,
   const float width = std::max(60.0f, captionWidth + valueWidth + 20.0f);
   const juce::Rectangle<float> tip(std::round(centreX - width * 0.5f), std::round(top), width,
                                    tipHeight);
-  const float radius = sc ? tipHeight * 0.5f : 4.0f;
+  const float radius = tipHeight * 0.5f;
   // Solid enough that the text reads over notes and the pitch curve.
-  g.setColour(sc ? juce::Colour(0xF21C1130u) : Skin::colour(0xFF2E2E2Du));
+  g.setColour(juce::Colour(0xF21C1130u));
   g.fillRoundedRectangle(tip, radius);
-  if (sc) {
-    g.setColour(Skin::glass(0.24f));
-    g.drawRoundedRectangle(tip.reduced(0.5f), radius, 1.0f);
-  }
+  g.setColour(Skin::glass(0.24f));
+  g.drawRoundedRectangle(tip.reduced(0.5f), radius, 1.0f);
   auto text = tip.withSizeKeepingCentre(captionWidth + valueWidth + 2.0f, tipHeight);
   if (caption.isNotEmpty()) {
-    g.setColour(sc ? juce::Colour(0xFFB9A6DCu) : Skin::colour(0xFF9A9A9Au));
+    g.setColour(juce::Colour(0xFFB9A6DCu));
     g.setFont(captionFont);
     g.drawText(caption, text.removeFromLeft(captionWidth), juce::Justification::centredLeft,
                false);
   }
-  g.setColour(sc ? juce::Colours::white : Skin::colour(0xFFEFEFEFu));
+  g.setColour(juce::Colours::white);
   g.setFont(valueFont);
   g.drawText(value, text, juce::Justification::centredLeft, false);
 }
@@ -221,8 +218,7 @@ void PitchToolHandles::updateHandles(const std::vector<Note*>& selectedNotes,
 }
 
 void PitchToolHandles::draw(juce::Graphics& g) const {
-  const bool sc = Skin::starsClique();
-  const float radius = sc ? buttonHeight * 0.5f : 3.0f;
+  const float radius = buttonHeight * 0.5f;
   const auto font = AppFont::getBoldFont(13.0f);
   bool showTip = false;
 
@@ -261,15 +257,10 @@ void PitchToolHandles::draw(juce::Graphics& g) const {
       continue;
     }
 
-    if (sc) {
-      g.setColour(juce::Colour(hovered ? 0xff54406cu : 0xff392b4bu));
-      g.fillRoundedRectangle(bounds, radius);
-      g.setColour(juce::Colour(hovered ? 0xffc397ffu : 0xff6c5981u));
-      g.drawRoundedRectangle(bounds.reduced(0.5f), radius, 1.0f);
-    } else {
-      g.setColour(hovered ? Skin::colour(0xFF3B3B3Au) : Skin::colour(0xFF2E2E2Du));
-      g.fillRoundedRectangle(bounds, radius);
-    }
+    g.setColour(juce::Colour(hovered ? 0xff54406cu : 0xff392b4bu));
+    g.fillRoundedRectangle(bounds, radius);
+    g.setColour(juce::Colour(hovered ? 0xffc397ffu : 0xff6c5981u));
+    g.drawRoundedRectangle(bounds.reduced(0.5f), radius, 1.0f);
 
     const auto& icon = getIconForType(handle.type);
     const auto value = valueFor(handle.type, *handle.note);
@@ -285,7 +276,7 @@ void PitchToolHandles::draw(juce::Graphics& g) const {
       g.drawImage(icon, iconBox, juce::RectanglePlacement::centred, true);
     content.removeFromLeft(gap);
     g.setFont(font);
-    g.setColour(sc ? juce::Colour(0xffd8b8ffu) : juce::Colours::white);
+    g.setColour(juce::Colour(0xffd8b8ffu));
     g.drawFittedText(value, content.toNearestInt(), juce::Justification::centredLeft, 1, 0.65f);
   }
 

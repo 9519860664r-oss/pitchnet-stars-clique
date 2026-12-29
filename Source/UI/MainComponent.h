@@ -97,7 +97,6 @@ public:
   ~MainComponent() override;
 
   void paint(juce::Graphics &g) override;
-  void paintOverChildren(juce::Graphics &g) override;
   void resized() override;
 
   void timerCallback() override;
@@ -125,6 +124,10 @@ public:
   // manager). Ignored in plugin mode and for files that no longer exist.
   void openFileFromPath(const juce::File &file);
 
+  /** Runs `proceed` unless unsaved edits would be lost and the person decides
+      to keep working. The host saves a plug-in's edits itself. */
+  void whenEditsAreSafe(std::function<void()> proceed);
+
   // Plugin mode
   bool isPluginMode() const { return !enableAudioDeviceFlag; }
   juce::Component *getComponent() override { return this; }
@@ -151,6 +154,7 @@ public:
   void showAnalysisProgress(double progress) override;
   void hideAnalysisProgress() override;
   void finishBackendRender(bool success) override;
+  void endTransientEdits() override;
   void setTrackPitchMacroTargets(
       std::function<std::vector<TrackPitchMacroTarget>()> callback) override {
     pianoRoll.getTrackEditTargets = callback;
@@ -431,6 +435,7 @@ public:
     if (command == "fitall") { pianoRoll.zoomToFitAll(); return true; }
     if (command == "zoomprev") { pianoRoll.restorePreviousZoom(); return true; }
     if (command == "pitchlines") { pianoRoll.setPitchLinesBackground(!pianoRoll.getPitchLinesBackground()); return true; }
+    if (command == "loudness") { if (toolbar.onShowLoudness) toolbar.onShowLoudness(!toolbar.isLoudnessShown()); return true; }
     if (command == "replace:reset") { pianoRoll.resetReplaceRanges(); return true; }
     if (command.startsWith("macroset:")) {
       const auto rest = command.fromFirstOccurrenceOf(":", false, false);
@@ -454,8 +459,8 @@ public:
   void setTrackViewModeAvailable(bool available) override;
   void setTrackListAvailable(bool available) override;
   void refreshSharedKey() override;
+  void sharedKeyArrived() override;
   // A skin change (from this window or another) re-draws cached layers.
-  void lookAndFeelChanged() override { pianoRoll.refreshSkin(); }
   void setOwnTrackEditable(bool editable) override { pianoRoll.setOwnTrackEditable(editable); }
   bool trackListShownByDefault = false;
   // Auto-scroll: paused while notes are selected or after you
@@ -594,7 +599,11 @@ private:
   void segmentIntoNotes();
   void segmentIntoNotes(Project &targetProject);
 
-  void saveProject(bool saveAs = false);
+  /** `then` runs once the project is safely written. */
+  void saveProject(bool saveAs = false, std::function<void()> then = nullptr);
+  /** False, with a message, when no codec reads the file. */
+  bool canReadAudio(const juce::File &file);
+  std::uint64_t savedStep = 0; // where the undo history stood when saved
   void restoreProjectPresentation();
 
   void undo();
@@ -602,6 +611,12 @@ private:
   // Shared by undo, redo and the note Restore menu, so all three process a
   // history change identically.
   void afterHistoryChange(bool requiresResynthesis);
+  // A render works on the notes it began with. After an edit that needs no
+  // render of its own, a running one starts again so it cannot put the old
+  // state back.
+  void restartRunningRender();
+  // The key, A4 and scale the canvas and toolbar show.
+  void refreshKeyViews();
   void setEditMode(EditMode mode);
   void setToolGroupEnabled(bool enabled);
 

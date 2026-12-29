@@ -66,6 +66,9 @@ void WaveformBackgroundRenderer::draw(juce::Graphics &g,
   if (!drawingLive && !drawingProject && !drawingPreviews)
     return;
 
+  // Images take on the opacity of the last colour set.
+  g.setOpacity(1.0f);
+
   const int viewWidth = visibleArea.getWidth();
   const int viewHeight = visibleArea.getHeight();
   if (viewWidth <= 0 || viewHeight <= 0)
@@ -78,8 +81,7 @@ void WaveformBackgroundRenderer::draw(juce::Graphics &g,
   const int viewRight = viewLeft + viewWidth;
   const float pixelsPerSecond = coordMapper->getPixelsPerSecond();
 
-  const bool amplitudePreview = pitchToolController && pitchToolController->isDragging() &&
-      pitchToolController->getActiveHandleType() == PitchToolHandles::HandleType::Amplitude;
+  const bool amplitudePreview = pitchToolController && pitchToolController->isPreviewingAmplitude();
 
   const bool cacheUsable = waveformCache.isValid() && !cacheDirty &&
                            cachedAmplitudePreview == amplitudePreview &&
@@ -186,14 +188,15 @@ void WaveformBackgroundRenderer::draw(juce::Graphics &g,
 
     std::vector<VisualWaveformEnvelope::GainRegion> gainRegions;
     if (previewGain && amplitudePreview && project)
-      for (const auto* note : pitchToolController->getAffectedNotes())
+      for (const auto& note : project->getNotes())
       {
-        if (!note || note->isRest())
+        const float gain = note.isRest() ? 1.0f : pitchToolController->getAmplitudePreviewGain(note);
+        if (gain == 1.0f)
           continue;
         gainRegions.push_back({
-            static_cast<int>(framesToSeconds(note->getStartFrame()) * sampleRate),
-            static_cast<int>(framesToSeconds(note->getEndFrame()) * sampleRate),
-            pitchToolController->getAmplitudePreviewGain(*note)});
+            static_cast<int>(framesToSeconds(note.getStartFrame()) * sampleRate),
+            static_cast<int>(framesToSeconds(note.getEndFrame()) * sampleRate),
+            gain});
       }
 
     const auto displayEnvelope = VisualWaveformEnvelope::build(

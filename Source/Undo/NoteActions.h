@@ -2,55 +2,11 @@
 
 #include "UndoableAction.h"
 #include "UnisonMidiHistory.h"
+#include "PitchToolAction.h"
 #include "../Models/Note.h"
 #include "../Models/Project.h"
 #include <vector>
 #include <functional>
-
-/**
- * Generic action for changing a single float property on a Note.
- * Uses a member function pointer to call the appropriate setter.
- */
-class NoteFloatPropertyAction : public UndoableAction
-{
-public:
-    using Setter = void (Note::*)(float);
-
-    NoteFloatPropertyAction(Note *note, float oldVal, float newVal,
-                            Setter setter, juce::String actionName,
-                            std::function<void(Note *)> onNoteChanged = nullptr)
-        : note(note), oldVal(oldVal), newVal(newVal),
-          setter(setter), actionName(std::move(actionName)),
-          onNoteChanged(onNoteChanged) {}
-
-    void undo() override
-    {
-        if (!note)
-            return;
-        (note->*setter)(oldVal);
-        note->markDirty();
-        if (onNoteChanged)
-            onNoteChanged(note);
-    }
-    void redo() override
-    {
-        if (!note)
-            return;
-        (note->*setter)(newVal);
-        note->markDirty();
-        if (onNoteChanged)
-            onNoteChanged(note);
-    }
-    juce::String getName() const override { return actionName; }
-
-private:
-    Note *note;
-    float oldVal;
-    float newVal;
-    Setter setter;
-    juce::String actionName;
-    std::function<void(Note *)> onNoteChanged;
-};
 
 /**
  * Generic action for changing a single float property on multiple Notes.
@@ -61,189 +17,45 @@ class MultiNoteFloatPropertyAction : public UndoableAction
 public:
     using Setter = void (Note::*)(float);
 
-    MultiNoteFloatPropertyAction(const std::vector<Note *> &notes,
+    MultiNoteFloatPropertyAction(Project &project,
+                                 const std::vector<Note *> &notes,
                                  const std::vector<float> &oldVals,
                                  const std::vector<float> &newVals,
                                  Setter setter, juce::String actionName,
-                                 std::function<void()> onChanged = nullptr)
-        : notes(notes), oldVals(oldVals), newVals(newVals),
+                                 std::function<void(const std::vector<Note *> &)> onChanged = nullptr)
+        : project(project), targets(project, notes), oldVals(oldVals), newVals(newVals),
           setter(setter), actionName(std::move(actionName)),
           onChanged(onChanged) {}
 
-    void undo() override
-    {
-        for (size_t i = 0; i < notes.size() && i < oldVals.size(); ++i)
-        {
-            if (notes[i])
-            {
-                (notes[i]->*setter)(oldVals[i]);
-                notes[i]->markDirty();
-            }
-        }
-        if (onChanged)
-            onChanged();
-    }
-
-    void redo() override
-    {
-        for (size_t i = 0; i < notes.size() && i < newVals.size(); ++i)
-        {
-            if (notes[i])
-            {
-                (notes[i]->*setter)(newVals[i]);
-                notes[i]->markDirty();
-            }
-        }
-        if (onChanged)
-            onChanged();
-    }
+    void undo() override { apply(oldVals); }
+    void redo() override { apply(newVals); }
 
     juce::String getName() const override { return actionName; }
+    bool releaseView() override { onChanged = nullptr; return !ownsProjectContext(); }
 
 private:
-    std::vector<Note *> notes;
+    void apply(const std::vector<float> &values)
+    {
+        std::vector<Note *> changed;
+        const auto notes = targets.resolve(project);
+        for (size_t i = 0; i < notes.size() && i < values.size(); ++i)
+            if (notes[i])
+            {
+                (notes[i]->*setter)(values[i]);
+                notes[i]->markDirty();
+                changed.push_back(notes[i]);
+            }
+        if (onChanged && !changed.empty())
+            onChanged(changed);
+    }
+
+    Project &project;
+    UndoNotes targets;
     std::vector<float> oldVals;
     std::vector<float> newVals;
     Setter setter;
     juce::String actionName;
-    std::function<void()> onChanged;
-};
-
-/**
- * Action for resetting tilt values on multiple notes.
- * Used for double-click on TiltLeft/TiltRight handles to reset to 0.
- */
-class TiltResetAction : public UndoableAction
-{
-public:
-    enum class TiltSide
-    {
-        Left,
-        Right
-    };
-
-    TiltResetAction(const std::vector<Note *> &notes,
-                    TiltSide side,
-                    const std::vector<float> &oldTilts,
-                    const std::vector<float> &oldMidiNotes,
-                    std::function<void()> onChanged = nullptr)
-        : notes(notes), side(side), oldTilts(oldTilts),
-          oldMidiNotes(oldMidiNotes), onChanged(onChanged) {}
-
-    void undo() override
-    {
-        for (size_t i = 0; i < notes.size() && i < oldTilts.size(); ++i)
-        {
-            if (notes[i])
-            {
-                if (side == TiltSide::Left)
-                    notes[i]->setTiltLeft(oldTilts[i]);
-                else
-                    notes[i]->setTiltRight(oldTilts[i]);
-
-                if (i < oldMidiNotes.size())
-                    notes[i]->setMidiNote(history.rebase(*notes[i], i, oldMidiNotes[i]));
-
-                notes[i]->markDirty();
-                notes[i]->markSynthDirty();
-            }
-        }
-        if (onChanged)
-            onChanged();
-    }
-
-    void redo() override
-    {
-        for (size_t i = 0; i < notes.size(); ++i)
-        {
-            if (notes[i])
-            {
-                if (side == TiltSide::Left)
-                    notes[i]->setTiltLeft(0.0f);
-                else
-                    notes[i]->setTiltRight(0.0f);
-
-                const float newTiltMean = (notes[i]->getTiltLeft() + notes[i]->getTiltRight()) / 2.0f;
-                if (i < oldMidiNotes.size())
-                {
-                    const float oldTiltLeft = (side == TiltSide::Left) ? oldTilts[i] : notes[i]->getTiltLeft();
-                    const float oldTiltRight = (side == TiltSide::Right) ? oldTilts[i] : notes[i]->getTiltRight();
-                    const float oldTiltMean = (oldTiltLeft + oldTiltRight) / 2.0f;
-                    const float baseline = oldMidiNotes[i] - oldTiltMean;
-                    notes[i]->setMidiNote(history.rebase(*notes[i], i, baseline + newTiltMean));
-                }
-
-                notes[i]->markDirty();
-                notes[i]->markSynthDirty();
-            }
-        }
-        if (onChanged)
-            onChanged();
-    }
-
-    juce::String getName() const override
-    {
-        return side == TiltSide::Left ? "Reset Tilt Left" : "Reset Tilt Right";
-    }
-
-private:
-    std::vector<Note *> notes;
-    UnisonMidiHistory history{notes};
-    TiltSide side;
-    std::vector<float> oldTilts;
-    std::vector<float> oldMidiNotes;
-    std::function<void()> onChanged;
-};
-
-/**
- * Action for snapping a note to the nearest semitone (double-click).
- * Combines midiNote and pitchOffset into a rounded integer MIDI value.
- */
-class NoteSnapToSemitoneAction : public UndoableAction
-{
-public:
-    NoteSnapToSemitoneAction(Note *note,
-                             float oldMidi, float oldOffset,
-                             float newMidi,
-                             std::function<void(Note *)> onNoteChanged = nullptr)
-        : note(note), oldMidi(oldMidi), oldOffset(oldOffset),
-          newMidi(newMidi), onNoteChanged(onNoteChanged) {}
-
-    void undo() override
-    {
-        if (note)
-        {
-            note->setMidiNote(note->rebaseUnisonMidi(oldMidi, unisonTarget));
-            note->setPitchOffset(oldOffset);
-            note->markDirty();
-            note->markSynthDirty();
-        }
-        if (onNoteChanged && note)
-            onNoteChanged(note);
-    }
-
-    void redo() override
-    {
-        if (note)
-        {
-            note->setMidiNote(note->rebaseUnisonMidi(newMidi, unisonTarget));
-            note->setPitchOffset(0.0f);
-            note->markDirty();
-            note->markSynthDirty();
-        }
-        if (onNoteChanged && note)
-            onNoteChanged(note);
-    }
-
-    juce::String getName() const override { return "Snap to Semitone"; }
-
-private:
-    Note *note;
-    float unisonTarget = note ? note->getUnisonTargetMidi() : -10000.0f;
-    float oldMidi;
-    float oldOffset;
-    float newMidi;
-    std::function<void(Note *)> onNoteChanged;
+    std::function<void(const std::vector<Note *> &)> onChanged;
 };
 
 /**
@@ -252,56 +64,58 @@ private:
 class MultiNoteSnapToSemitoneAction : public UndoableAction
 {
 public:
-    MultiNoteSnapToSemitoneAction(const std::vector<Note *> &notes,
+    MultiNoteSnapToSemitoneAction(Project &project,
+                                  const std::vector<Note *> &notes,
                                   std::vector<float> oldMidis,
                                   std::vector<float> oldOffsets,
                                   std::vector<float> newMidis,
                                   std::function<void(const std::vector<Note *> &)> onNotesChanged = nullptr)
-        : notes(notes),
+        : project(project), targets(project, notes), history(notes),
           oldMidis(std::move(oldMidis)),
           oldOffsets(std::move(oldOffsets)),
           newMidis(std::move(newMidis)),
-          onNotesChanged(onNotesChanged) {}
-
-    void undo() override
+          onNotesChanged(onNotesChanged)
     {
-        for (size_t i = 0; i < notes.size(); ++i)
-        {
-            auto *note = notes[i];
-            if (!note)
-                continue;
-            note->setMidiNote(history.rebase(*note, i, oldMidis[i]));
-            note->setPitchOffset(oldOffsets[i]);
-            note->markDirty();
-            note->markSynthDirty();
-        }
-        if (onNotesChanged)
-            onNotesChanged(notes);
+        // Made before the notes take their new pitch.
+        for (const auto *note : notes)
+            oldManuals.push_back(note ? note->getLastNonMacroMidiNote() : 0.0f);
     }
 
-    void redo() override
-    {
-        for (size_t i = 0; i < notes.size(); ++i)
-        {
-            auto *note = notes[i];
-            if (!note)
-                continue;
-            note->setMidiNote(history.rebase(*note, i, newMidis[i]));
-            note->setPitchOffset(0.0f);
-            note->markDirty();
-            note->markSynthDirty();
-        }
-        if (onNotesChanged)
-            onNotesChanged(notes);
-    }
+    void undo() override { apply(oldMidis, oldOffsets, &oldManuals); }
+    void redo() override { apply(newMidis, std::vector<float>(newMidis.size(), 0.0f)); }
 
     juce::String getName() const override { return "Snap Notes to Semitone"; }
+    bool releaseView() override { onNotesChanged = nullptr; return !ownsProjectContext(); }
 
 private:
-    std::vector<Note *> notes;
-    UnisonMidiHistory history{notes};
+    void apply(const std::vector<float> &midis, const std::vector<float> &offsets,
+               const std::vector<float> *manuals = nullptr)
+    {
+        std::vector<Note *> changed;
+        const auto notes = targets.resolve(project);
+        for (size_t i = 0; i < notes.size(); ++i)
+        {
+            auto *note = notes[i];
+            if (!note)
+                continue;
+            note->setMidiNote(history.rebase(*note, i, midis[i]));
+            if (manuals)
+                note->setLastNonMacroMidiNote(history.rebase(*note, i, (*manuals)[i]));
+            note->setPitchOffset(offsets[i]);
+            note->markDirty();
+            note->markSynthDirty();
+            changed.push_back(note);
+        }
+        if (onNotesChanged && !changed.empty())
+            onNotesChanged(changed);
+    }
+
+    Project &project;
+    UndoNotes targets;
+    UnisonMidiHistory history;
     std::vector<float> oldMidis;
     std::vector<float> oldOffsets;
+    std::vector<float> oldManuals; // what Correct Pitch works from
     std::vector<float> newMidis;
     std::function<void(const std::vector<Note *> &)> onNotesChanged;
 };
@@ -343,6 +157,7 @@ public:
     }
 
     juce::String getName() const override { return "Split Note"; }
+    bool releaseView() override { onChanged = nullptr; return !ownsProjectContext(); }
     bool requiresAudioResynthesis() const override { return false; }
 
 private:
@@ -386,6 +201,7 @@ public:
     void redo() override { split.undo(); }
 
     juce::String getName() const override { return "Merge Notes"; }
+    bool releaseView() override { return split.releaseView(); }
     bool requiresAudioResynthesis() const override { return false; }
 
 private:

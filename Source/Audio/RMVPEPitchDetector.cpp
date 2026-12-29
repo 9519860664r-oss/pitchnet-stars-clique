@@ -82,8 +82,9 @@ bool RMVPEPitchDetector::loadModel(const juce::File &modelPath,
         Ort::ThrowOnError(ortDmlApi->SessionOptionsAppendExecutionProvider_DML(
             sessionOptions, deviceId));
       }
-      catch (const Ort::Exception &e)
+      catch (const Ort::Exception &)
       {
+        sessionOptions = createCpuFallbackSessionOptions();
       }
     }
     else
@@ -487,6 +488,8 @@ std::vector<float> RMVPEPitchDetector::extractF0(const float *audio,
         int overlapFrames = OVERLAP_SAMPLES / HOP_SIZE;
         if (static_cast<int>(chunkF0.size()) > overlapFrames)
         {
+          // The model rounds a chunk's length up; time must not run late.
+          allF0.resize(static_cast<size_t>(pos / HOP_SIZE + overlapFrames), 0.0f);
           allF0.insert(allF0.end(), chunkF0.begin() + overlapFrames,
                        chunkF0.end());
         }
@@ -687,6 +690,8 @@ std::vector<float> RMVPEPitchDetector::extractF0WithProgress(
         const int overlapFrames = OVERLAP_SAMPLES / HOP_SIZE;
         if (static_cast<int>(chunkF0.size()) > overlapFrames)
         {
+          // The model rounds a chunk's length up; time must not run late.
+          allF0.resize(static_cast<size_t>(pos / HOP_SIZE + overlapFrames), 0.0f);
           allF0.insert(allF0.end(), chunkF0.begin() + overlapFrames,
                        chunkF0.end());
         }

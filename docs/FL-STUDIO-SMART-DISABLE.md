@@ -2,7 +2,7 @@
 
 ## Настройка в Windows
 
-Закройте FL Studio и запустите установщик с поддержкой Smart Disable от имени пользователя, который работает в FL. Выберите компонент VST3. При первом запуске просканируйте плагины и добавьте **PitchNet (Stars Clique ver)** на канал микшера.
+Закройте FL Studio и запустите установщик с поддержкой Smart Disable от имени пользователя, который работает в FL. Выберите компонент VST3. При первом запуске просканируйте плагины и добавьте **PitchNet (by Stars Clique)** на канал микшера.
 
 Установщик выключает **Wrapper → Processing → Allow smart disable** для этой версии PitchNet в текущем профиле Windows. У остальных плагинов и общей настройки **F10 → Audio → Smart disable** значения сохраняются. Обычное копирование папки VST3 пропускает настройку. Чистая установка на совершенно новом профиле Windows пока не проверена; механизм настройки, макрос и живое воспроизведение проверены в существующем профиле. Пока играет песня, PitchNet может выдавать обработанный вокал даже при тишине на входе.
 
@@ -22,7 +22,7 @@
 
 ## Windows setup
 
-Close FL Studio and run this build of Setup from the Windows account that runs FL. Select the VST3 component. Rescan and insert **PitchNet (Stars Clique ver)**. Setup turns off **Wrapper → Processing → Allow smart disable** for this VST3 processor in the installing user's profile. It leaves global Smart Disable and other plugins alone. Copying a VST3 folder skips this setup step. First installation on a completely clean Windows profile has not yet been validated. The configuration mechanism, macro and live playback were checked in an existing profile.
+Close FL Studio and run this build of Setup from the Windows account that runs FL. Select the VST3 component. Rescan and insert **PitchNet (by Stars Clique)**. Setup turns off **Wrapper → Processing → Allow smart disable** for this VST3 processor in the installing user's profile. It leaves global Smart Disable and other plugins alone. Copying a VST3 folder skips this setup step. First installation on a completely clean Windows profile has not yet been validated. The configuration mechanism, macro and live playback were checked in an existing profile.
 
 With the mixer's effect chain and slot enabled, the slot's **Smart disable** entry should stay greyed out and unchecked after **Tools → Macros → Switch smart disable for all plugins**. A silent input can still require playback of a captured take.
 

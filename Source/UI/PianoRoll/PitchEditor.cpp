@@ -7,14 +7,17 @@
 PitchEditor::PitchEditor() = default;
 
 float PitchEditor::getSnappedDragOffset(float rawOffsetSemitones,
-                                        float anchorMidiNote) const
+                                        float anchorMidiNote, int anchorFrame) const
 {
   const int roundedOffset = static_cast<int>(std::round(rawOffsetSemitones));
   if (dragSnapMode != DragSnapMode::Scale || project == nullptr)
     return static_cast<float>(roundedOffset);
 
-  const ScaleMode scaleMode = project->getPreferredScaleMode();
-  const int rootNote = project->getScaleRootNote();
+  // The key can change along the song; the grabbed note's own one counts.
+  const double seconds = framesToSeconds(anchorFrame);
+  const auto key = ScaleUtils::keyAt(*project, coordMapper ? coordMapper->projectToTimeline(seconds) : seconds);
+  const ScaleMode scaleMode = key.mode;
+  const int rootNote = key.root;
   if (scaleMode == ScaleMode::None || scaleMode == ScaleMode::Chromatic ||
       rootNote < 0)
     return static_cast<float>(roundedOffset);
@@ -109,6 +112,7 @@ void PitchEditor::startNoteDrag(Note *note, float y)
                         : 0.0f;
   boundaryF0End = (endFrame < f0Size) ? audioData.f0[endFrame] : 0.0f;
 
+  originalManual = note->getLastNonMacroMidiNote();
   // Save original F0 values for undo
   originalF0Values.clear();
   for (int i = startFrame; i < endFrame && i < f0Size; ++i)
@@ -128,7 +132,7 @@ void PitchEditor::updateNoteDrag(float y)
   float deltaY = dragStartY - y;
   float deltaSemitones = deltaY / coordMapper->getPixelsPerSemitone();
   if (snapToSemitoneDragEnabled)
-    deltaSemitones = getSnappedDragOffset(deltaSemitones, originalMidiNote);
+    deltaSemitones = getSnappedDragOffset(deltaSemitones, originalMidiNote, draggedNote->getStartFrame());
 
   draggedNote->setPitchOffset(deltaSemitones);
   draggedNote->markDirty();
@@ -154,6 +158,7 @@ void PitchEditor::endNoteDrag()
     // Bake pitchOffset into midiNote
     draggedNote->setMidiNote(originalMidiNote + newOffset);
     draggedNote->setPitchOffset(0.0f);
+    draggedNote->markDirty();
     draggedNote->markSynthDirty();
 
     // Rebuild pitch curves
@@ -184,7 +189,7 @@ void PitchEditor::endNoteDrag()
       auto *projectPtr = project;
       auto action = std::make_unique<NotePitchDragAction>(
           *project, draggedNote, originalMidiNote,
-          originalMidiNote + newOffset, std::move(f0Edits),
+          originalMidiNote + newOffset, std::move(f0Edits), originalManual,
           [projectPtr](Note *n)
           {
             PitchCurveProcessor::rebuildBaseFromNotes(*projectPtr);
@@ -229,9 +234,9 @@ void PitchEditor::snapNoteToSemitone(Note *note)
   {
     if (undoManager)
     {
-      auto action = std::make_unique<NoteFloatPropertyAction>(
-          note, currentOffset, snappedOffset,
-          &Note::setPitchOffset, "Change Pitch Offset");
+      auto action = std::make_unique<MultiNoteFloatPropertyAction>(
+          *project, std::vector<Note *>{note}, std::vector<float>{currentOffset},
+          std::vector<float>{snappedOffset}, &Note::setPitchOffset, "Change Pitch Offset");
       undoManager->addAction(std::move(action));
     }
 
@@ -254,11 +259,13 @@ void PitchEditor::startMultiNoteDrag(const std::vector<Note *> &notes,
   draggedNotes = notes;
   hoveredMultiDragNote = hoveredNote;
   originalMidiNotes.clear();
+  originalManuals.clear();
   originalF0ValuesMulti.clear();
   dragStartY = y;
   multiDragSnapAnchorMidi = hoveredNote != nullptr
                                 ? hoveredNote->getMidiNote()
                                 : notes.front()->getMidiNote();
+  multiDragSnapAnchorFrame = (hoveredNote != nullptr ? hoveredNote : notes.front())->getStartFrame();
 
   auto &audioData = project->getAudioData();
   int f0Size = static_cast<int>(audioData.f0.size());
@@ -266,6 +273,7 @@ void PitchEditor::startMultiNoteDrag(const std::vector<Note *> &notes,
   for (auto *note : draggedNotes)
   {
     originalMidiNotes.push_back(note->getMidiNote());
+    originalManuals.push_back(note->getLastNonMacroMidiNote());
 
     // Capture delta slice for each note
     int startFrame = note->getStartFrame();
@@ -303,7 +311,7 @@ void PitchEditor::updateMultiNoteDrag(float x, float y, bool invertSnap)
   float deltaSemitones = deltaY / coordMapper->getPixelsPerSemitone();
   if (snapToSemitoneDragEnabled != invertSnap)
     deltaSemitones =
-        getSnappedDragOffset(deltaSemitones, multiDragSnapAnchorMidi);
+        getSnappedDragOffset(deltaSemitones, multiDragSnapAnchorMidi, multiDragSnapAnchorFrame);
 
   for (auto *note : draggedNotes)
   {
@@ -313,6 +321,17 @@ void PitchEditor::updateMultiNoteDrag(float x, float y, bool invertSnap)
 
   hoveredMultiDragNote = findDraggedNoteAt(x, y);
   applyDragBasePreview(deltaSemitones);
+}
+
+void PitchEditor::cancelMultiNoteDrag()
+{
+  if (!isMultiDragging)
+    return;
+  restoreDragBasePreview();
+  for (auto *note : draggedNotes)
+    note->setPitchOffset(0.0f);
+  draggedNotes.clear();
+  endMultiNoteDrag();
 }
 
 void PitchEditor::endMultiNoteDrag()
@@ -345,6 +364,7 @@ void PitchEditor::endMultiNoteDrag()
       auto *note = draggedNotes[i];
       note->setMidiNote(originalMidiNotes[i] + newOffset);
       note->setPitchOffset(0.0f);
+      note->markDirty();
       note->markSynthDirty();
 
       expandedStart = std::min(expandedStart, note->getStartFrame());
@@ -387,7 +407,7 @@ void PitchEditor::endMultiNoteDrag()
 
       auto action = std::make_unique<MultiNotePitchDragAction>(
           *project, draggedNotes, originalMidiNotes, newOffset,
-          std::move(f0Edits),
+          std::move(f0Edits), originalManuals,
           [projectPtr](const std::vector<Note *> &notes)
           {
             int first = std::numeric_limits<int>::max(), last = std::numeric_limits<int>::min();

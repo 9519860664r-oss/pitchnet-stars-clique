@@ -10,6 +10,8 @@ bool SplitHandler::mouseDown(const juce::MouseEvent &e, float worldX,
   if (!owner_.isCanvasPoint(e))
     return false;
 
+  if (auto &component = owner_.component(); component.onBeforeNotesChange)
+    component.onBeforeNotesChange();
   if (mergeFirstNote && mergeSecondNote &&
       owner_.noteSplitter->mergeNotes(mergeFirstNote, mergeSecondNote))
   {

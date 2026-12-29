@@ -185,6 +185,7 @@ private:
   bool followSystemAudioOutput = true;
   bool isRefreshingAudioControls = false;
   bool hasLoadedSettings = false;
+  bool fillingDevices = false; // showing the list is not a choice
   int gpuDeviceId = 0;
   juce::String lastConfirmedDevice = "CPU";
   int lastConfirmedGpuDeviceId = 0;

@@ -5,11 +5,16 @@ $profile = "$testKey\Profile"
 $backup = "$testKey\Receipt"
 $script = $src.Replace("Software\Image-Line\Shared\Plugins\Fruity Wrapper\Plugins\VST3\{ABCDEF01-9182-FAEB-534C-505350545343}",$profile).Replace('Software\Stars Clique\PitchNet\FLWrapper-v1',$backup)
 if (!$script.Contains($profile) -or !$script.Contains($backup) -or $script.Contains('Software\Image-Line')) { throw 'Fixture isolation' }
+# A stand-in bundle, so the test needs no installed plug-in.
+$fixture = Join-Path ([IO.Path]::GetTempPath()) ('PitchNetFLBundle-' + [guid]::NewGuid().ToString('N'))
+$bundleLine = '$bundle = Join-Path $env:CommonProgramW6432 "VST3\Stars Clique\$name.vst3\Contents"'
+if (!$script.Contains($bundleLine)) { throw 'Fixture bundle' }
+$script = $script.Replace($bundleLine, "`$bundle = '$fixture'")
 $block = [scriptblock]::Create($script)
 $testScript = Join-Path ([IO.Path]::GetTempPath()) ('PitchNetFLProfile-' + [guid]::NewGuid().ToString('N') + '.ps1')
 $powershell = "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe"
 $db = [Microsoft.Win32.RegistryKey]::OpenBaseKey('CurrentUser','Registry64')
-$label = 'PitchNet (Stars Clique ver)'
+$label = 'PitchNet (by Stars Clique)'
 $setting = 'AllowSmartDisable'
 function Check($ok,$message) { if (!$ok) { throw $message }; Write-Output "PASS $message" }
 function SetFixture($value) {
@@ -24,6 +29,11 @@ function ReadFlag {
     if ($p) { try { return $p.GetValue($setting) } finally { $p.Close() } }
 }
 try {
+    [void][IO.Directory]::CreateDirectory("$fixture\Resources")
+    [void][IO.Directory]::CreateDirectory("$fixture\x86_64-win")
+    [IO.File]::WriteAllText("$fixture\Resources\moduleinfo.json",
+        '{"Classes":[{"CID":"ABCDEF019182FAEB534C505350545343","Category":"Audio Module Class","Name":"' + $label + '",},],}')
+    [IO.File]::WriteAllText("$fixture\x86_64-win\$label.vst3",'')
     # Use a real script boundary to check the installer-facing exit code.
     [IO.File]::WriteAllText($testScript,$script)
     & $block Apply
@@ -60,6 +70,14 @@ try {
     Check ($LASTEXITCODE -eq 22 -and (ReadFlag) -eq 1) 'initially off then enabled prompts on upgrade'
     & $block Restore
     Check ((ReadFlag) -eq 1) 'uninstall leaves initially unowned user change alone'
+    # A profile from before the product was renamed is still ours.
+    $label = 'PitchNet (Stars Clique ver)'
+    SetFixture 1
+    $label = 'PitchNet (by Stars Clique)'
+    & $block Apply
+    Check ((ReadFlag) -eq 0) 'profile with the old product name accepted'
+    & $block Restore
+    Check ((ReadFlag) -eq 1) 'profile with the old product name restored'
     SetFixture 'wrong'
     $rejected = $false
     try { & $block Apply } catch { $rejected = $true }
@@ -122,6 +140,7 @@ try {
     }
 } finally {
     if ([IO.File]::Exists($testScript)) { [IO.File]::Delete($testScript) }
+    if ([IO.Directory]::Exists($fixture)) { [IO.Directory]::Delete($fixture,$true) }
     if ($testKey -match '^Software\\Stars Clique\\PitchNetTest-[a-f0-9]{32}$') { $db.DeleteSubKeyTree($testKey,$false) }
     $db.Close()
 }

@@ -1,78 +1,27 @@
 #include "Skin.h"
 
-#include <atomic>
 #include <algorithm>
 #include <cstdlib>
 
 namespace Skin
 {
-namespace
+juce::Colour colour(juce::uint32 neutralArgb)
 {
-juce::File settingsFile()
-{
-    return juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
-        .getChildFile("PitchNet")
-        .getChildFile("skin.txt");
-}
-
-std::atomic<int>& current()
-{
-    // Read once, the first time any colour is asked for.
-    static std::atomic<int> skin{[] {
-        const auto text = settingsFile().loadFileAsString().trim();
-        // "aurora" was this skin's first name; the retired Midnight skin
-        // falls back to Classic.
-        return text == "starsclique" || text == "aurora" ? static_cast<int>(Id::StarsClique)
-                                                         : static_cast<int>(Id::Classic);
-    }()};
-    return skin;
-}
-} // namespace
-
-Id active()
-{
-    return static_cast<Id>(current().load());
-}
-
-void setActive(Id skin)
-{
-    current().store(static_cast<int>(skin));
-    auto file = settingsFile();
-    file.getParentDirectory().createDirectory();
-    file.replaceWithText(skin == Id::StarsClique ? "starsclique" : "classic");
-}
-
-juce::String name(Id skin)
-{
-    return skin == Id::StarsClique ? "Stars Clique" : "Classic";
-}
-
-juce::Colour colour(juce::uint32 classicArgb)
-{
-    const juce::Colour classic(classicArgb);
-    const auto skin = active();
-    if (skin == Id::Classic)
-        return classic;
-
-    if (skin == Id::StarsClique)
-    {
-        // The orange accent becomes lavender; other colours stay.
-        const float hue = classic.getHue();
-        if (classic.getSaturation() > 0.7f && classic.getBrightness() > 0.6f &&
-            hue > 0.02f && hue < 0.12f)
-            return juce::Colour(0xFFC084FCu).withAlpha(classic.getFloatAlpha());
-        const int r = classic.getRed(), g = classic.getGreen(), b = classic.getBlue();
-        const int spread = std::max({std::abs(r - g), std::abs(g - b), std::abs(r - b)});
-        if (spread > 24)
-            return classic;
-        // Greys become violets: deep and rich when dark, almost white when light.
-        const float level = classic.getBrightness();
-        const float saturation = juce::jmap(level, 0.0f, 1.0f, 0.50f, 0.08f);
-        const float brightness = juce::jlimit(0.0f, 1.0f, level * 1.06f + 0.035f);
-        return juce::Colour::fromHSV(0.755f, saturation, brightness, classic.getFloatAlpha());
-    }
-
-    return classic;
+    const juce::Colour neutral(neutralArgb);
+    // The orange accent becomes lavender; other colours stay.
+    const float hue = neutral.getHue();
+    if (neutral.getSaturation() > 0.7f && neutral.getBrightness() > 0.6f &&
+        hue > 0.02f && hue < 0.12f)
+        return juce::Colour(0xFFC084FCu).withAlpha(neutral.getFloatAlpha());
+    const int r = neutral.getRed(), g = neutral.getGreen(), b = neutral.getBlue();
+    const int spread = std::max({std::abs(r - g), std::abs(g - b), std::abs(r - b)});
+    if (spread > 24)
+        return neutral;
+    // Greys become violets: deep and rich when dark, almost white when light.
+    const float level = neutral.getBrightness();
+    const float saturation = juce::jmap(level, 0.0f, 1.0f, 0.50f, 0.08f);
+    const float brightness = juce::jlimit(0.0f, 1.0f, level * 1.06f + 0.035f);
+    return juce::Colour::fromHSV(0.755f, saturation, brightness, neutral.getFloatAlpha());
 }
 
 namespace

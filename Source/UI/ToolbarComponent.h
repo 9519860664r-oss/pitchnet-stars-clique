@@ -122,14 +122,16 @@ public:
     std::function<void()> onCaptureReplacement;
     std::function<void(bool)> onToggleAudition;
     std::function<void()> onCorrectPitchCenter;
+    std::function<void()> onLeveling;
     std::function<void(int)> onScaleRootChanged;
     std::function<void(ScaleMode)> onScaleModeChanged;
     std::function<void()> onEditCustomScale;
     // The PitchNet logo opens a menu: change skin, credits.
-    std::function<void()> onSkinChanged;
     std::function<void()> onCreditsRequested;
     // Logo menu: export the shown tracks' notes as a MIDI file.
     std::function<void()> onExportMidi;
+    std::function<bool()> isLoudnessShown;
+    std::function<void(bool)> onShowLoudness;
     std::function<void()> onEditReferencePitch;
     // The key is shared by every track: no per-track override, and the label
     // follows changes made in other windows.
@@ -190,6 +192,7 @@ private:
     ToggleButton followButton;
     ScaleSelectionControl scaleSelectionButton;
     Button quantizeButton;
+    Button levelingButton;
     ToggleButton auditionButton;
     Button undoButton;
     Button redoButton;

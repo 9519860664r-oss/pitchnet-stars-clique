@@ -63,13 +63,14 @@ static void dragSurvivesSplit(bool multiple) {
   if (multiple) {
     drag = std::make_unique<MultiNotePitchDragAction>(
         project, std::vector<Note*>{&notes[0], &notes[1]}, std::vector<float>{61, 64}, 1.0f, frames,
+        std::vector<float>{notes[0].getLastNonMacroMidiNote(), notes[1].getLastNonMacroMidiNote()},
         [&](const std::vector<Note*>& resolved) {
           CHECK(resolved.size() == 2 && resolved[0] == &notes[0] && resolved[1] == &notes[1]);
           ++updates;
         });
   } else {
     drag = std::make_unique<NotePitchDragAction>(
-        project, &notes[0], 61.0f, 62.0f, frames,
+        project, &notes[0], 61.0f, 62.0f, frames, notes[0].getLastNonMacroMidiNote(),
         [&](Note* resolved) { CHECK(resolved == &notes[0]); ++updates; });
   }
   drag->redo();
@@ -100,6 +101,61 @@ static void dragSurvivesSplit(bool multiple) {
   notes[multiple ? 1 : 0].setSrcStartFrame(1);
   history.undo();
   CHECK(updates == 3 && notes[0].getMidiNote() == 62.5f && f0[7] == 233.0f);
+}
+
+// Undo gives back what Correct Pitch starts from, not just the pitch.
+static void undoKeepsTheSungPitch()
+{
+  Project project;
+  project.getAudioData().f0.assign(50, 220.0f);
+  project.addNote(Note(3, 20, 60.3f));
+  auto& note = project.getNotes().front();
+  note.setMidiNoteFromPitchCorrection(60.0f);
+  NotePitchDragAction drag(project, &note, 60.0f, 62.0f, {}, note.getLastNonMacroMidiNote());
+  drag.redo();
+  CHECK(note.getMidiNote() == 62.0f && note.getLastNonMacroMidiNote() == 62.0f);
+  drag.undo();
+  CHECK(note.getMidiNote() == 60.0f && note.getLastNonMacroMidiNote() == 60.3f);
+  MultiNoteSnapToSemitoneAction snap(project, {&note}, {60.0f}, {0.0f}, {64.0f});
+  snap.redo();
+  snap.undo();
+  CHECK(note.getMidiNote() == 60.0f && note.getLastNonMacroMidiNote() == 60.3f);
+}
+
+// Merging takes out the right-hand note, whatever else begins there.
+static void mergeRemovesTheRightNote()
+{
+  Project project;
+  project.getAudioData().f0.assign(60, 220.0f);
+  project.getAudioData().basePitch.assign(60, 57.0f);
+  project.getAudioData().deltaPitch.assign(60, 0.0f);
+  Note other(20, 28, 72.0f);
+  other.setSrcStartFrame(48);
+  other.setSrcEndFrame(56);
+  project.getNotes() = {other, Note(3, 20, 60.0f), Note(20, 40, 60.0f)};
+  auto& notes = project.getNotes();
+  NoteSplitter splitter;
+  splitter.setProject(&project);
+  CHECK(splitter.mergeNotes(&notes[1], &notes[2]));
+  CHECK(notes.size() == 2 && notes[0].getMidiNote() == 72.0f);
+  CHECK(notes[1].getStartFrame() == 3 && notes[1].getEndFrame() == 40);
+}
+
+static void mutedNoteRemembersItsLevel()
+{
+  Note note(0, 10, 60.0f);
+  note.setVolumeDb(-6.0f);
+  note.setVolumeDb(NoteGainCurve::kDeletedNoteDb);
+  note.setVolumeDb(NoteGainCurve::kDeletedNoteDb);
+  CHECK(note.getUnmutedVolumeDb() == -6.0f);
+  // Moved by a macro is not moved by hand.
+  CHECK(!note.isHandTimed());
+  note.setStartFrame(2);
+  CHECK(note.isHandTimed());
+  note.setMacroStartFrame(2);
+  CHECK(!note.isHandTimed());
+  note.setStartFrame(3);
+  CHECK(note.isHandTimed());
 }
 
 // Exercise the same up/down and Shift+arrow entry point as the piano roll.
@@ -179,6 +235,9 @@ int main() {
   }
   dragSurvivesSplit(false);
   dragSurvivesSplit(true);
+  undoKeepsTheSungPitch();
+  mergeRemovesTheRightNote();
+  mutedNoteRemembersItsLevel();
   Project a, b;
   for (auto* project : {&a, &b}) {
     project->getAudioData().sampleRate = SAMPLE_RATE;

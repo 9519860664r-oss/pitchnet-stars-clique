@@ -156,6 +156,10 @@ private:
                                 const std::vector<float> &f0,
                                 size_t firstFrame, size_t numFrames,
                                 const std::atomic<bool> *cancelFlag);
+  std::vector<float> inferRangeLocked(const std::vector<std::vector<float>> &mel,
+                                      const std::vector<float> &f0,
+                                      size_t firstFrame, size_t numFrames,
+                                      const std::atomic<bool> *cancelFlag);
   std::pair<juce::String, int> getExecutionConfig() const;
 
 #ifdef HAVE_ONNXRUNTIME

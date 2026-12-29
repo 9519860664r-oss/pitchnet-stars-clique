@@ -6,17 +6,22 @@
 
 #define MyAppName "PitchNet Stars Clique Edition"
 #define MyAppShortName "PitchNet"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.1.0"
 #define MyAppPublisher "Stars Clique"
 #define MyAppURL "https://github.com/9519860664r-oss/pitchnet-stars-clique"
-#define MyPluginName "PitchNet (Stars Clique ver)"
-#define MyAppExeName "PitchNet (Stars Clique ver).exe"
+#define MyPluginName "PitchNet (by Stars Clique)"
+#define MyKeyName "PitchNet Key (by Stars Clique)"
+; The name before 1.1. Same plug-in ID, so the two must never be installed
+; side by side.
+#define OldPluginName "PitchNet (Stars Clique ver)"
+#define MyAppExeName "PitchNet (by Stars Clique).exe"
 
 ; Both targets are required by the full installer. Refuse stale standalone
 ; binaries and use the exact VST3 model set for the shared Windows folder.
 #define AppRelease "build\PitchNet_artefacts\Release"
 #define VstBundle "build\PitchNetPlugin_artefacts\Release\VST3\" + MyPluginName + ".vst3"
 #define VstWin VstBundle + "\Contents\x86_64-win"
+#define KeyBundle "build\PitchNetKey_artefacts\Release\VST3\" + MyKeyName + ".vst3"
 #define BundleModels VstBundle + "\Contents\Resources\models"
 #define RepoFile(str Rel) AddBackslash(SourcePath) + "..\..\" + Rel
 #define HasModel(str Rel) FileExists(RepoFile(BundleModels + "\" + Rel))
@@ -28,6 +33,9 @@
 #endif
 #if GetSHA256OfFile(RepoFile(AppRelease + "\onnxruntime.dll")) != GetSHA256OfFile(RepoFile(VstWin + "\onnxruntime.dll"))
   #error The standalone and VST3 ONNX Runtime binaries must match.
+#endif
+#if GetVersionNumbersString(RepoFile(KeyBundle + "\Contents\x86_64-win\" + MyKeyName + ".vst3")) != MyAppVersion + ".0"
+  #error Rebuild the PitchNet Key VST3 for this version.
 #endif
 #if !FileExists(RepoFile(VstBundle + "\Contents\Resources\moduleinfo.json"))
   #error Missing VST3 module information.
@@ -85,6 +93,7 @@ InfoBeforeFile=NOTICE.md
 Compression=lzma2/max
 SolidCompression=yes
 CloseApplications=yes
+CloseApplicationsFilter=*.exe,*.dll,*.chm,*.vst3
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -93,6 +102,8 @@ Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 [CustomMessages]
 english.CloseFL=Close FL Studio before installing or removing PitchNet.
 russian.CloseFL=Перед установкой или удалением PitchNet закройте FL Studio.
+english.OldLeft=The old version, "{#OldPluginName}", could not be removed because a program is using it. Close your DAW and run this setup again, or the DAW may keep loading the old one.
+russian.OldLeft=Не удалось удалить старую версию «{#OldPluginName}»: она открыта в другой программе. Закройте DAW и запустите установку ещё раз, иначе DAW может загружать старую версию.
 english.RepairFL=The Smart Disable setting for PitchNet has changed since the last installation. This can happen after opening an older FL Studio project.%n%nTurn off Allow smart disable for new PitchNet instances again? Other plug-ins and saved projects will stay unchanged.
 russian.RepairFL=С прошлой установки настройка Smart Disable для PitchNet изменилась. Такое бывает после открытия старого проекта FL Studio.%n%nСнова выключить Allow smart disable для новых экземпляров PitchNet? Другие плагины и сохранённые проекты останутся без изменений.
 english.ProfileError=Could not update the PitchNet profile in FL Studio. Close FL Studio and retry, or check Wrapper > Processing > Allow smart disable.
@@ -100,17 +111,22 @@ russian.ProfileError=Не удалось обновить настройки Pit
 
 [Types]
 Name: "full"; Description: "Plug-in and standalone app"
-Name: "plugin"; Description: "VST3 plug-in only"
+Name: "plugin"; Description: "VST3 plug-ins only"
 Name: "custom"; Description: "Custom"; Flags: iscustom
 
 [Components]
 Name: "models"; Description: "Neural models (required)"; Types: full plugin custom; Flags: fixed
-Name: "vst3"; Description: "VST3 plug-in"; Types: full plugin custom
+Name: "vst3"; Description: "VST3 plug-ins: PitchNet and PitchNet Key"; Types: full plugin custom
 Name: "app"; Description: "Standalone app"; Types: full
 Name: "docs"; Description: "User manuals (PDF, English and Russian)"; Types: full plugin custom
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Components: app; Flags: unchecked
+
+[InstallDelete]
+; The same plug-in under its old name.
+Type: filesandordirs; Name: "{commoncf64}\VST3\Stars Clique\{#OldPluginName}.vst3"; Components: vst3
+Type: files; Name: "{app}\{#OldPluginName}.exe"
 
 [Files]
 Source: "packaging\windows\PitchNetFLProfile.ps1"; DestDir: "{app}"; Components: vst3; Flags: ignoreversion
@@ -118,6 +134,8 @@ Source: "build\PitchNetFLProject.exe"; DestDir: "{app}"; Components: vst3; Flags
 Source: "tools\Open-FLCopyForV10Save.ps1"; DestDir: "{app}\tools"; Components: vst3; Flags: ignoreversion
 ; VST3 plug-in bundle
 Source: "{#VstBundle}\*"; DestDir: "{commoncf64}\VST3\Stars Clique\{#MyPluginName}.vst3"; Components: vst3; Flags: ignoreversion recursesubdirs createallsubdirs
+; PitchNet Key: finds the key of the beat and sends it to PitchNet
+Source: "{#KeyBundle}\*"; DestDir: "{commoncf64}\VST3\Stars Clique\{#MyKeyName}.vst3"; Components: vst3; Flags: ignoreversion recursesubdirs createallsubdirs
 
 ; Standalone app
 Source: "{#AppRelease}\{#MyAppExeName}"; DestDir: "{app}"; Components: app; Flags: ignoreversion
@@ -218,6 +236,8 @@ procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if (CurStep = ssPostInstall) and WizardIsComponentSelected('vst3') then begin
     if not ConfigureFL('Apply') then FLProfileExitCode := 21;
+    if DirExists(ExpandConstant('{commoncf64}\VST3\Stars Clique\{#OldPluginName}.vst3')) then
+      SuppressibleMsgBox(CustomMessage('OldLeft'), mbError, MB_OK, IDOK);
   end;
 end;
 

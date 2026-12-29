@@ -5,7 +5,7 @@
 #include "../../Utils/UI/Theme.h"
 
 /**
- * A rounded card container component with consistent styling.
+ * Holds one component, as a panel or bare.
  * Used for piano roll, panels, and other content areas.
  */
 class RoundedCard : public juce::Component
@@ -15,23 +15,19 @@ public:
     ~RoundedCard() override = default;
 
     void paint(juce::Graphics& g) override;
-    void paintOverChildren(juce::Graphics& g) override;
     void resized() override;
 
     void setContentComponent(juce::Component* content);
     juce::Component* getContentComponent() const { return contentComponent; }
 
-    void setCornerRadius(float radius) { cornerRadius = radius; repaint(); }
-    void setBackgroundColour(juce::Colour colour) { backgroundColour = colour; repaint(); }
-    void setBorderColour(juce::Colour colour) { borderColour = colour; repaint(); }
     void setPadding(int p) { padding = p; resized(); }
+    /** A panel of its own; otherwise it only holds its content. */
+    void setZone() { zone = true; }
 
 private:
     juce::Component* contentComponent = nullptr;
-    float cornerRadius = 8.0f;
-    juce::Colour backgroundColour { APP_COLOR_SURFACE };
-    juce::Colour borderColour { APP_COLOR_BORDER };
     int padding = 0;
+    bool zone = false;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(RoundedCard)
 };

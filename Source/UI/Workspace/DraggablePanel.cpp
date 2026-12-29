@@ -23,43 +23,7 @@ DraggablePanel::DraggablePanel(const juce::String& id, const juce::String& panel
 
 void DraggablePanel::paint(juce::Graphics& g)
 {
-    const bool sc = Skin::starsClique();
-    auto bounds = sc ? getLocalBounds().toFloat().reduced(6.0f, 4.0f)
-                         : getLocalBounds().toFloat();
-    const float corner = sc ? 22.0f : 8.0f;
-
-    // Clip to rounded rectangle for entire panel
-    juce::Path clipPath;
-    clipPath.addRoundedRectangle(bounds, corner);
-    g.reduceClipRegion(clipPath);
-
-    // Side-panel background (Stars Clique: translucent glass over the backdrop)
-    g.setColour(sc ? Skin::glass(0.075f) : Skin::colour(0xFF232323u));
-    g.fillRect(bounds);
-
-    // Gutter behind the scrollbar, as the canvas paints behind its own: the
-    // look and feel renders the thumb and leaves the track to the host.
-    const auto& verticalBar = contentViewport.getVerticalScrollBar();
-    if (verticalBar.isVisible())
-    {
-        g.setColour(APP_COLOR_SCROLLBAR_TRACK);
-        g.fillRect(verticalBar.getBounds().translated(contentViewport.getX(),
-                                                      contentViewport.getY()));
-    }
-}
-
-void DraggablePanel::paintOverChildren(juce::Graphics& g)
-{
-    // Clean rounded border
-    if (Skin::starsClique())
-    {
-        g.setColour(Skin::glass(0.10f));
-        g.drawRoundedRectangle(getLocalBounds().toFloat().reduced(6.5f, 4.5f), 22.0f, 1.0f);
-        return;
-    }
-    auto bounds = getLocalBounds().toFloat();
-    g.setColour(APP_COLOR_BORDER.withAlpha(0.5f));
-    g.drawRoundedRectangle(bounds.reduced(0.5f), 8.0f, 0.75f);
+    Skin::paintZone(g, getLocalBounds().withTrimmedLeft(6).withTrimmedRight(6).withTrimmedTop(3).withTrimmedBottom(6));
 }
 
 void DraggablePanel::resized()

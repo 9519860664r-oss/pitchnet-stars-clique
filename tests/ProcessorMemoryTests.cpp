@@ -4,6 +4,8 @@
 #include "../Source/Plugin/PluginProcessor.h"
 #include "../Source/Plugin/InstanceRegistry.h"
 #include "../Source/Plugin/UnisonCoordinator.h"
+#include "../Source/Plugin/KeyReceiver.h"
+#include "../Source/Utils/ScaleUtils.h"
 #include "TestAssert.h"
 #include <chrono>
 #include <cstring>
@@ -236,9 +238,80 @@ void checkLinked(const Block &a, const Block &b) {
 }
 } // namespace
 
+// PitchNet Key's message reaches every PitchNet of this process.
+void checkKeyLink() {
+  const auto waitFor = [](auto &&done) {
+    for (int i = 0; i < 60 && !done(); ++i)
+      juce::MessageManager::getInstance()->runDispatchLoopUntil(50);
+    return done();
+  };
+  KeyLink::Channel key;
+  KeyLink::Message m;
+  const auto shared = sharedMacroParameters();
+  {
+    PitchNetAudioProcessor one, two;
+    CHECK(waitFor([&] { return key.status().tracks == 2; }));
+    shared->pitchReferenceHz = 442;
+    m.root = 8, m.mode = static_cast<int>(ScaleMode::Minor);
+    CHECK(key.send(m));
+    CHECK(waitFor([&] { return key.status().applied; }));
+    CHECK(shared->projectKeyRoot == 8 && shared->projectKeyMode == ScaleMode::Minor);
+    CHECK(shared->projectKeyInitialized);
+    CHECK(shared->pitchReferenceHz == 442); // sent without the tuning
+    m.referenceHz = 450, m.hasNoteCents = true, m.notesUsed = 0b110101011010, m.cents[4] = -12.0f;
+    CHECK(key.send(m));
+    CHECK(waitFor([&] { return key.status().applied; }));
+    CHECK(shared->pitchReferenceHz == 450);
+    CHECK(shared->projectKeyRoot == 8 && shared->projectKeyMode == ScaleMode::Custom);
+    for (size_t n = 0; n < 12; ++n) {
+      CHECK(shared->customScale.used[n] == ((m.notesUsed >> n & 1) != 0));
+      CHECK(shared->customScale.cents[n] == m.cents[n]);
+    }
+    // The DAW project keeps it even though no window was ever open.
+    Block saved;
+    one.getStateInformation(saved);
+    shared->pitchReferenceHz = 440, shared->projectKeyMode = ScaleMode::Major;
+    shared->projectKeyRoot = 0, shared->customScale = {};
+    PitchNetAudioProcessor restored;
+    restored.setStateInformation(saved.getData(), static_cast<int>(saved.getSize()));
+    CHECK(shared->projectKeyMode == ScaleMode::Major); // another track is loaded: its key stays
+    shared->projectKeyInitialized = false;
+    restored.setStateInformation(saved.getData(), static_cast<int>(saved.getSize()));
+    CHECK(shared->projectKeyRoot == 8 && shared->projectKeyMode == ScaleMode::Custom);
+    CHECK(shared->pitchReferenceHz == 450 && shared->customScale.cents[4] == -12.0f);
+    CHECK(shared->customScale.used[1] && !shared->customScale.used[0]);
+    // Several keys: a change at each time, in order, saved with the DAW project.
+    KeyLink::Message song;
+    song.root = 2, song.mode = 2;
+    song.changes = {{72.0, 3, 2}, {32.0, 5, 1}, {90.0, 1, 77}};
+    KeyReceiver::apply(song, *shared);
+    CHECK(shared->projectKeyRoot == 2 && shared->keyMarkers.size() == 2);
+    CHECK(shared->keyMarkers[0].seconds == 32.0 && shared->keyMarkers[0].root == 5 && shared->keyMarkers[0].mode == ScaleMode::Major);
+    CHECK(shared->keyMarkers[1].seconds == 72.0 && shared->keyMarkers[1].root == 3);
+    one.refreshPersistentMacroMetadata();
+    one.getStateInformation(saved);
+    *shared = MacroParameters();
+    restored.setStateInformation(saved.getData(), static_cast<int>(saved.getSize()));
+    CHECK(shared->keyMarkers.size() == 2 && shared->keyMarkers[1].root == 3 && shared->projectKeyRoot == 2);
+    song.changes.clear(); // one key: the old changes go
+    KeyReceiver::apply(song, *shared);
+    CHECK(shared->keyMarkers.empty());
+    KeyReceiver::apply(m, *shared);
+    m.mode = 77; // nonsense changes nothing
+    KeyReceiver::apply(m, *shared);
+    std::printf("key after reload: root %d mode %d A4 %d, E %.1f ct\n", shared->projectKeyRoot,
+                static_cast<int>(shared->projectKeyMode), static_cast<int>(shared->pitchReferenceHz),
+                static_cast<double>(shared->customScale.cents[4]));
+    CHECK(shared->projectKeyMode != static_cast<ScaleMode>(77));
+  }
+  CHECK(key.status().tracks == 0);
+  *shared = MacroParameters();
+}
+
 int main(int argc, char **argv) {
   juce::ScopedJuceInitialiser_GUI juce;
   verifyEnvelope();
+  checkKeyLink();
   Block a, b;
   if (argc == 3) {
     CHECK(juce::File(argv[1]).loadFileAsData(a));

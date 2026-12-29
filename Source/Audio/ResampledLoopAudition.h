@@ -39,7 +39,9 @@ private:
   std::vector<float> pendingSource;
   float pendingSemitoneShift = 0.0f;
   float pendingTargetMidiNote = 60.0f;
-  std::uint64_t requestId = 0;
+  // Grows when a note is let go: what was started before is not heard. Shared
+  // with results still on their way to the message thread.
+  std::shared_ptr<std::atomic<std::uint64_t>> released = std::make_shared<std::atomic<std::uint64_t>>(0);
   bool hasPendingRequest = false;
   bool shuttingDown = false;
   // Keep the thread last: it is started after full object initialization and

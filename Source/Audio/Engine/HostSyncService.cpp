@@ -114,9 +114,10 @@ void HostSyncService::updateFromPositionInfo(const juce::AudioPlayHead::Position
     currentState.position = newPosition;
     currentState.tempo = newTempo;
     currentState.loop = newLoop;
+    bool published = false;
     {
         const juce::SpinLock::ScopedTryLockType lock(snapshotLock);
-        if (lock.isLocked())
+        if ((published = lock.isLocked()))
             publishedState = currentState;
     }
 
@@ -138,7 +139,7 @@ void HostSyncService::updateFromPositionInfo(const juce::AudioPlayHead::Position
     if (newTransport != previousTransport)
     {
         previousTransport = newTransport;
-        notifyTransportChange();
+        state->transportPending.store(true, std::memory_order_release);
     }
 
     // Tempo change notification
@@ -152,13 +153,14 @@ void HostSyncService::updateFromPositionInfo(const juce::AudioPlayHead::Position
     if (tempoChanged)
     {
         previousTempo = newTempo;
-        notifyTempoChange(newTempo);
+        state->tempoPending.store(true, std::memory_order_release);
     }
 
-    if (newLoop != previousLoop)
+    // The loop is read back from the published state, so it has to be there.
+    if (published && newLoop != previousLoop)
     {
         previousLoop = newLoop;
-        notifyLoopChange(newLoop);
+        state->loopPending.store(true, std::memory_order_release);
     }
 
     const bool positionChanged =
@@ -182,7 +184,7 @@ void HostSyncService::updateFromPositionInfo(const juce::AudioPlayHead::Position
         if (shouldNotifyPlaying || shouldNotifyStoppedSeek)
         {
             lastPositionCallbackTime = now;
-            notifyPositionUpdate(newPosition.timeInSeconds);
+            state->positionPending.store(true, std::memory_order_release);
         }
     }
 
@@ -205,21 +207,25 @@ HostSyncService::TempoInfo HostSyncService::getTempoSnapshot() const
 void HostSyncService::setTransportCallback(TransportCallback callback)
 {
     std::atomic_store(&atomicState->transportCallback, std::make_shared<TransportCallback>(std::move(callback)));
+    listenersChanged();
 }
 
 void HostSyncService::setPositionCallback(PositionCallback callback)
 {
     std::atomic_store(&atomicState->positionCallback, std::make_shared<PositionCallback>(std::move(callback)));
+    listenersChanged();
 }
 
 void HostSyncService::setTempoCallback(TempoCallback callback)
 {
     std::atomic_store(&atomicState->tempoCallback, std::make_shared<TempoCallback>(std::move(callback)));
+    listenersChanged();
 }
 
 void HostSyncService::setLoopCallback(LoopCallback callback)
 {
     std::atomic_store(&atomicState->loopCallback, std::make_shared<LoopCallback>(std::move(callback)));
+    listenersChanged();
 }
 
 void HostSyncService::setFullSyncCallback(FullSyncCallback callback)
@@ -234,6 +240,7 @@ void HostSyncService::clearCallbacks()
     std::atomic_store(&atomicState->tempoCallback, std::shared_ptr<TempoCallback>());
     std::atomic_store(&atomicState->loopCallback, std::shared_ptr<LoopCallback>());
     std::atomic_store(&atomicState->fullSyncCallback, std::shared_ptr<FullSyncCallback>());
+    delivery.stopTimer();
 }
 
 void HostSyncService::notifySeekPosition(double seconds)
@@ -285,101 +292,49 @@ void HostSyncService::processPendingRequests(juce::AudioPlayHead* playHead)
 
 // ========== Internal Notification Methods ==========
 
-void HostSyncService::notifyTransportChange()
+void HostSyncService::listenersChanged()
 {
-    auto state_ptr = atomicState;
-
-    if (!state_ptr->transportPending.exchange(true, std::memory_order_acq_rel))
+    const auto wanted = [](const auto& slot) {
+        const auto callback = std::atomic_load(&slot);
+        return callback && *callback;
+    };
+    const auto& state = *atomicState;
+    if (wanted(state.transportCallback) || wanted(state.positionCallback) ||
+        wanted(state.tempoCallback) || wanted(state.loopCallback))
     {
-        auto cb = std::atomic_load(&atomicState->transportCallback);
-        if (cb && *cb)
-        {
-            juce::MessageManager::callAsync([cb, state_ptr]()
-            {
-                state_ptr->transportPending.store(false, std::memory_order_release);
-                const TransportState latest{
-                    state_ptr->isPlaying.load(std::memory_order_relaxed),
-                    state_ptr->isRecording.load(std::memory_order_relaxed),
-                    state_ptr->isLooping.load(std::memory_order_relaxed)};
-                if (std::atomic_load(&state_ptr->transportCallback) == cb)
-                    (*cb)(latest);
-            });
-        }
-        else
-        {
-            state_ptr->transportPending.store(false, std::memory_order_release);
-        }
+        if (!delivery.isTimerRunning())
+            delivery.startTimerHz(60);
     }
+    else
+        delivery.stopTimer();
 }
 
-void HostSyncService::notifyPositionUpdate(double seconds)
+void HostSyncService::deliverChanges()
 {
-    juce::ignoreUnused(seconds);
-    auto state_ptr = atomicState;
-
-    if (!state_ptr->positionPending.exchange(true, std::memory_order_acq_rel))
-    {
-        auto cb = std::atomic_load(&atomicState->positionCallback);
-        if (cb && *cb)
-        {
-            juce::MessageManager::callAsync([cb, state_ptr]()
-            {
-                state_ptr->positionPending.store(false, std::memory_order_release);
-                // Use latest position from atomic state
-                double latestSeconds = state_ptr->positionSeconds.load(std::memory_order_relaxed);
-                if (std::atomic_load(&state_ptr->positionCallback) == cb)
-                    (*cb)(latestSeconds);
-            });
-        }
-        else
-        {
-            state_ptr->positionPending.store(false, std::memory_order_release);
-        }
-    }
-}
-
-void HostSyncService::notifyTempoChange(const TempoInfo& tempo)
-{
-    juce::ignoreUnused(tempo);
-    auto state_ptr = atomicState;
-
-    if (!state_ptr->tempoPending.exchange(true, std::memory_order_acq_rel))
-    {
-        auto cb = std::atomic_load(&atomicState->tempoCallback);
-        if (cb && *cb)
-        {
-            juce::MessageManager::callAsync([cb, state_ptr]()
-            {
-                state_ptr->tempoPending.store(false, std::memory_order_release);
-                // Deliver the latest values, including changes coalesced while queued.
-                TempoInfo latest;
-                latest.bpm = state_ptr->bpm.load(std::memory_order_relaxed);
-                latest.timeSigNumerator = state_ptr->timeSigNumerator.load(std::memory_order_relaxed);
-                latest.timeSigDenominator = state_ptr->timeSigDenominator.load(std::memory_order_relaxed);
-                latest.hasBpm = state_ptr->hasBpm.load(std::memory_order_relaxed);
-                latest.hasTimeSignature = state_ptr->hasTimeSignature.load(std::memory_order_relaxed);
-                if (std::atomic_load(&state_ptr->tempoCallback) == cb)
-                    (*cb)(latest);
-            });
-        }
-        else
-        {
-            state_ptr->tempoPending.store(false, std::memory_order_release);
-        }
-    }
-}
-
-void HostSyncService::notifyLoopChange(const LoopInfo& loop)
-{
-    auto state_ptr = atomicState;
-    auto cb = std::atomic_load(&atomicState->loopCallback);
-    if (cb && *cb)
-    {
-        LoopInfo loopCopy = loop;
-        juce::MessageManager::callAsync([cb, loopCopy, state_ptr]()
-        {
-            if (std::atomic_load(&state_ptr->loopCallback) == cb)
-                (*cb)(loopCopy);
-        });
-    }
+    // A callback may close the window that owns this service's listeners, so
+    // each one is kept alive for its own call.
+    const auto state = atomicState;
+    const auto tell = [](std::atomic<bool>& pending, const auto& slot, const auto& value) {
+        if (!pending.exchange(false, std::memory_order_acq_rel))
+            return;
+        if (const auto callback = std::atomic_load(&slot); callback && *callback)
+            (*callback)(value());
+    };
+    tell(state->transportPending, state->transportCallback, [&state] {
+        return TransportState{state->isPlaying.load(std::memory_order_relaxed),
+                              state->isRecording.load(std::memory_order_relaxed),
+                              state->isLooping.load(std::memory_order_relaxed)};
+    });
+    tell(state->tempoPending, state->tempoCallback, [&state] {
+        TempoInfo latest;
+        latest.bpm = state->bpm.load(std::memory_order_relaxed);
+        latest.timeSigNumerator = state->timeSigNumerator.load(std::memory_order_relaxed);
+        latest.timeSigDenominator = state->timeSigDenominator.load(std::memory_order_relaxed);
+        latest.hasBpm = state->hasBpm.load(std::memory_order_relaxed);
+        latest.hasTimeSignature = state->hasTimeSignature.load(std::memory_order_relaxed);
+        return latest;
+    });
+    tell(state->loopPending, state->loopCallback, [this] { return getCurrentState().loop; });
+    tell(state->positionPending, state->positionCallback,
+         [&state] { return state->positionSeconds.load(std::memory_order_relaxed); });
 }

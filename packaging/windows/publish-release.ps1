@@ -1,4 +1,4 @@
-# Publishes PitchNet Stars Clique Edition 1.0.0 on GitHub.
+# Publishes PitchNet (by Stars Clique) on GitHub, at the version in CMakeLists.txt.
 #
 # Run from the repository root, after checking everything (see RELEASING.md):
 #   powershell -ExecutionPolicy Bypass -File packaging\windows\publish-release.ps1
@@ -6,17 +6,20 @@
 # What it does:
 #   1. checks that the installer and both manuals exist;
 #   2. makes the repository public (asks first);
-#   3. creates the v1.0.0 release with the installer and the PDFs (asks first).
+#   3. creates the release with the installer and the PDFs (asks first).
 
 $ErrorActionPreference = 'Stop'
 $repo    = '9519860664r-oss/pitchnet-stars-clique'
-$tag     = 'v1.0.0'
-$title   = 'PitchNet Stars Clique Edition 1.0.0'
-$notes   = 'docs\release-notes-1.0.0.md'
+if ((Get-Content CMakeLists.txt -Raw) -notmatch 'project\(PitchNet VERSION (\d+\.\d+\.\d+)') { throw 'No version in CMakeLists.txt' }
+$version = $Matches[1]
+$tag     = $version # not "v...": that starts the old CI build, which adds its own files
+$title   = "PitchNet (by Stars Clique) $version"
+$notes   = "docs\release-notes-$version.md"
 $assets  = @(
-    'Output\PitchNet-StarsClique-1.0.0-Setup.exe',
+    "Output\PitchNet-StarsClique-$version-Setup.exe",
     'docs\PitchNet-StarsClique-Manual-EN.pdf',
-    'docs\PitchNet-StarsClique-Manual-RU.pdf'
+    'docs\PitchNet-StarsClique-Manual-RU.pdf',
+    'Output\SHA256SUMS.txt'
 )
 
 foreach ($f in @($notes) + $assets) {
@@ -28,9 +31,9 @@ $assets | ForEach-Object { '  {0}  ({1:N1} MB)' -f $_, ((Get-Item $_).Length / 1
 $branch = git rev-parse --abbrev-ref HEAD
 $pending = git status --porcelain
 if ($pending) { Write-Warning "Uncommitted changes:`n$pending" }
-git fetch -q mine
-$ahead = git rev-list --count "mine/$branch..HEAD"
-if ([int]$ahead -gt 0) { throw "$ahead local commit(s) not pushed. Run: git push mine $branch" }
+git fetch -q origin
+$ahead = git rev-list --count "origin/$branch..HEAD"
+if ([int]$ahead -gt 0) { throw "$ahead local commit(s) not pushed. Run: git push origin $branch" }
 
 $visibility = gh repo view $repo --json visibility -q .visibility
 Write-Host "Repository is $visibility." -ForegroundColor Cyan
@@ -41,5 +44,5 @@ if ($visibility -ne 'PUBLIC') {
 }
 
 if ((Read-Host "Create release $tag with the installer and both manuals? (yes/no)") -ne 'yes') { return }
-gh release create $tag @assets --repo $repo --target $branch --title $title --notes-file $notes --latest
+gh release create $tag @assets --repo $repo --target $branch --title $title --notes-file $notes --prerelease
 Write-Host "Done: https://github.com/$repo/releases/tag/$tag" -ForegroundColor Green

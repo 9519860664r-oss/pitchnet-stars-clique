@@ -309,12 +309,13 @@
   "tooltip.engine_vocoder": "Neural vocoder (PC-NSF-HiFiGAN)\nRebuilds the voice from its spectrum. Handles large pitch moves best, and reshapes tone across the whole edited region.",
   "tooltip.engine_vocoder_unavailable": "Only available on Mac and on Windows with DirectML",
   "tooltip.live_audition": "Live Audition On/Off",
+  "tooltip.leveling_macro": "Even out loudness",
   "tooltip.quantize_macro": "Correct Pitch Macro",
   "tooltip.restore_original": "Restore Original",
   "tooltip.select_tool": "Main Tool (Shortcut: 1)",
   "tooltip.split_tool": "Note Separation Tool (Shortcut: 2)",
   "tooltip.timing_tool": "Timing Tool (Shortcut: 4)",
-  "tooltip.vertical_auto_zoom": "Vertical Auto-Zoom",
+  "tooltip.zoom_pad": "Drag: up / down for the height of the notes, left / right for time. Right button: move the view. Double-click: show everything, again: back",
   "tooltip.reference_track": "Set as reference track",
   "tooltip.track_edit": "Edit on/off (blue): this track's notes editable here, together with every other track that is on",
   "tooltip.track_switch": "Click to make this track editable here too, or to stop editing it (same as the blue button)",
@@ -327,5 +328,12 @@
   "update.download_now": "Download Now",
   "update.message": "A new version of PitchNet is available. Would you like to download it?",
   "update.skip_version": "Skip This Version",
-  "update.title": "Update Available"
+  "update.title": "Update Available",
+  "dialog.save_failed": "Save Failed",
+  "dialog.failed_write_project": "The project could not be written. The previous file was not changed.",
+  "dialog.unsaved_title": "Unsaved Changes",
+  "dialog.unsaved_text": "Save the changes to this project first?",
+  "dialog.save": "Save",
+  "dialog.dont_save": "Don't Save",
+  "dialog.audio_unreadable": "This audio file cannot be read. Use WAV, AIFF, FLAC, MP3 or OGG."
 }

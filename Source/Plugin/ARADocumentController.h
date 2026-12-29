@@ -129,50 +129,22 @@ public:
       juce::AudioBuffer<float> &buffer, juce::AudioProcessor::Realtime realtime,
       const juce::AudioPlayHead::PositionInfo &positionInfo) noexcept override;
 
+  /** Model thread, playback locked out: replaces readers whose audio file the
+      host has changed. */
+  void renewSourceReaders();
+
   // Public so the processor can reach the document controller when binding to
   // ARA without an open editor (e.g. loading a saved project with the UI
   // closed).
   PitchNetDocumentController *getDocController() const;
 
 private:
-  struct HostUiSyncState {
-    std::atomic<bool> latestPlaying{false};
-    std::atomic<double> latestLoopStartSeconds{0.0};
-    std::atomic<double> latestLoopEndSeconds{0.0};
-    std::atomic<bool> latestLoopEnabled{false};
-    std::atomic<bool> latestLoopHasRange{false};
-    std::atomic<bool> playStatePending{false};
-    std::atomic<bool> stoppedPending{false};
-    std::atomic<bool> loopPending{false};
-  };
-
-  struct HostLoopState {
-    double startSeconds = 0.0;
-    double endSeconds = 0.0;
-    bool enabled = false;
-    bool hasRange = false;
-
-    bool operator==(const HostLoopState &other) const {
-      constexpr double epsilon = 0.0001;
-      return std::abs(startSeconds - other.startSeconds) < epsilon &&
-             std::abs(endSeconds - other.endSeconds) < epsilon &&
-             enabled == other.enabled && hasRange == other.hasRange;
-    }
-
-    bool operator!=(const HostLoopState &other) const {
-      return !(*this == other);
-    }
-  };
-
   // Per-region playback: mix each region's processed audio (from its ARA
   // modification), falling back to its raw source. Returns true if any region
   // rendered. Output buffer must be pre-cleared. This is the ONLY source of
   // ARA transport playback — no realtime-engine fallback.
   bool renderProcessedRegions(juce::AudioBuffer<float> &buffer,
                               juce::int64 timeInSamples, int numSamples);
-  void syncHostLoopState(PitchNetDocumentController *docCtrl,
-                         const juce::AudioPlayHead::PositionInfo &posInfo,
-                         bool shouldSyncUi);
 
   // Region assignment happens on the model thread, so readers and resampler
   // slots are allocated there rather than lazily inside processBlock().
@@ -203,10 +175,9 @@ private:
   std::unordered_map<juce::ARAPlaybackRegion *, AraResamplingState>
       processedResamplingStates;
   std::unique_ptr<juce::AudioBuffer<float>> tempBuffer;
-  std::shared_ptr<HostUiSyncState> hostUiSyncState =
-      std::make_shared<HostUiSyncState>();
-  HostLoopState previousLoopState;
-  bool hasPreviousLoopState = false;
+  // Room for resampling, made ready before playback.
+  juce::AudioBuffer<float> sourceScratch, resampleScratch;
+  int blockSize = 0;
   double sampleRate = 44100.0;
   int numChannels = 2;
 };
@@ -398,7 +369,10 @@ public:
   // active region, switches the canvas to it). Used for selection-driven
   // per-region editing without disturbing the composite pipeline.
   bool isHostEditing() const { return hostEditing; }
-  void requestRegionCanvasAnalysis(juce::ARAPlaybackRegion *region);
+  // `requester` is the instance whose window wants the clip; without one it
+  // goes to the window that was opened last.
+  void requestRegionCanvasAnalysis(juce::ARAPlaybackRegion *region,
+                                   PitchNetAudioProcessor *requester = nullptr);
   void setCurrentPlaybackRegion(juce::ARAPlaybackRegion *region);
 
   void setMainComponent(IMainView *mc);
@@ -412,6 +386,7 @@ public:
   RealtimePitchProcessor *getRealtimeProcessor();
   void setOwningProcessor(PitchNetAudioProcessor *processor);
   void releaseOwningProcessor(PitchNetAudioProcessor *processor);
+  void unbindProcessor(PitchNetAudioProcessor *processor);
   // ARA hosts may bind several processor instances to one document controller.
   // Keep the processor that owns the visible editor separate from the
   // headless/playback owner so canvas work cannot be dispatched to a processor
@@ -481,10 +456,14 @@ private:
   bool restoreProjectStateToDocument(const void *data, size_t sizeInBytes);
   bool serializeDocumentProjectState(juce::MemoryBlock &destData) const;
   void restoreAraRegionProjectOrPend(const juce::String &regionKey,
-                                     const void *data, size_t sizeInBytes);
+                                     const void *data, size_t sizeInBytes,
+                                     std::uint64_t archiveRevision = 0);
   void flushPendingAraRegionProjects();
   void snapshotRegionState(juce::ARAPlaybackRegion &region);
   PitchNetAudioProcessor *getRegionCanvasProcessor() const;
+  // Every instance working on this document. Each may keep raw pointers to the
+  // host's objects, so each has to hear when one goes away.
+  std::vector<PitchNetAudioProcessor *> boundProcessors;
 
   bool hostEditing = false;
   std::vector<juce::ARAPlaybackRegion *> deferredRegionUpdates;
@@ -517,6 +496,7 @@ private:
   struct PendingAraRegionProject {
     juce::String regionKey;
     juce::MemoryBlock data;
+    std::uint64_t archiveRevision = 0;
   };
   std::vector<PendingAraRegionProject> pendingRestoredRegionProjects;
   std::shared_ptr<AnalysisState> analysisState =

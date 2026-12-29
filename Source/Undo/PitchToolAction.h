@@ -76,6 +76,32 @@ private:
     std::pair<int, int> alignedSpan{-1, -1};
 };
 
+/** The notes of an undo step. History keeps their slots and source ranges,
+    never addresses: a split, paste or new take moves every note. */
+class UndoNotes
+{
+public:
+    UndoNotes(const Project& project, const std::vector<Note*>& notes)
+    {
+        targets.reserve(notes.size());
+        for (const auto* note : notes)
+            targets.emplace_back(&project, note);
+    }
+
+    /** In the original order; null where the note no longer exists. */
+    std::vector<Note*> resolve(Project& project) const
+    {
+        std::vector<Note*> notes;
+        notes.reserve(targets.size());
+        for (const auto& target : targets)
+            notes.push_back(target.resolveSource(project));
+        return notes;
+    }
+
+private:
+    std::vector<PitchUndoTarget> targets;
+};
+
 // Align to Reference has a pitch undo step separate from its timing step.
 // Restore the local deviation around the current lead, even if it has moved
 // or the note vector was reallocated since the popup was accepted.
@@ -144,6 +170,7 @@ public:
     void redo() override { apply(after); }
     bool requiresAudioResynthesis() const override { return false; }
     juce::String getName() const override { return "Adjust Pitch Boundaries"; }
+    bool releaseView() override { changed = nullptr; return !ownsProjectContext(); }
 
 private:
     void apply(const EdgePitch& edge)
@@ -195,6 +222,7 @@ public:
     }
 
     juce::String getName() const override { return "Apply Pitch Tool"; }
+    bool releaseView() override { onRangeChanged = nullptr; return !ownsProjectContext(); }
 
 private:
     void applyParams(const std::vector<TransformParams> &params)

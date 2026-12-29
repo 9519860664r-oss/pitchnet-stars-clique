@@ -251,7 +251,7 @@ void dropsQueuedMessagesAfterRemoval()
         sync.updateFromPositionInfo(info, 48000.0);
         sync.notifySeekPosition(2.0);
     }
-    juce::MessageManager::getInstance()->runDispatchLoopUntil(20);
+    juce::MessageManager::getInstance()->runDispatchLoopUntil(200);
     CHECK(staleCalls == 0);
 
     HostSyncService sync;
@@ -261,7 +261,7 @@ void dropsQueuedMessagesAfterRemoval()
     double delivered = 0.0;
     sync.setPositionCallback([&](double seconds) { delivered = seconds; });
     sync.notifySeekPosition(4.0);
-    juce::MessageManager::getInstance()->runDispatchLoopUntil(20);
+    juce::MessageManager::getInstance()->runDispatchLoopUntil(200);
     CHECK(staleCalls == 0 && delivered == 4.0);
 }
 void coalescesRapidPlayAndStop()
@@ -278,7 +278,7 @@ void coalescesRapidPlayAndStop()
     playing.setIsPlaying(true);
     sync.updateFromPositionInfo(playing, 48000.0);
     sync.updateFromPositionInfo(juce::AudioPlayHead::PositionInfo{}, 48000.0);
-    juce::MessageManager::getInstance()->runDispatchLoopUntil(20);
+    juce::MessageManager::getInstance()->runDispatchLoopUntil(200);
     CHECK(notifications == 1 && !delivered.isPlaying);
 }
 void publishesCoherentSnapshots()
@@ -329,7 +329,7 @@ int main()
         delivered = tempo;
     });
     const auto drain = [] {
-        juce::MessageManager::getInstance()->runDispatchLoopUntil(20);
+        juce::MessageManager::getInstance()->runDispatchLoopUntil(200);
     };
 
     // Even initial default-valued metadata must notify the editor.

@@ -132,6 +132,8 @@ public:
   PitchUndoManager* getTrackUndoManager(const juce::String& key);
   std::function<PitchUndoManager*(const juce::String&)> onAraUndoManagerRequested;
   void bindAraUndoManager(PitchUndoManager* fallback);
+  // The window is closing: its steps stay, what they hold of the window goes.
+  void releaseTrackHistoryView();
   void requestPluginProjectRender(const Project &project,
                                   PitchNetAudioModification* target = nullptr);
   bool updateProjectStateFromEditor(const Project &project);
@@ -270,19 +272,26 @@ public:
   // regionKey.
   bool serializeAraRegionProject(const juce::String &regionKey,
                                  juce::MemoryBlock &out) const;
+  // Stores this instance's edits in the clip they belong to.
+  void persistAraRegionProject(PitchNetAudioModification &modification);
+  // False when another instance has edited the clip since this one read it.
+  bool araProjectIsCurrent(const PitchNetAudioModification &modification) const;
+  // The open canvas shows a clip another window has edited: load it again.
+  void reloadStaleAraCanvas();
   bool hasAraRegionProject(const juce::String &regionKey) const;
   bool araRegionProjectNeedsSourceHydration(
       const juce::String &regionKey) const;
   bool hydrateAraRegionProject(const juce::String &regionKey,
                                const juce::AudioBuffer<float> &sourceBuffer,
-                               double sourceSampleRate);
+                               double sourceSampleRate,
+                               const PitchNetAudioModification *modification);
   bool araRegionProjectAppearsToCover(const juce::String &regionKey,
                                       double regionStart,
                                       double regionEnd) const;
   bool restoredAraProjectAppearsToCover(double regionStart,
                                         double regionEnd) const;
   void restoreAraRegionProject(const juce::String &regionKey, const void *data,
-                               size_t sizeInBytes);
+                               size_t sizeInBytes, std::uint64_t archiveRevision = 0);
   // Finish a pending active-region switch when analysis data was found in an
   // archive/cache instead of being produced by a new analysis job.
   bool showAraRegionProjectIfActive(const juce::String &regionKey);
@@ -348,6 +357,9 @@ private:
   bool prepareHeadlessBackendAsync();
   static std::shared_ptr<juce::ThreadPool> acquireHeadlessWorkers();
   bool isPluginRenderBusy() const;
+  // Runs `next` once no render is in flight, so a finished take is merged with
+  // the last edits rather than over them. Message thread.
+  void afterPluginRender(std::function<void()> next);
   std::atomic<bool> preparingHeadlessBackend{false};
   std::shared_ptr<juce::ThreadPool> headlessCopyPool;
   PluginRenderState pluginRender;
@@ -376,6 +388,10 @@ private:
   void processProjectPlayback(juce::AudioBuffer<float> &buffer,
                               const juce::AudioPlayHead::PositionInfo &position);
 
+  // Audio thread: where the last block left these, so that changes glide.
+  // Negative = nothing played yet.
+  float lastOutputGain = -1.0f, lastWetAmount = -1.0f;
+  void applyOutputGain(juce::AudioBuffer<float> &buffer);
   /** Apply bypass, dry/wet mix, and output gain to the processed buffer. */
   void applyOutputProcessing(juce::AudioBuffer<float> &processedBuffer,
                              const juce::AudioBuffer<float> &dryBuffer,
@@ -398,6 +414,7 @@ private:
 
   /** Detect parameter changes on audio thread and dispatch to message thread. */
   void publishPersistentProjectSnapshot(const Project &project, std::uint64_t stagedRevision = 0);
+  void restoreKeyWithoutProject(const juce::String &json);
   void publishArchiveSnapshot(std::shared_ptr<const Project> project);
   void attachMacroParameters(Project &project);
   void adoptMacroParameters(Project &project);
@@ -493,6 +510,9 @@ private:
 
   struct AraRegionState {
     std::uint64_t revision = 0;
+    // The modification's archive this entry was read from or written to; 0
+    // before either. Another instance editing the same clip moves it on.
+    std::uint64_t archiveRevision = 0;
     std::unique_ptr<Project> project;
     std::unique_ptr<PitchUndoManager> undoManager;
 
@@ -511,6 +531,7 @@ private:
   // Bumped whenever the canvas Project changes, so Track-mode previews of the
   // active modification's other regions can tell when to rebuild.
   std::uint64_t araCanvasEditSerial = 0;
+  std::uint64_t staleCanvasRevision = 0;
   // The selected window onto activeRegionKey's modification. Siblings share
   // the key, so this is what distinguishes them for selection and placement.
   juce::String activeRegionSelector;
@@ -588,6 +609,7 @@ private:
   std::shared_ptr<juce::AudioBuffer<float>> previousPluginAuditionBuffer;
   juce::int64 pluginAuditionCursor = 0;
   juce::int64 previousPluginAuditionCursor = 0;
+  bool auditionSounding = false; // the last block played it
   int pluginAuditionTransitionRemaining = 0;
   int pluginAuditionTransitionTotal = 0;
 

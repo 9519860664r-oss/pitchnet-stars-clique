@@ -71,6 +71,8 @@ inline juce::Path build(const juce::String& id, bool& filled, float& strokeWidth
         addRoundRect(p, 4.0f, 4.0f, 16.0f, 16.0f, 3.0f);
         p.addPath(parse("M12 7v10M9 9.5L12 7l3 2.5M9 14.5L12 17l3-2.5"));
     }
+    else if (id == "leveling")
+        p = parse("M3 4h18M3 20h18M7 8.5v7M12 8.5v7M17 8.5v7");
     else if (id == "audition-off") {
         p = parse("M4 9h4l5-4v14l-5-4H4z");
         p.addPath(parse("M17 9l4 6M21 9l-4 6"));

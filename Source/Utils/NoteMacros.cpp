@@ -10,8 +10,12 @@ std::vector<Span> quantizeStarts(const std::vector<Span>& notes, double gridFram
                                  double originFrame, double intensity,
                                  const std::vector<int>& references,
                                  int maxReachFrames,
-                                 const std::vector<bool>& movable)
+                                 const std::vector<bool>& movable,
+                                 const std::vector<int>& leads)
 {
+    // What a note keeps at least when its neighbour lands on the same line.
+    constexpr int shortest = 8;
+    const auto leadOf = [&leads](size_t i) { return i < leads.size() ? leads[i] : 0; };
     std::vector<Span> result = notes;
     const double amount = std::clamp(intensity, 0.0, 1.0);
     for (size_t i = 0; i < notes.size(); ++i)
@@ -40,15 +44,24 @@ std::vector<Span> quantizeStarts(const std::vector<Span>& notes, double gridFram
         }
 
         int start = static_cast<int>(std::lround(note.start + (target - note.start) * amount));
+        const int lead = leadOf(i);
         start = std::min(start, note.end - 1);
         if (i > 0)
-            start = std::max(start, result[i - 1].start + 1);
-        start = std::max(0, start);
+        {
+            // Two notes on one grid line: the second stays behind the first
+            // by as much as it was, rather than cutting it to nothing.
+            const auto& previous = notes[i - 1];
+            const int room = std::min({shortest, previous.end - previous.start, note.start - lead - previous.start});
+            if (start - lead < result[i - 1].start + room)
+                start = std::max(result[i - 1].start + (note.start - previous.start), result[i - 1].start + room + lead);
+            start = std::max(std::min(start, note.end - 1), result[i - 1].start + 1 + lead);
+        }
+        start = std::max(lead, start);
         result[i].start = start;
 
-        // A connected previous note follows with its end.
-        if (i > 0 && notes[i - 1].end == note.start)
-            result[i - 1].end = start;
+        // A connected previous note follows with its end; any other only gives way.
+        if (i > 0 && (notes[i - 1].end == note.start - lead || result[i - 1].end > start - lead))
+            result[i - 1].end = start - lead;
     }
     return result;
 }
@@ -128,39 +141,44 @@ std::vector<AlignedNote> alignToReference(const std::vector<Span>& notes,
     return result;
 }
 
-std::vector<float> levelingGains(const std::vector<float>& levelsDb,
-                                 const std::vector<int>& lengthsFrames,
-                                 double raiseQuiet, double lowerLoud,
-                                 int minFramesForQuiet)
+namespace
+{
+bool canBeLevelled(const std::vector<float>& levels, float loudest, size_t i)
+{
+    return levels[i] >= loudest - 50.0f; // otherwise there is nothing in it
+}
+} // namespace
+
+std::pair<float, float> levelRange(const std::vector<float>& levelsDb,
+                                   const std::vector<int>& lengthsFrames,
+                                   int minFramesForQuiet)
+{
+    if (levelsDb.empty())
+        return {0.0f, 0.0f};
+    const float loudest = *std::max_element(levelsDb.begin(), levelsDb.end());
+    float quietest = loudest;
+    for (size_t i = 0; i < levelsDb.size(); ++i)
+        if (canBeLevelled(levelsDb, loudest, i) &&
+            (i >= lengthsFrames.size() || lengthsFrames[i] >= minFramesForQuiet))
+            quietest = std::min(quietest, levelsDb[i]);
+    return {quietest, loudest};
+}
+
+std::vector<float> rangeGains(const std::vector<float>& levelsDb,
+                              const std::vector<int>& lengthsFrames,
+                              float floorDb, float ceilingDb, int minFramesForQuiet)
 {
     std::vector<float> gains(levelsDb.size(), 0.0f);
-    if (levelsDb.size() < 2)
+    if (levelsDb.empty())
         return gains;
-    // Mean level weighted by length, in dB.
-    double sum = 0.0, weight = 0.0;
+    const float loudest = *std::max_element(levelsDb.begin(), levelsDb.end());
     for (size_t i = 0; i < levelsDb.size(); ++i)
     {
-        const double w = i < lengthsFrames.size() ? std::max(1, lengthsFrames[i]) : 1;
-        sum += levelsDb[i] * w;
-        weight += w;
-    }
-    const double mean = sum / std::max(1.0, weight);
-    const double up = std::clamp(raiseQuiet, 0.0, 1.0);
-    const double down = std::clamp(lowerLoud, 0.0, 1.0);
-    for (size_t i = 0; i < levelsDb.size(); ++i)
-    {
-        const double level = levelsDb[i];
-        const int length = i < lengthsFrames.size() ? lengthsFrames[i] : minFramesForQuiet;
-        if (level < mean)
-        {
-            if (length < minFramesForQuiet)
-                continue; // short and quiet: probably noise
-            gains[i] = static_cast<float>((mean - level) * up);
-        }
-        else
-        {
-            gains[i] = static_cast<float>((mean - level) * down);
-        }
+        if (levelsDb[i] > ceilingDb)
+            gains[i] = ceilingDb - levelsDb[i];
+        else if (levelsDb[i] < floorDb && canBeLevelled(levelsDb, loudest, i) &&
+                 (i >= lengthsFrames.size() || lengthsFrames[i] >= minFramesForQuiet))
+            gains[i] = floorDb - levelsDb[i];
     }
     return gains;
 }

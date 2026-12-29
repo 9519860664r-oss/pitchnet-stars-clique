@@ -3,6 +3,7 @@
 
 #include "../JuceHeader.h"
 #include "EdgePitch.h"
+#include "../Utils/NoteGainCurve.h"
 #include <memory>
 #include <vector>
 
@@ -365,7 +366,19 @@ public:
     float getFormantShift() const { return formantShift; }
     void setFormantShift(float st) { formantShift = juce::jlimit(-12.0f, 12.0f, st); }
     float getVolumeDb() const { return volumeDb; }
-    void setVolumeDb(float db) { volumeDb = db; }
+    void setVolumeDb(float db)
+    {
+        if (db <= NoteGainCurve::kDeletedNoteDb + 0.5f && volumeDb > NoteGainCurve::kDeletedNoteDb + 0.5f)
+            unmutedVolumeDb = volumeDb;
+        volumeDb = db;
+    }
+    // The level a muted note comes back at.
+    float getUnmutedVolumeDb() const { return unmutedVolumeDb; }
+    void setUnmutedVolumeDb(float db) { unmutedVolumeDb = db; }
+    // True when the note was moved in time by hand rather than by a macro.
+    bool isHandTimed() const { return startFrame != getSrcStartFrame() && startFrame != macroStartFrame; }
+    int getMacroStartFrame() const { return macroStartFrame; }
+    void setMacroStartFrame(int frame) { macroStartFrame = frame; }
 
     // RMS of pristine source audio; gain edits are applied separately.
     float getSourceAmplitude() const { return sourceAmplitude; }
@@ -537,6 +550,8 @@ private:
     float formantShift = 0.0f; // Semitones, independent of F0
     float sourceAmplitude = 0.0f;
     float volumeDb = 0.0f; // Per-note gain in dB (0 = unity)
+    float unmutedVolumeDb = 0.0f;
+    int macroStartFrame = -1;
 
     std::vector<float> deltaPitch;  // Per-frame deviation from midiNote in semitones
     std::vector<float> originalDeltaPitch;  // Pristine curve from analysis (never modified)

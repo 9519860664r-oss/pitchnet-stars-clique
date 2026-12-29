@@ -8,18 +8,7 @@ PanelContainer::PanelContainer()
 
 void PanelContainer::paint(juce::Graphics& g)
 {
-    if (Skin::starsClique())
-        Skin::paintBackdrop(g, *this);
-    else
-        g.fillAll(Skin::colour(0xFF232323u));
-}
-
-void PanelContainer::paintOverChildren(juce::Graphics& g)
-{
-    if (Skin::starsClique())
-        return; // the panels carry their own rounded edges
-    g.setColour(Skin::colour(0xFF3C3C3Cu));
-    g.drawRect(getLocalBounds(), 1);
+    Skin::paintBackdrop(g, *this);
 }
 
 void PanelContainer::resized()

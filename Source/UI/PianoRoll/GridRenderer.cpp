@@ -51,20 +51,17 @@ void GridRenderer::draw(juce::Graphics &g, const Params &params)
   const int endMidi = juce::jlimit(MIN_MIDI_NOTE, MAX_MIDI_NOTE,
                                    visibleTopMidi + 1);
 
-  // Stars Clique: thin light hairlines instead of dark lines.
-  const juce::Colour gridLineColour = Skin::starsClique() ? juce::Colour(0x09FFFFFFu) : APP_COLOR_GRID;
-  const juce::Colour gridBarColour = Skin::starsClique() ? juce::Colour(0x1AFFFFFFu) : APP_COLOR_GRID_BAR;
+  // Thin light hairlines.
+  const juce::Colour gridLineColour = juce::Colour(0x09FFFFFFu);
+  const juce::Colour gridBarColour = juce::Colour(0x1AFFFFFFu);
   const bool showScaleOverlay =
       params.scaleMode != ScaleMode::None && params.scaleMode != ScaleMode::Chromatic &&
       params.scaleRootNote >= 0;
-  // Stars Clique: rows barely shaded, over the translucent canvas.
-  const bool sc = Skin::starsClique();
+  // Rows barely shaded, over the translucent canvas.
   // Light rows for notes of the key (or white keys), dark rows for the rest:
   // clearly apart, like a scale highlight in a DAW piano roll.
-  const auto whiteKeyRowColour = sc ? juce::Colours::white.withAlpha(0.055f)
-                                        : Skin::colour(0xFF232322u);
-  const auto blackKeyRowColour = sc ? juce::Colours::black.withAlpha(0.26f)
-                                        : Skin::colour(0xFF121212u);
+  const auto whiteKeyRowColour = juce::Colours::white.withAlpha(0.055f);
+  const auto blackKeyRowColour = juce::Colours::black.withAlpha(0.26f);
 
   if (params.pitchLines)
   {
@@ -126,7 +123,7 @@ void GridRenderer::draw(juce::Graphics &g, const Params &params)
 
     if (params.scaleMode == ScaleMode::Custom)
     {
-      g.setColour(sc ? juce::Colour(0x59D8B4FEu) : Skin::colour(0x59FF9D4Du));
+      g.setColour(juce::Colour(0x59D8B4FEu));
       for (int midi = startMidi; midi <= endMidi; ++midi)
       {
         const float cents = ScaleUtils::customCents(midi);

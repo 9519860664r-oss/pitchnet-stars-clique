@@ -32,6 +32,13 @@ void MainComponent::openProjectFile(const juce::File &file) {
   // self-contained state so projects reopen exactly as saved, even if the
   // original audio file has moved or changed.
   if (loadedProject->getAudioData().waveform.getNumSamples() > 0) {
+    // Popups, drags and history all point into the outgoing project.
+    endTransientEdits();
+    if (undoManager)
+      undoManager->clear();
+    savedStep = 0;
+    if (!isPluginMode())
+      stop();
     if (editorController)
       editorController->setProject(std::make_unique<Project>(*loadedProject));
 
@@ -95,6 +102,8 @@ void MainComponent::openProjectFile(const juce::File &file) {
             return;
           }
 
+          if (!canReadAudio(audioFile))
+            return;
           isLoadingAudio = true;
           loadingProgress = 0.0;
           {
@@ -169,8 +178,10 @@ void MainComponent::openProjectFile(const juce::File &file) {
                                                         /*applyUvMask=*/false);
                 }
 
+                safeThis->endTransientEdits();
                 if (safeThis->undoManager)
                   safeThis->undoManager->clear();
+                safeThis->savedStep = 0;
 
                 if (safeThis->editorController)
                   safeThis->editorController->setProject(std::move(projectToUse));
@@ -258,6 +269,15 @@ void MainComponent::openProjectFile(const juce::File &file) {
                 safeThis->isLoadingAudio = false;
                 if (safeThis->isPluginMode())
                   safeThis->notifyProjectDataChanged();
+              },
+              [safeThis] {
+                if (safeThis == nullptr)
+                  return;
+                safeThis->isLoadingAudio = false;
+                safeThis->toolbar.hideProgress();
+                StyledMessageBox::show(safeThis.getComponent(), TR("dialog.open_failed"),
+                                       TR("dialog.audio_unreadable"),
+                                       StyledMessageBox::WarningIcon);
               });
         };
 
@@ -293,7 +313,7 @@ void MainComponent::openProjectFile(const juce::File &file) {
                 return;
               fileChooser = std::make_unique<juce::FileChooser>(
                   TR("dialog.select_audio"), juce::File{},
-                  "*.wav;*.mp3;*.flac;*.aiff;*.ogg;*.m4a");
+                  "*.wav;*.mp3;*.flac;*.aiff;*.ogg");
               auto chooserFlags = juce::FileBrowserComponent::openMode |
                                   juce::FileBrowserComponent::canSelectFiles;
               juce::Component::SafePointer<MainComponent> safeThis(this);
@@ -314,8 +334,20 @@ void MainComponent::openProjectFile(const juce::File &file) {
   continueOpenWithAudio(audioFile);
 }
 
+bool MainComponent::canReadAudio(const juce::File &file) {
+  juce::AudioFormatManager formats;
+  formats.registerBasicFormats();
+  if (const std::unique_ptr<juce::AudioFormatReader> reader(formats.createReaderFor(file));
+      reader != nullptr && reader->lengthInSamples > 0)
+    return true;
+  StyledMessageBox::show(this, TR("dialog.open_failed"),
+                         TR("dialog.audio_unreadable") + "\n" + file.getFullPathName(),
+                         StyledMessageBox::WarningIcon);
+  return false;
+}
+
 void MainComponent::loadAudioFile(const juce::File &file) {
-  if (isLoadingAudio.load())
+  if (isLoadingAudio.load() || !canReadAudio(file))
     return;
   addRecentFile(file);
 
@@ -351,6 +383,7 @@ void MainComponent::loadAudioFile(const juce::File &file) {
         // Clear undo history before replacing project to avoid dangling pointers
         if (safeThis->undoManager)
           safeThis->undoManager->clear();
+        safeThis->savedStep = 0;
 
         auto *project = safeThis->getProject();
         if (!project)
@@ -403,6 +436,7 @@ void MainComponent::loadAudioFile(const juce::File &file) {
 }
 
 void MainComponent::clearProjectForNewLoad() {
+  endTransientEdits();
   isPlaying = false;
   pendingCursorTime.store(0.0);
   hasPendingCursorUpdate.store(false);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "UndoableAction.h"
+#include "PitchToolAction.h"
 #include "../Models/Project.h"
 #include "../Utils/Constants.h"
 #include "../Utils/NoteGainCurve.h"
@@ -13,17 +14,25 @@ public:
     AmplitudeAction(Project& project, std::vector<Note*> notes,
                     std::vector<float> before, std::vector<float> after,
                     std::function<void()> changed, juce::String name = "Change Amplitude")
-        : project(project), notes(std::move(notes)), before(std::move(before)),
+        : project(project), targets(project, notes), before(std::move(before)),
           after(std::move(after)), changed(std::move(changed)), name(std::move(name)) {}
 
     void undo() override { apply(after, before); }
     void redo() override { apply(before, after); }
     bool requiresAudioResynthesis() const override { return false; }
     juce::String getName() const override { return name; }
+    bool releaseView() override { changed = nullptr; return !ownsProjectContext(); }
+
+    // For an edit on another track: its project can be gone by the time the
+    // step is undone, and the step belongs to no single track.
+    void setAvailability(std::function<bool()> check) { available = std::move(check); }
+    bool ownsProjectContext() const override { return available != nullptr; }
 
 private:
     void apply(const std::vector<float>& from, const std::vector<float>& to)
     {
+        if (available && !available()) return;
+        const auto notes = targets.resolve(project);
         auto& audio = project.getAudioData();
         const int total = audio.waveform.getNumSamples();
         const int hop = HOP_SIZE;
@@ -67,8 +76,9 @@ private:
     }
 
     Project& project;
-    std::vector<Note*> notes;
+    UndoNotes targets;
     std::vector<float> before, after;
     std::function<void()> changed;
+    std::function<bool()> available;
     juce::String name;
 };

@@ -373,31 +373,12 @@ public:
 
     void paintButton(juce::Graphics& g, bool highlighted, bool down) override
     {
-        if (Skin::starsClique())
-        {
-            const auto pill = getLocalBounds().toFloat().reduced(0.5f);
-            g.setColour(juce::Colours::white.withAlpha(down ? 0.20f : highlighted ? 0.16f : 0.12f));
-            g.fillRoundedRectangle(pill, pill.getHeight() * 0.5f);
-            g.setColour(juce::Colours::white.withAlpha(0.22f));
-            g.drawRoundedRectangle(pill, pill.getHeight() * 0.5f, 1.0f);
-            g.setColour(juce::Colours::white.withMultipliedAlpha(isEnabled() ? 1.0f : 0.5f));
-            g.setFont(AppFont::getFont(13.5f).boldened());
-            g.drawFittedText(getButtonText(), getLocalBounds().reduced(8, 0),
-                             juce::Justification::centred, 1);
-            return;
-        }
-        auto colour = Skin::colour(0xFF30302Eu);
-        if (down)
-            colour = colour.brighter(0.10f);
-        else if (highlighted)
-            colour = colour.brighter(0.05f);
-
-        g.setColour(colour);
-        g.fillRoundedRectangle(getLocalBounds().toFloat(), 5.0f);
-        g.setColour(Skin::colour(0xFFE6E6E6u)
-                        .withMultipliedAlpha(isEnabled() ? 1.0f : 0.5f));
-        g.setFont(AppFont::getFont(13.0f));
-        g.drawFittedText(getButtonText(), getLocalBounds().reduced(3, 0),
+        const auto pill = getLocalBounds().toFloat().reduced(0.5f);
+        g.setColour(juce::Colours::white.withAlpha(down ? 0.17f : highlighted ? 0.13f : 0.09f));
+        g.fillRoundedRectangle(pill, pill.getHeight() * 0.5f);
+        g.setColour(juce::Colours::white.withMultipliedAlpha(isEnabled() ? 1.0f : 0.5f));
+        g.setFont(getHeight() >= 36 ? AppFont::getFont(16.0f) : AppFont::getFont(13.5f).boldened());
+        g.drawFittedText(getButtonText(), getLocalBounds().reduced(8, 0),
                          juce::Justification::centred, 1);
     }
 };

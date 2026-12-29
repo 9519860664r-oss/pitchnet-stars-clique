@@ -5,6 +5,7 @@
 #include "../Utils/Constants.h"
 #include "../Utils/NoteGainCurve.h"
 #include "../Utils/NoteNameParse.h"
+#include "../Utils/ScaleUtils.h"
 #include "../Utils/UI/Theme.h"
 
 #include <cmath>
@@ -39,9 +40,9 @@ NoteInspector::NoteInspector(PianoRollComponent& owner) : pianoRoll(owner)
 {
     using P = PianoRollComponent::NoteProperty;
     setupField(pitch, "Pitch", "", [this](const juce::String& text) {
-        pianoRoll.setSelectedNotesProperty(P::Pitch, [text](const Note& n) {
-            const float current = n.getMidiNote() + n.getPitchOffset();
-            return NoteNameParse::parse(text, current).value_or(current);
+        pianoRoll.setSelectedNotesProperty(P::Pitch, [text, offset = referenceOffset()](const Note& n) {
+            const float current = n.getMidiNote() + n.getPitchOffset() - offset;
+            return NoteNameParse::parse(text, current).value_or(current) + offset;
         });
     });
     const auto percent = [this](P property) {
@@ -87,20 +88,15 @@ NoteInspector::NoteInspector(PianoRollComponent& owner) : pianoRoll(owner)
         bool allMuted = !notes.empty();
         for (const auto* n : notes)
             allMuted = allMuted && isMuted(*n);
-        pianoRoll.setSelectedNotesProperty(P::Amplitude, [allMuted](const Note&) {
-            return allMuted ? 0.0f : NoteGainCurve::kDeletedNoteDb;
+        pianoRoll.setSelectedNotesProperty(P::Amplitude, [allMuted](const Note& n) {
+            return allMuted ? n.getUnmutedVolumeDb() : NoteGainCurve::kDeletedNoteDb;
         });
         lastSignature = "<none>";
         refresh();
     };
     addAndMakeVisible(noteOff);
 
-    empty.setText("Select notes to see and type their pitch, modulation, drift, formant and level",
-                  juce::dontSendNotification);
-    empty.setColour(juce::Label::textColourId, APP_COLOR_TEXT_MUTED);
-    empty.setJustificationType(juce::Justification::centredLeft);
-    addAndMakeVisible(empty);
-    lookAndFeelChanged(); // colours for the active skin
+    lookAndFeelChanged();
 }
 
 void NoteInspector::setupField(Field& field, const juce::String& caption,
@@ -144,14 +140,21 @@ void NoteInspector::showValue(Field& field, std::optional<float> value, int deci
 {
     if (field.editor.hasKeyboardFocus(true))
         return; // never overwrite what the user is typing
-    field.editor.setText(value ? juce::String(*value, decimals) + field.suffix
+    field.editor.setText(value ? (decimals > 0 ? juce::String(*value, decimals) : juce::String(juce::roundToInt(*value))) + field.suffix
                                : juce::String(juce::CharPointer_UTF8("\xe2\x80\x93")),
                          false);
 }
 
+float NoteInspector::referenceOffset() const
+{
+    // Names follow the project's A4, as the grid does.
+    const auto* project = pianoRoll.getProject();
+    return project ? ScaleUtils::getReferenceOffsetSemitones(project->getPitchReferenceHz()) : 0.0f;
+}
+
 juce::String NoteInspector::selectionSignature() const
 {
-    juce::String signature;
+    juce::String signature(referenceOffset());
     for (const auto* n : liveSelection(pianoRoll))
         signature << juce::String::toHexString(static_cast<juce::int64>(
                          reinterpret_cast<std::uintptr_t>(n)))
@@ -171,19 +174,12 @@ void NoteInspector::refresh()
 
     const auto notes = liveSelection(pianoRoll);
     const bool any = !notes.empty();
-    // Stars Clique keeps the fields in place and shows "-" with nothing
-    // selected; Classic shows a hint instead.
-    const bool alwaysShown = Skin::starsClique();
-    for (auto* c : std::initializer_list<juce::Component*>{
-             &pitch.caption, &pitch.editor, &modulation.caption, &modulation.editor,
-             &drift.caption, &drift.editor, &formant.caption, &formant.editor,
-             &amplitude.caption, &amplitude.editor, &slopeLeft.caption, &slopeLeft.editor,
-             &slopeRight.caption, &slopeRight.editor, &hz, &noteOff})
-        c->setVisible(any || alwaysShown);
-    empty.setVisible(!any && !alwaysShown);
+    // The fields stay in place and show "-" with nothing selected.
     for (auto* field : fields())
         field->editor.setEnabled(any);
     noteOff.setEnabled(any);
+    noteOff.setVisible(any);
+    repaint();
     if (!any)
     {
         const juce::String dash(juce::CharPointer_UTF8("\xe2\x80\x93"));
@@ -197,7 +193,7 @@ void NoteInspector::refresh()
 
     const auto midi = common(notes, [](const Note& n) { return n.getMidiNote() + n.getPitchOffset(); }, 0.005f);
     if (!pitch.editor.hasKeyboardFocus(true))
-        pitch.editor.setText(midi ? NoteNameParse::nameFor(*midi)
+        pitch.editor.setText(midi ? NoteNameParse::nameFor(*midi - referenceOffset())
                                   : juce::String(juce::CharPointer_UTF8("\xe2\x80\x93")),
                              false);
     hz.setText(midi ? juce::String(440.0 * std::pow(2.0, (*midi - 69.0) / 12.0), 1) + " Hz"
@@ -228,24 +224,22 @@ void NoteInspector::refresh()
 
 void NoteInspector::lookAndFeelChanged()
 {
-    const bool sc = Skin::starsClique();
     for (auto* field : fields())
     {
         field->caption.setColour(juce::Label::textColourId,
-                                 sc ? juce::Colour(0xFFB9A6DCu) : APP_COLOR_TEXT_MUTED);
+                                 juce::Colour(0xFFB9A6DCu));
         field->editor.setColour(juce::TextEditor::backgroundColourId,
-                                juce::Colours::black.withAlpha(sc ? 0.16f : 0.25f));
+                                juce::Colours::black.withAlpha(0.0f));
         field->editor.setColour(juce::TextEditor::outlineColourId,
-                                juce::Colours::white.withAlpha(sc ? 0.07f : 0.08f));
+                                juce::Colours::white.withAlpha(0.0f));
         field->editor.applyColourToAllText(APP_COLOR_TEXT_PRIMARY);
-        field->caption.setFont(AppFont::getFont(sc ? 12.5f : 14.0f));
-        field->editor.setFont(sc ? AppFont::getFont(12.5f).boldened() : AppFont::getFont(14.0f));
-        field->editor.setIndents(sc ? 8 : 4, sc ? 6 : 3);
+        field->caption.setFont(AppFont::getFont(12.5f));
+        field->editor.setFont(AppFont::getFont(12.5f).boldened());
+        field->editor.setIndents(8, 3);
     }
-    hz.setFont(AppFont::getFont(sc ? 12.5f : 14.0f));
-    noteOff.setButtonText(sc ? juce::String() : juce::String("Note Off"));
-    hz.setColour(juce::Label::textColourId, sc ? juce::Colour(0xFFA895C8u) : APP_COLOR_TEXT_MUTED);
-    empty.setColour(juce::Label::textColourId, sc ? juce::Colour(0xFFB9A6DCu) : APP_COLOR_TEXT_MUTED);
+    hz.setFont(AppFont::getFont(12.5f));
+    noteOff.setButtonText(juce::String());
+    hz.setColour(juce::Label::textColourId, juce::Colour(0xFFA895C8u));
     lastSignature = "<none>";
     refresh();
     resized();
@@ -267,87 +261,47 @@ void NoteInspector::mouseDoubleClick(const juce::MouseEvent& e)
 
 void NoteInspector::paint(juce::Graphics& g)
 {
-    if (Skin::starsClique())
-    {
-        // A glass capsule.
-        const auto pill = getLocalBounds().toFloat().reduced(0.5f);
-        g.setColour(Skin::glass(0.075f));
-        g.fillRoundedRectangle(pill, pill.getHeight() * 0.5f);
-        g.setColour(Skin::glass(0.10f));
-        g.drawRoundedRectangle(pill, pill.getHeight() * 0.5f, 1.0f);
-        return;
-    }
-    g.setColour(juce::Colours::black.withAlpha(0.18f));
-    g.fillRoundedRectangle(getLocalBounds().toFloat(), 4.0f);
+    Skin::paintZone(g, getLocalBounds());
+    // Dark wells to type into, fainter while no note is selected.
+    g.setColour(juce::Colour(0xFF0D0719u).withAlpha(noteOff.isEnabled() ? 0.55f : 0.28f));
+    for (auto* field : fields())
+        g.fillRoundedRectangle(field->editor.getBounds().toFloat(), 9.0f);
 }
 
 void NoteInspector::resized()
 {
-    if (Skin::starsClique())
-    {
-        // Design: 18 px in, 14 px between groups, 28 px fields, 36 px Note Off.
-        auto area = getLocalBounds().withTrimmedLeft(18).withTrimmedRight(6);
-        noteOff.setBounds(area.removeFromRight(36).withSizeKeepingCentre(36, 36));
-        const auto font = AppFont::getFont(12.5f);
-        const auto captionW = [&font](Field& f) {
-            return juce::GlyphArrangement::getStringWidthInt(font, f.caption.getText()) + 4;
-        };
-        // Narrow editor: smaller gaps, and the Hz readout goes first.
-        int natural = 70 + 84 + 58 * 3 + 62 + 5 * (5 + 14) + 10;
-        for (auto* f : {&pitch, &modulation, &drift, &formant, &amplitude})
-            natural += captionW(*f);
-        const bool tight = natural > area.getWidth();
-        const int gap = tight ? 8 : 14;
-        const auto place = [&](Field& field, int editorWidth) {
-            field.caption.setBounds(area.removeFromLeft(captionW(field)));
-            area.removeFromLeft(5);
-            field.editor.setBounds(area.removeFromLeft(editorWidth).withSizeKeepingCentre(editorWidth, 28));
-            area.removeFromLeft(gap);
-        };
-        place(pitch, 84);
-        hz.setBounds(tight ? juce::Rectangle<int>() : area.removeFromLeft(64));
-        if (!tight)
-            area.removeFromLeft(6);
-        place(modulation, 58);
-        place(drift, 58);
-        place(formant, 58);
-        place(amplitude, 62);
-        const int slopesWidth = captionW(slopeLeft) + captionW(slopeRight) + 2 * (5 + 58) + gap;
-        if (area.getWidth() >= slopesWidth)
-        {
-            place(slopeLeft, 58);
-            place(slopeRight, 58);
-        }
-        else
-            for (auto* f : {&slopeLeft, &slopeRight})
-            {
-                f->caption.setBounds({});
-                f->editor.setBounds({});
-            }
-        empty.setBounds({});
-        return;
-    }
-    auto area = getLocalBounds().reduced(Skin::starsClique() ? 16 : 6, 2);
-    empty.setBounds(area);
-    const auto place = [&area](Field& field, int captionWidth, int editorWidth) {
-        field.caption.setBounds(area.removeFromLeft(captionWidth));
-        area.removeFromLeft(4);
-        field.editor.setBounds(area.removeFromLeft(editorWidth));
-        area.removeFromLeft(10);
+    // Design: 18 px in, 14 px between groups, 28 px fields, 36 px Note Off.
+    auto area = getLocalBounds().withTrimmedLeft(18).withTrimmedRight(6);
+    noteOff.setBounds(area.removeFromRight(36).withSizeKeepingCentre(36, 36));
+    const auto font = AppFont::getFont(12.5f);
+    const auto captionW = [&font](Field& f) {
+        return juce::GlyphArrangement::getStringWidthInt(font, f.caption.getText()) + 4;
     };
-    place(pitch, 34, 92);
-    hz.setBounds(area.removeFromLeft(72));
-    area.removeFromLeft(6);
-    place(modulation, 70, 56);
-    place(drift, 36, 56);
-    place(formant, 56, 60);
-    place(amplitude, 66, 64);
-    noteOff.setBounds(area.removeFromLeft(70));
-    area.removeFromLeft(10);
-    if (area.getWidth() >= 2 * (52 + 4 + 56) + 10)
+    // Narrow editor: smaller gaps, and the Hz readout goes first.
+    int natural = 70 + 84 + 58 * 3 + 62 + 5 * (5 + 14) + 10;
+    for (auto* f : {&pitch, &modulation, &drift, &formant, &amplitude})
+        natural += captionW(*f);
+    const bool tight = natural > area.getWidth();
+    const int gap = tight ? 8 : 14;
+    const auto place = [&](Field& field, int editorWidth) {
+        field.caption.setBounds(area.removeFromLeft(captionW(field)));
+        area.removeFromLeft(5);
+        field.editor.setBounds(area.removeFromLeft(editorWidth).withSizeKeepingCentre(editorWidth, 28));
+        area.removeFromLeft(gap);
+    };
+    place(pitch, 84);
+    hz.setBounds(tight ? juce::Rectangle<int>() : area.removeFromLeft(64));
+    if (!tight)
+        area.removeFromLeft(6);
+    place(modulation, 58);
+    place(drift, 58);
+    place(formant, 58);
+    place(amplitude, 62);
+    const int slopesWidth = captionW(slopeLeft) + captionW(slopeRight) + 2 * (5 + 58) + gap;
+    if (area.getWidth() >= slopesWidth)
     {
-        place(slopeLeft, 52, 56);
-        place(slopeRight, 52, 56);
+        place(slopeLeft, 58);
+        place(slopeRight, 58);
     }
     else
         for (auto* f : {&slopeLeft, &slopeRight})

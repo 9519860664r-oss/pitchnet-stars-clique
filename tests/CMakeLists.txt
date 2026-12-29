@@ -201,3 +201,39 @@ if(WIN32)
             "$<TARGET_FILE_DIR:PitchTransparencyProbe>/onnxruntime.dll"
         VERBATIM)
 endif()
+
+# PitchNet Key's detector over local files, without a host.
+add_executable(KeyProbe EXCLUDE_FROM_ALL ../tools/KeyProbe.cpp ../Source/KeyPlugin/KeyDetector.cpp
+    ../Source/KeyPlugin/KeyNet.cpp ../Source/KeyPlugin/KeyNetWeights.cpp)
+target_link_libraries(KeyProbe PRIVATE
+    juce::juce_audio_formats
+    juce::juce_dsp
+    juce::juce_recommended_config_flags)
+target_compile_definitions(KeyProbe PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_USE_MP3AUDIOFORMAT=1)
+target_compile_features(KeyProbe PRIVATE cxx_std_17)
+
+# The line between PitchNet Key and PitchNet, and the key detector.
+add_executable(KeyLinkTests KeyLinkTests.cpp
+    ../Source/KeyLink/KeyLink.cpp
+    ../Source/KeyPlugin/KeyDetector.cpp
+    ../Source/KeyPlugin/KeyNet.cpp
+    ../Source/KeyPlugin/KeyNetWeights.cpp)
+target_link_libraries(KeyLinkTests PRIVATE pitchnet_core)
+target_compile_features(KeyLinkTests PRIVATE cxx_std_17)
+add_test(NAME KeyLinkTests COMMAND KeyLinkTests)
+
+# PitchNet Key as a host sees it, without its window.
+if(TARGET PitchNetKey)
+    add_executable(KeyPluginTests KeyPluginTests.cpp)
+    target_link_libraries(KeyPluginTests PRIVATE PitchNetKey
+        juce::juce_audio_processors juce::juce_audio_formats juce::juce_dsp juce::juce_gui_extra)
+    target_compile_features(KeyPluginTests PRIVATE cxx_std_17)
+    add_test(NAME KeyPluginTests COMMAND KeyPluginTests)
+endif()
+
+# These share one named memory with every PitchNet that is running.
+foreach(test_name IN ITEMS KeyLinkTests KeyPluginTests ProcessorMemoryTests)
+    if(TEST ${test_name})
+        set_tests_properties(${test_name} PROPERTIES RESOURCE_LOCK PitchNetKeyMemory)
+    endif()
+endforeach()

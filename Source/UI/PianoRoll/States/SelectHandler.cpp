@@ -423,7 +423,7 @@ bool SelectHandler::mouseDrag(const juce::MouseEvent &e, float worldX,
     float deltaSemitones = deltaY / owner_.pixelsPerSemitone;
     if (owner_.snapToSemitoneDrag != e.mods.isAltDown())
       deltaSemitones = owner_.pitchEditor->getSnappedDragOffset(
-          deltaSemitones, originalMidiNote);
+          deltaSemitones, originalMidiNote, draggedNote->getStartFrame());
 
     draggedNote->setPitchOffset(deltaSemitones);
     draggedNote->markDirty();
@@ -698,8 +698,10 @@ bool SelectHandler::mouseUp(const juce::MouseEvent &e, float worldX,
 
       // Update note's midiNote with final offset
       const float finalMidiNote = originalMidiNote + newOffset;
+      const float manualBefore = draggedNote->getLastNonMacroMidiNote();
       draggedNote->setMidiNote(finalMidiNote);
       draggedNote->setPitchOffset(0.0f);
+      draggedNote->markDirty(); // a render may have cleared it meanwhile
       draggedNote->markSynthDirty();
 
       // Rebuild base pitch curve and F0
@@ -729,7 +731,7 @@ bool SelectHandler::mouseUp(const juce::MouseEvent &e, float worldX,
         auto *projectPtr = project;
         auto action = std::make_unique<NotePitchDragAction>(
             *project, draggedNote, originalMidiNote,
-            finalMidiNote, std::move(f0Edits),
+            finalMidiNote, std::move(f0Edits), manualBefore,
             [projectPtr](Note *n)
             {
               PitchCurveProcessor::rebuildBaseFromNotes(*projectPtr);
@@ -861,7 +863,7 @@ void SelectHandler::mouseDoubleClick(const juce::MouseEvent &e,
           {
             auto action =
                 std::make_unique<MultiNoteSnapToSemitoneAction>(
-                    notesToSnap, oldMidis, oldOffsets, newMidis,
+                    *project, notesToSnap, oldMidis, oldOffsets, newMidis,
                     [project](const std::vector<Note *> &notes)
                     {
                       rebuildProjectForNotes(project, notes);
@@ -893,10 +895,11 @@ void SelectHandler::mouseDoubleClick(const juce::MouseEvent &e,
       if (owner_.undoManager)
       {
         auto action =
-            std::make_unique<NoteSnapToSemitoneAction>(
-                note, oldMidi, oldOffset, snappedMidi,
-                [project](Note *changedNote)
-                { rebuildProjectForNotes(project, {changedNote}); });
+            std::make_unique<MultiNoteSnapToSemitoneAction>(
+                *project, std::vector<Note *>{note}, std::vector<float>{oldMidi},
+                std::vector<float>{oldOffset}, std::vector<float>{snappedMidi},
+                [project](const std::vector<Note *> &notes)
+                { rebuildProjectForNotes(project, notes); });
         owner_.undoManager->addAction(std::move(action));
       }
 
@@ -913,7 +916,7 @@ bool SelectHandler::isActive() const
   return isDragging || isDeltaScaleDragging || isDeltaOffsetDragging ||
          (owner_.pitchToolController &&
           owner_.pitchToolController->isDragging()) ||
-         owner_.boxSelector->isSelecting() ||
+         owner_.boxSelector->isSelecting() || snakeSelecting || !timeMoveBefore.empty() ||
          owner_.pitchEditor->isDraggingMultiNotes();
 }
 
@@ -931,6 +934,22 @@ void SelectHandler::cancel()
     dragBasePitchSnapshot.clear();
     dragF0Snapshot.clear();
   }
+  owner_.pitchEditor->cancelMultiNoteDrag();
+  if (owner_.pitchToolController)
+    owner_.pitchToolController->cancel();
+  owner_.boxSelector->endSelection();
+  boxInitialSelection.clear();
+  snakeSelecting = false;
+  for (const auto &state : timeMoveBefore)
+    if (state.note)
+    {
+      state.note->setStartFrame(state.startFrame);
+      state.note->setEndFrame(state.endFrame);
+    }
+  timeMoveNotes.clear();
+  timeMoveBefore.clear();
+  timeMoveFrames = 0;
+  dragAxis = DragAxis::None;
   if (owner_.onNoteDragAuditionFinished)
     owner_.onNoteDragAuditionFinished();
   if (isDeltaScaleDragging)

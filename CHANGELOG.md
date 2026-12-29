@@ -1,5 +1,34 @@
 # Changelog
 
+## 1.1.0
+
+- **PitchNet Key**, a new plug-in in the same installer. Put it on the beat: it finds the key, the A4 tuning and the notes that are off pitch, and sends them to every PitchNet in the project. Any key can also be chosen by hand.
+- **Several keys** in PitchNet Key: it finds where the key of a song changes and puts every key at its time in PitchNet.
+- The key is found by a small neural network trained on beats and whole songs. It runs on the processor, inside the plug-in.
+- **Leveling** has its own toolbar button and a new window: every note at its loudness between two lines. The upper one lowers loud notes, the lower one raises quiet notes, and where they meet all notes are equally loud. It shows how much the notes change and the loudness of the whole recording (LUFS, RMS, peak).
+- The loudness of the track can stay on screen, in the corner of the editor: LUFS (click it for RMS) and peak. Off by default: click the PitchNet logo, **Show LUFS and Peak on screen**.
+- **Zoom square** in the bottom right corner, after the one in FL Studio, instead of two sliders and a button. Drag up or down for the height of the notes, left or right for time, across for both. The right button moves the view, a double-click shows everything and the next one goes back.
+- New look, after PitchNet Key: panels differ by tone, without outlines. It is the only one now, and the choice of skins is gone.
+- Fixed: Leveling was heard only after the next edit. Its preview now also moves the notes while you drag.
+- The plug-in is now called **PitchNet (by Stars Clique)**. Its internal plug-in ID is unchanged. Setup removes the copy with the old name.
+- A key set before anything is recorded is now saved with the project.
+- New icon.
+
+### Fixed
+- **Projects.** The standalone app asks about unsaved changes before it closes or opens another project. A failed save no longer damages the previous file, and exports are written whole or not at all. In a DAW, `Ctrl+S` and `Ctrl+O` belong to the DAW again.
+- **Undo.** Steps made before a split, merge, paste or reopened window work on the right notes. Undoing a drag gives Correct Pitch back the sung pitch. Add Random Deviations is one step. Merging no longer takes out another note that starts at the same place.
+- **Sound.** Output Gain and Dry/Wet move without clicks. Peaks above 0 dBFS reach the mixer unclipped in REAPER. The end of a take no longer cuts the track to silence. Releasing one note and dragging the next no longer plays the first.
+- **Long recordings.** RMVPE pitch no longer runs late, a little more with every chunk.
+- **REAPER.** Audio changed in the project is read again without reopening it. A clip keeps the key chosen for it. A track that cannot be analysed no longer holds up the others.
+- **Quantize Time** follows the bars of the song, keeps notes joined when the second starts with a sibilant, does not squash two notes that land on one line, and can move its own notes again.
+- **The key of a take** depends less on chance when a note lies between two semitones, and is right more often. For the key of the beat, use PitchNet Key.
+- **Snapping** follows key changes, also when notes of several tracks are dragged together.
+- **Note Inspector** names notes by the project's A4. Note Off, clicked again, brings notes back at their level.
+- **Settings.** Two open windows no longer undo each other's settings. Brightness and the size of the standalone window are kept. Opening Settings no longer picks another graphics device.
+- **Toolbar.** A long key name no longer covers the tools. The window cannot be made too narrow for them.
+- Spanish, Japanese, Korean and Chinese translations are complete.
+- If the old plug-in is in use during setup, setup says so.
+
 ## Credits and links (2026-12-28)
 
 - Stars Clique appears first in Credits. Open the [Telegram channel](https://t.me/GothAngelsss) from Settings, Credits or the standalone About window.

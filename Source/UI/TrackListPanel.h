@@ -47,7 +47,6 @@ public:
     int getPreferredHeight() const override;
     void paint(juce::Graphics& g) override;
     void resized() override;
-    void lookAndFeelChanged() override;
     void mouseMove(const juce::MouseEvent& e) override;
     void mouseExit(const juce::MouseEvent& e) override;
     void mouseUp(const juce::MouseEvent& e) override;
@@ -119,7 +118,12 @@ private:
     bool useDawTrackColour = true;
     StyledToggleButton useDawColourToggle;
     StyledToggleButton spreadToggle;
-    juce::Slider editingMix;
+    /** A blue point on a dark line; its light spreads along the line. */
+    struct GlowSlider : juce::Slider
+    {
+        void paint(juce::Graphics& g) override;
+    };
+    GlowSlider editingMix;
     bool editingMixAvailable = false;
     juce::Rectangle<int> spreadRowBounds() const;
     juce::Rectangle<int> mixRowBounds() const;

@@ -5,7 +5,9 @@
 #include "../Utils/Localization.h"
 #include "Buttons.h"
 #include "PianoRollComponent.h"
+#include "LoudnessReadout.h"
 #include "NoteInspector.h"
+#include "ZoomPad.h"
 #include "PianoRoll/OverviewPanel.h"
 #include "Workspace/RoundedCard.h"
 #include <functional>
@@ -17,12 +19,13 @@ public:
 
   void paint(juce::Graphics &g) override;
   void resized() override;
-  // A skin change re-lays out (Stars Clique adds room around the editor).
-  void lookAndFeelChanged() override { resized(); repaint(); }
   void timerCallback() override;
 
   void setProject(Project *project);
-  void dismissPitchCenterPopup();
+  void setLoudnessShown(bool shown) { loudness.setShown(shown); }
+  // Cancels Correct Pitch and the macro popups of this view. Their previews
+  // live in the notes, so this comes before anything replaces or edits those.
+  void dismissEditPopups();
   void showPitchCenterPopup();
   // Canvas-menu macros: 0 Quantize Time, 1 Align to Reference, 2 Leveling.
   void showMacro(int which);
@@ -32,7 +35,8 @@ public:
   void showRandomDeviationsPopup();
   void commitTiming(Project &project, const std::vector<struct NoteTimingState> &before,
                     const std::vector<struct NoteTimingState> &after,
-                    const juce::String &name);
+                    const juce::String &name,
+                    std::unique_ptr<UndoableAction> pitch = nullptr);
   std::function<std::vector<TrackPitchMacroTarget>()> getTrackPitchMacroTargets;
   void refreshOverview();
   void repaintOverviewViewport();
@@ -45,54 +49,25 @@ public:
   bool isTrackViewMode() const { return pianoRoll.isTrackViewMode(); }
   void setShowSegmentsDebug(bool show);
   PianoRollComponent &getPianoRoll() { return pianoRoll; }
-  std::function<void()> onAutoZoomRequested;
 
 private:
-  class FloatingZoomSliderLookAndFeel final : public juce::LookAndFeel_V4
-  {
-  public:
-    void drawLinearSlider(juce::Graphics &g,
-                          int x,
-                          int y,
-                          int width,
-                          int height,
-                          float sliderPos,
-                          float minSliderPos,
-                          float maxSliderPos,
-                          const juce::Slider::SliderStyle style,
-                          juce::Slider &slider) override;
-  };
-
-  class FloatingControlBackground final : public juce::Component
-  {
-  public:
-    void paint(juce::Graphics &g) override;
-  };
-
   void updateOverviewVisibility();
   void updateOverviewAnimation();
   PianoRollComponent &pianoRoll;
   OverviewPanel overviewPanel;
   NoteInspector noteInspector{pianoRoll};
+  LoudnessReadout loudness{[this] { return pianoRoll.getProject(); }};
 
   RoundedCard pianoCard;
   RoundedCard overviewCard;
 
-  Button autoZoomButton;
   ToggleButton overviewToggleButton;
   bool trackViewModeAvailable = false;
   bool overviewVisible = false;
   bool pitchCenterSnapToScale = false;
   bool pitchCenterIncludeManual = false;
 
-  FloatingZoomSliderLookAndFeel floatingZoomSliderLookAndFeel;
-  FloatingControlBackground zoomXBackground;
-  FloatingControlBackground zoomYBackground;
-  juce::Slider zoomXSlider;
-  juce::Slider zoomYSlider;
-  juce::Rectangle<float> zoomXBg;
-  juce::Rectangle<float> zoomYBg;
-  juce::Rectangle<float> toggleBg;
+  ZoomPad zoomPad;
   double lastOverviewCursorTime = -1.0;
   float overviewAnimationProgress = 0.0f;
   float overviewAnimationStartProgress = 0.0f;
@@ -105,14 +80,8 @@ private:
   static constexpr int thumbnailOuterBottomPadding = 6;
   static constexpr int cardGap = 6;
   static constexpr int thumbnailButtonSize = 21;
-  static constexpr int autoZoomButtonSize = 23;
   static constexpr int floatingControlInset = 15;
-  static constexpr int floatingSliderThickness = 16;
-  static constexpr int zoomSliderWidth = floatingSliderThickness;
-  static constexpr int zoomSliderHeight = 88;
-  static constexpr int zoomSliderLength = 110;
   static constexpr int overlayControlGap = 12;
-  static constexpr int overlayVerticalGap = overlayControlGap - 4;
 
   void refreshLocalisedText();
 

@@ -35,7 +35,8 @@ public:
 
   // Async file operations
   void loadAudioFileAsync(const juce::File &file, ProgressCallback onProgress,
-                          LoadCompleteCallback onComplete);
+                          LoadCompleteCallback onComplete,
+                          std::function<void()> onFailed = nullptr);
 
   void exportAudioFileAsync(const juce::File &file,
                             const juce::AudioBuffer<float> &buffer,
@@ -55,6 +56,7 @@ private:
     juce::File file;
     ProgressCallback onProgress;
     LoadCompleteCallback onComplete;
+    std::function<void()> onFailed; // on the message thread
     std::shared_ptr<std::atomic<bool>> cancelFlag;
   };
 

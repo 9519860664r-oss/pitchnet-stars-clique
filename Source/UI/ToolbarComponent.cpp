@@ -44,6 +44,7 @@ ToolbarComponent::ToolbarComponent()
     stopButton.setImage(loadImage(BinaryData::stop_png, BinaryData::stop_pngSize));
     loopButton.setImage(loadImage(BinaryData::cycle_png, BinaryData::cycle_pngSize));
     quantizeButton.setImage(loadImage(BinaryData::quantize_png, BinaryData::quantize_pngSize));
+    levelingButton.setImage(loadImage(BinaryData::leveling_png, BinaryData::leveling_pngSize));
     auditionButton.setImage(loadImage(BinaryData::audition_png, BinaryData::audition_pngSize));
     undoButton.setImage(loadImage(BinaryData::undo_png, BinaryData::undo_pngSize));
     redoButton.setImage(loadImage(BinaryData::redo_png, BinaryData::redo_pngSize));
@@ -71,6 +72,7 @@ ToolbarComponent::ToolbarComponent()
     pitchDrawingModeButton.setSkinIcon("draw", SkinButtonStyle::Tool, 18.0f);
     timingModeButton.setSkinIcon("timing", SkinButtonStyle::Tool, 18.0f);
     quantizeButton.setSkinIcon("centre", SkinButtonStyle::Round);
+    levelingButton.setSkinIcon("leveling", SkinButtonStyle::Round);
     auditionButton.setSkinIcon("audition-off", SkinButtonStyle::Round, 18.0f, "audition-on");
     undoButton.setSkinIcon("undo", SkinButtonStyle::Round);
     redoButton.setSkinIcon("redo", SkinButtonStyle::Round);
@@ -91,6 +93,7 @@ ToolbarComponent::ToolbarComponent()
     addAndMakeVisible(followButton);
     addAndMakeVisible(scaleSelectionButton);
     addAndMakeVisible(quantizeButton);
+    addAndMakeVisible(levelingButton);
     addAndMakeVisible(auditionButton);
     addAndMakeVisible(undoButton);
     addAndMakeVisible(redoButton);
@@ -108,6 +111,7 @@ ToolbarComponent::ToolbarComponent()
     timingModeButton.addListener(this);
     followButton.addListener(this);
     quantizeButton.addListener(this);
+    levelingButton.addListener(this);
     auditionButton.addListener(this);
     undoButton.addListener(this);
     redoButton.addListener(this);
@@ -209,28 +213,7 @@ void ToolbarComponent::paint(juce::Graphics &g)
 {
     auto bounds = getLocalBounds().toFloat();
 
-    const bool sc = Skin::starsClique();
-    if (sc)
-    {
-        // A floating glass capsule over the window's glow.
-        const auto pill = skinPillBounds().toFloat();
-        const float r = pill.getHeight() * 0.5f;
-        g.setColour(juce::Colour(0x2E140032u));
-        g.fillRoundedRectangle(pill.translated(0.0f, 3.0f).expanded(1.0f), r + 1.0f);
-        g.setColour(Skin::glass(0.09f));
-        g.fillRoundedRectangle(pill, r);
-        g.setColour(Skin::glass(0.15f));
-        g.drawRoundedRectangle(pill.reduced(0.5f), r, 1.0f);
-        g.setColour(Skin::glass(0.10f));
-        g.drawHorizontalLine(static_cast<int>(pill.getY()) + 1,
-                             pill.getX() + r, pill.getRight() - r);
-    }
-    else
-    {
-        // Flat surface background
-        g.setColour(Skin::colour(0xFF0D0B0Bu));
-        g.fillRect(bounds);
-    }
+    Skin::paintZone(g, getLocalBounds().withTrimmedLeft(6).withTrimmedRight(6).withTrimmedTop(5).withTrimmedBottom(5));
 
     if (logoImage.isValid())
     {
@@ -239,27 +222,20 @@ void ToolbarComponent::paint(juce::Graphics &g)
         const int logoH = lb.getHeight();
         const int logoX = lb.getX();
         const int logoY = lb.getY();
-        if (sc)
-        {
-            // The logo in the skin's colours: lavender to violet.
-            juce::ColourGradient tint(juce::Colour(0xFFF5EDFFu), static_cast<float>(logoX), 0.0f,
-                                      juce::Colour(0xFFA970F5u), static_cast<float>(logoX + logoW), 0.0f,
-                                      false);
-            tint.addColour(0.55, juce::Colour(0xFFD8B4FEu));
-            g.setGradientFill(tint);
-            g.drawImage(logoImage, logoX, logoY, logoW, logoH,
-                        0, 0, logoImage.getWidth(), logoImage.getHeight(), true);
-        }
-        else
-            g.drawImage(logoImage, logoX, logoY, logoW, logoH,
-                        0, 0, logoImage.getWidth(), logoImage.getHeight());
+        // The logo in the skin's colours: lavender to violet.
+        juce::ColourGradient tint(juce::Colour(0xFFF5EDFFu), static_cast<float>(logoX), 0.0f,
+                                  juce::Colour(0xFFA970F5u), static_cast<float>(logoX + logoW), 0.0f,
+                                  false);
+        tint.addColour(0.55, juce::Colour(0xFFD8B4FEu));
+        g.setGradientFill(tint);
+        g.drawImage(logoImage, logoX, logoY, logoW, logoH,
+                    0, 0, logoImage.getWidth(), logoImage.getHeight(), true);
     }
 
     // Left-panel group background
-    const auto capsuleColour = sc ? juce::Colours::black.withAlpha(0.18f)
-                                      : Skin::colour(0xFF191818u);
-    const auto capsuleCorner = [sc](juce::Rectangle<float> r) {
-        return sc ? r.getHeight() * 0.5f : 8.0f;
+    const auto capsuleColour = juce::Colours::black.withAlpha(0.18f);
+    const auto capsuleCorner = [](juce::Rectangle<float> r) {
+        return r.getHeight() * 0.5f;
     };
     if (!leftPanelCapsuleBounds.isEmpty())
     {
@@ -337,28 +313,37 @@ void ToolbarComponent::layoutStarsClique()
     const int leftEnd = transportCapsuleBounds.getRight();
 
     // Right, from the right edge: panel, clip/track, redo, undo, audition,
-    // correct pitch, key.
+    // leveling, correct pitch, key.
     int rx = pill.getRight() - 12;
     auto placeRight = [&](juce::Component& c) {
         rx -= round;
         place(c, rx, round, round);
         rx -= gap;
     };
+    // The groups stand apart: panel, history, processing, key.
+    const int apart = !compact ? 12 : 0;
     placeRight(parametersButton);
     if (trackViewAvailable)
         placeRight(trackViewButton);
+    rx -= apart;
     placeRight(redoButton);
     placeRight(undoButton);
+    rx -= apart;
     placeRight(auditionButton);
+    placeRight(levelingButton);
     placeRight(quantizeButton);
-    const int keyW = scaleSelectionButton.getPreferredWidth() + (compact ? 12 : 24);
+    rx -= apart;
+    const int toolW = compact ? 38 : 44;
+    const int toolsW = inner * 2 + toolW * 4 + inner * 3;
+    // A long key name is cut short rather than laid over the tools.
+    const int room = rx - (leftEnd + gap + toolsW + gap);
+    const int keyW = juce::jmin(scaleSelectionButton.getPreferredWidth() + (compact ? 12 : 24),
+                                juce::jmax(60, room));
     rx -= keyW;
     place(scaleSelectionButton, rx, keyW, round);
     const int rightStart = rx;
 
     // Tools capsule centred in the space between.
-    const int toolW = compact ? 38 : 44;
-    const int toolsW = inner * 2 + toolW * 4 + inner * 3;
     const int toolsH = slot + inner * 2;
     const int lo = leftEnd + gap;
     const int hi = juce::jmax(lo, rightStart - gap - toolsW);
@@ -383,181 +368,7 @@ void ToolbarComponent::lookAndFeelChanged()
 
 void ToolbarComponent::resized()
 {
-    if (Skin::starsClique())
-    {
-        layoutStarsClique();
-        return;
-    }
-    auto bounds = getLocalBounds().reduced(12, 0);
-    const auto fullToolbarBounds = bounds;
-    const int contentH = bounds.getHeight() - 2; // leave 1px top/bottom margin + 1px for separator
-    const int yOffset = 1;
-    const int capsuleH = contentH - 10; // capsule inner height with vertical padding
-    const int capsuleY = yOffset + (contentH - capsuleH) / 2;
-
-    // =========================================================================
-    // RIGHT SIDE — Parameters button
-    // =========================================================================
-    const int rightButtonSize = 30;
-    auto rightSection = bounds.removeFromRight(250);
-
-    // Parameters button — rightmost
-    auto paramBtnArea = rightSection.removeFromRight(rightButtonSize + 6);
-    parametersButton.setBounds(
-        paramBtnArea.getRight() - rightButtonSize,
-        capsuleY + (capsuleH - rightButtonSize) / 2,
-        rightButtonSize, rightButtonSize);
-
-    // Everything left of the side-panel button sits 5px further right: the
-    // buttons below are laid out from this edge, and the scale selector
-    // follows the quantize button.
-    rightSection.setRight(rightSection.getRight() + 5);
-
-    // Clip / Track toggle, next to the side-panel button (ARA only). Takes no
-    // space when hidden, so the other modes' layout is unchanged.
-    if (trackViewAvailable)
-    {
-        auto trackViewBtnArea = rightSection.removeFromRight(rightButtonSize + 2);
-        trackViewButton.setBounds(trackViewBtnArea.getRight() - rightButtonSize,
-                                  capsuleY + (capsuleH - rightButtonSize) / 2,
-                                  rightButtonSize, rightButtonSize);
-    }
-
-    auto redoBtnArea = rightSection.removeFromRight(rightButtonSize + 2);
-    redoButton.setBounds(redoBtnArea.getRight() - rightButtonSize,
-                         capsuleY + (capsuleH - rightButtonSize) / 2,
-                         rightButtonSize, rightButtonSize);
-
-    auto undoBtnArea = rightSection.removeFromRight(rightButtonSize + 2);
-    undoButton.setBounds(undoBtnArea.getRight() - rightButtonSize,
-                         capsuleY + (capsuleH - rightButtonSize) / 2,
-                         rightButtonSize, rightButtonSize);
-
-    auto auditionBtnArea = rightSection.removeFromRight(rightButtonSize + 2);
-    auditionButton.setBounds(auditionBtnArea.getRight() - rightButtonSize - 4,
-                             capsuleY + (capsuleH - rightButtonSize) / 2,
-                             rightButtonSize, rightButtonSize);
-
-    auto quantizeBtnArea = rightSection.removeFromRight(rightButtonSize + 2);
-    quantizeButton.setBounds(quantizeBtnArea.getRight() - rightButtonSize - 8,
-                             capsuleY + (capsuleH - rightButtonSize) / 2,
-                             rightButtonSize, rightButtonSize);
-
-    const int scaleButtonWidth = scaleSelectionButton.getPreferredWidth();
-    constexpr int scaleQuantizeGap = 11;
-    scaleSelectionButton.setBounds(
-        quantizeButton.getX() - scaleQuantizeGap - scaleButtonWidth,
-        capsuleY + (capsuleH - 26) / 2,
-        scaleButtonWidth, 26);
-
-    // Keep the edit tools centered in the toolbar.
-    const int editToolGap = 6;
-    const int editToolPad = 15;
-    const int editToolSlotSize = 22;
-    const int editToolGroupHeight = 38;
-    const int logoRight = 17 + (logoImage.isValid()
-                                    ? (logoImage.getWidth() + 1) / 2
-                                    : 0);
-    const int editToolGroupWidth = editToolSlotSize * 4 + editToolGap * 3
-                                   + editToolPad * 2;
-    const int editToolGroupX = fullToolbarBounds.getCentreX()
-                               - editToolGroupWidth / 2;
-    const int editToolGroupY = yOffset + (contentH - editToolGroupHeight) / 2;
-    toolContainerBounds = {editToolGroupX, editToolGroupY,
-                           editToolGroupWidth, editToolGroupHeight};
-    int editToolX = toolContainerBounds.getX() + editToolPad;
-
-    selectModeButton.setVisible(true);
-    selectModeButton.setBounds(editToolX,
-                               toolContainerBounds.getCentreY() - editToolSlotSize / 2,
-                               editToolSlotSize, editToolSlotSize);
-    editToolX += editToolSlotSize + editToolGap;
-    splitModeButton.setVisible(true);
-    splitModeButton.setBounds(editToolX,
-                              toolContainerBounds.getCentreY() - editToolSlotSize / 2,
-                              editToolSlotSize, editToolSlotSize);
-    editToolX += editToolSlotSize + editToolGap;
-    pitchDrawingModeButton.setVisible(true);
-    pitchDrawingModeButton.setBounds(editToolX,
-                               toolContainerBounds.getCentreY() - editToolSlotSize / 2,
-                               editToolSlotSize, editToolSlotSize);
-    editToolX += editToolSlotSize + editToolGap;
-    timingModeButton.setVisible(true);
-    timingModeButton.setBounds(editToolX,
-                               toolContainerBounds.getCentreY() - editToolSlotSize / 2,
-                               editToolSlotSize, editToolSlotSize);
-
-    // Hide the remaining controls that have been removed from the toolbar.
-    timeLabel.setVisible(false);
-    zoomLabel.setVisible(false);
-    zoomSlider.setVisible(false);
-    timeCapsuleBounds = {};
-
-    playButton.setVisible(true);
-    stopButton.setVisible(true);
-    loopButton.setVisible(true);
-    followButton.setVisible(true);
-
-    // Keep transport beside the logo. In plugin mode these buttons request
-    // host transport changes through MainComponent.
-    const int transportSlotSize = 30;
-    const int transportPad = 9;
-    const int transportSlotStride = 28;
-    const int numTransport = recordButton.isVisible() ? 5 : 4;
-    const int capsuleW = transportSlotSize
-                         + (numTransport - 1) * transportSlotStride
-                         + transportPad * 2 + 6;
-    const int transportCapsuleH = 38;
-    const int transportCapsuleY = yOffset + (contentH - transportCapsuleH) / 2;
-
-    // Left-panel group (ARA only): its own capsule between the logo and the
-    // transport. When hidden it takes no space and the transport sits beside
-    // the logo.
-    const int firstGroupX = logoRight + 19;
-    int capsuleX = firstGroupX;
-    if (leftPanelAvailable)
-    {
-        constexpr int groupGap = 6;
-        const int leftGroupW = transportSlotSize + transportPad * 2 + 6 - 15;
-        leftPanelCapsuleBounds = {firstGroupX, transportCapsuleY,
-                                  leftGroupW, transportCapsuleH};
-        leftPanelButton.setBounds(leftPanelCapsuleBounds.getCentreX() - transportSlotSize / 2,
-                                  leftPanelCapsuleBounds.getCentreY() - transportSlotSize / 2,
-                                  transportSlotSize, transportSlotSize);
-        capsuleX = leftPanelCapsuleBounds.getRight() + groupGap;
-    }
-    else
-    {
-        leftPanelCapsuleBounds = {};
-    }
-    transportCapsuleBounds = juce::Rectangle<int>(capsuleX, transportCapsuleY, capsuleW, transportCapsuleH);
-    if (showingProgress)
-        progressBar.setBounds(toolContainerBounds.getX(),
-                              toolContainerBounds.getBottom() - 2,
-                              toolContainerBounds.getWidth(), 2);
-
-    auto setButtonInSlot = [&](juce::Button &button, int slotX)
-    {
-        const int buttonW = button.getWidth() > 0 ? button.getWidth() : transportSlotSize;
-        const int buttonH = button.getHeight() > 0 ? button.getHeight() : transportSlotSize;
-        button.setBounds(slotX + (transportSlotSize - buttonW) / 2,
-                         transportCapsuleY + (transportCapsuleH - buttonH) / 2,
-                         buttonW, buttonH);
-    };
-
-    int slotX = capsuleX + transportPad;
-    if (recordButton.isVisible()) {
-        setButtonInSlot(recordButton, slotX);
-        slotX += transportSlotStride;
-    }
-    setButtonInSlot(stopButton, slotX);
-    slotX += transportSlotStride;
-    setButtonInSlot(playButton, slotX);
-    slotX += transportSlotStride;
-    setButtonInSlot(loopButton, slotX);
-    slotX += transportSlotStride;
-    setButtonInSlot(followButton, slotX);
-    followButton.setBounds(followButton.getBounds().translated(5, 0));
+    layoutStarsClique();
 }
 
 void ToolbarComponent::refreshLocalisedText()
@@ -568,6 +379,7 @@ void ToolbarComponent::refreshLocalisedText()
     timingModeButton.setTooltip(TR("tooltip.timing_tool"));
     followButton.setTooltip(TR("tooltip.auto_scroll"));
     quantizeButton.setTooltip(TR("tooltip.quantize_macro"));
+    levelingButton.setTooltip(TR("tooltip.leveling_macro"));
     auditionButton.setTooltip(TR("tooltip.live_audition"));
     updateCaptureTooltip();
     playButton.setTooltip(TR("toolbar.play"));
@@ -657,6 +469,11 @@ void ToolbarComponent::buttonClicked(juce::Button *button)
     {
         if (onCorrectPitchCenter)
             onCorrectPitchCenter();
+    }
+    else if (button == &levelingButton)
+    {
+        if (onLeveling)
+            onLeveling();
     }
     else if (button == &undoButton && onUndo)
         onUndo();
@@ -885,25 +702,17 @@ juce::Rectangle<int> ToolbarComponent::logoBounds() const
 {
     if (!logoImage.isValid())
         return {};
-    if (Skin::starsClique())
-    {
-        const int logoH = 23; // 118 x 23 in the design
-        const int logoW = logoImage.getWidth() * logoH / juce::jmax(1, logoImage.getHeight());
-        return {skinPillBounds().getX() + 20, (getHeight() - logoH) / 2, logoW, logoH};
-    }
-    const int logoW = (logoImage.getWidth() + 1) / 2;
-    const int logoH = (logoImage.getHeight() + 1) / 2;
-    return {17, (getHeight() - logoH) / 2, logoW, logoH};
+    const int logoH = 23; // 118 x 23 in the design
+    const int logoW = logoImage.getWidth() * logoH / juce::jmax(1, logoImage.getHeight());
+    return {skinPillBounds().getX() + 20, (getHeight() - logoH) / 2, logoW, logoH};
 }
 
 void ToolbarComponent::showLogoMenu()
 {
     juce::PopupMenu menu;
     menu.setLookAndFeel(&pitchPopupMenu::getLookAndFeel());
-    juce::PopupMenu skins;
-    for (auto skin : {Skin::Id::Classic, Skin::Id::StarsClique})
-        skins.addItem(100 + static_cast<int>(skin), Skin::name(skin), true, Skin::active() == skin);
-    menu.addSubMenu("Change skin", skins);
+    const bool loudnessShown = isLoudnessShown && isLoudnessShown();
+    menu.addItem(5, "Show LUFS and Peak on screen", static_cast<bool>(onShowLoudness), loudnessShown);
     menu.addItem(3, "Export MIDI...", static_cast<bool>(onExportMidi));
     menu.addItem(4, "User manual and releases");
     menu.addSeparator();
@@ -911,18 +720,13 @@ void ToolbarComponent::showLogoMenu()
     juce::Component::SafePointer<ToolbarComponent> safeThis(this);
     menu.showMenuAsync(juce::PopupMenu::Options().withTargetScreenArea(
                            localAreaToGlobal(logoBounds())),
-                       [safeThis](int result) {
+                       [safeThis, loudnessShown](int result) {
                            if (safeThis == nullptr)
                                return;
-                           if (result >= 100 && result <= 102)
-                           {
-                               // Saved: the plug-in opens with it from now on.
-                               Skin::setActive(static_cast<Skin::Id>(result - 100));
-                               if (safeThis->onSkinChanged)
-                                   safeThis->onSkinChanged();
-                           }
-                           else if (result == 2 && safeThis->onCreditsRequested)
+                           if (result == 2 && safeThis->onCreditsRequested)
                                safeThis->onCreditsRequested();
+                           else if (result == 5 && safeThis->onShowLoudness)
+                               safeThis->onShowLoudness(!loudnessShown);
                            else if (result == 3 && safeThis->onExportMidi)
                                safeThis->onExportMidi();
                            else if (result == 4)

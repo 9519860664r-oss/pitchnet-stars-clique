@@ -193,7 +193,12 @@ public:
     AppFont::shutdown(); // Release font resources before JUCE shuts down
   }
 
-  void systemRequestedQuit() override { quit(); }
+  void systemRequestedQuit() override {
+    if (mainWindow != nullptr)
+      mainWindow->whenEditsAreSafe([this] { quit(); });
+    else
+      quit();
+  }
 
   void anotherInstanceStarted(const juce::String &commandLine) override {
     juce::ignoreUnused(commandLine);
@@ -216,6 +221,8 @@ public:
       LOG("MainWindow: creating MainComponent...");
       // Set content first, ensuring it's also opaque
       auto *content = new MainComponent();
+      // Before the window below gives it a size of its own.
+      const auto savedSize = content->getSavedWindowSize();
       LOG("MainWindow: MainComponent created");
       content->setOpaque(true);
       setContentOwned(content, true);
@@ -236,7 +243,7 @@ public:
 
       auto *display = WindowSizing::getDisplayForComponent(this);
       auto constraints = WindowSizing::Constraints();
-      auto desiredSize = content->getSavedWindowSize();
+      auto desiredSize = savedSize;
       if (desiredSize.x <= 0 || desiredSize.y <= 0)
         desiredSize = {WindowSizing::kDefaultWidth, WindowSizing::kDefaultHeight};
 
@@ -275,6 +282,13 @@ public:
 
     void closeButtonPressed() override {
       JUCEApplication::getInstance()->systemRequestedQuit();
+    }
+
+    void whenEditsAreSafe(std::function<void()> proceed) {
+      if (mainComponent != nullptr)
+        mainComponent->whenEditsAreSafe(std::move(proceed));
+      else
+        proceed();
     }
 
     void openFile(const juce::File &file) {

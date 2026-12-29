@@ -656,6 +656,7 @@ MainComponent::MainComponent(bool enableAudioDevice)
     if (onTrackViewModeChanged)
       onTrackViewModeChanged(track);
   };
+  pianoRollView.setLoudnessShown(settingsManager->getShowLoudness());
   pianoRoll.setShowDeltaPitch(settingsManager->getShowDeltaPitch());
   pianoRoll.setShowBasePitch(settingsManager->getShowBasePitch());
   pianoRoll.setShowSegmentsDebug(
@@ -676,11 +677,6 @@ MainComponent::MainComponent(bool enableAudioDevice)
       settingsManager->getShowSegmentsDebug());
   dragAuditionEnabled = settingsManager->getLiveAuditionEnabled();
   toolbar.setAuditionEnabled(dragAuditionEnabled);
-  pianoRollView.onAutoZoomRequested = [this]()
-  {
-    if (auto *project = getProject())
-      fitAnalyzedPitchRangeToView(*project);
-  };
 
   // Add child components - standalone uses menus; plugin instances do not.
 #if JUCE_MAC
@@ -699,8 +695,6 @@ MainComponent::MainComponent(bool enableAudioDevice)
 
   // Setup workspace with stacked piano roll + overview cards
   workspace.setMainContent(&pianoRollView);
-  workspace.getMainCard().setBackgroundColour(juce::Colours::transparentBlack);
-  workspace.getMainCard().setBorderColour(juce::Colours::transparentBlack);
 
   // Add parameter panel to workspace.
   workspace.addPanel("parameters", TR("panel.parameters"), &parameterPanel,
@@ -752,6 +746,7 @@ MainComponent::MainComponent(bool enableAudioDevice)
     settingsManager->setUiBrightnessPercent(brightnessPercent);
     applyUiBrightness(brightnessPercent);
   };
+  parameterPanel.onUiBrightnessSettled = [this] { settingsManager->saveConfig(); };
   parameterPanel.onLanguageChanged = [this](const juce::String &languageCode)
   {
     // The panel has already switched the language; this only records it.
@@ -840,25 +835,23 @@ MainComponent::MainComponent(bool enableAudioDevice)
   {
     pianoRoll.setScaleModePreview(mode);
   };
-  toolbar.onSkinChanged = [this]
-  {
-    // Everything repaints in the new skin; controls that keep their own
-    // colours pick it up the next time the window opens.
-    if (auto *top = getTopLevelComponent())
-    {
-      top->sendLookAndFeelChange();
-      top->repaint();
-    }
-    pianoRoll.refreshSkin();
-    resized();
-    repaint();
-  };
   toolbar.onCreditsRequested = [this] { CreditsDialog::showPopup(this); };
   toolbar.onExportMidi = [this] { exportMidiFile(); };
+  toolbar.isLoudnessShown = [this] { return settingsManager->getShowLoudness(); };
+  toolbar.onShowLoudness = [this](bool show) {
+    settingsManager->setShowLoudness(show);
+    settingsManager->saveConfig();
+    pianoRollView.setLoudnessShown(show);
+  };
   toolbar.onEditCustomScale = [this]
   {
     auto anchor = toolbar.getScaleButtonBounds().translated(toolbar.getX(), toolbar.getY());
-    CustomScaleDialog::showPopup(this, anchor, [this] { refreshSharedKey(); notifyProjectDataChanged(); });
+    const juce::Component::SafePointer<MainComponent> safe(this);
+    CustomScaleDialog::showPopup(this, anchor, [safe] {
+      if (!safe) return;
+      safe->refreshSharedKey();
+      safe->notifyProjectDataChanged();
+    });
   };
   toolbar.onEditReferencePitch = [this]
   {
@@ -874,21 +867,24 @@ MainComponent::MainComponent(bool enableAudioDevice)
     field.value = project->getPitchReferenceHz();
     field.suffix = " Hz";
     const int before = project->getPitchReferenceHz();
+    const juce::Component::SafePointer<MainComponent> safe(this);
     auto anchor = toolbar.getScaleButtonBounds().translated(toolbar.getX(), toolbar.getY());
     MacroDialog::showPopup(
         this, juce::Rectangle<int>(anchor.getRight(), anchor.getBottom() + 4, 0, 0),
         TR("scale.reference_pitch"), {field},
-        [this](const MacroDialog::Values &v, bool) {
-          if (auto *p = getProject())
+        [safe](const MacroDialog::Values &v, bool) {
+          if (!safe) return;
+          if (auto *p = safe->getProject())
             p->setPitchReferenceHz(static_cast<int>(v.at("hz")));
-          refreshSharedKey();
+          safe->refreshKeyViews();
         },
-        [this, before](bool accepted, const MacroDialog::Values &) {
-          if (auto *p = getProject())
+        [safe, before](bool accepted, const MacroDialog::Values &) {
+          if (!safe) return;
+          if (auto *p = safe->getProject())
             if (!accepted)
               p->setPitchReferenceHz(before);
-          refreshSharedKey();
-          notifyProjectDataChanged();
+          safe->refreshKeyViews();
+          safe->notifyProjectDataChanged();
         });
   };
   toolbar.onToggleLoop = [this](bool enabled)
@@ -950,6 +946,10 @@ MainComponent::MainComponent(bool enableAudioDevice)
   {
     pianoRollView.showPitchCenterPopup();
   };
+  toolbar.onLeveling = [this]
+  {
+    pianoRollView.showLevelingPopup();
+  };
   toolbar.setUndoRedoEnabled(undoManager && undoManager->canUndo(),
                              undoManager && undoManager->canRedo());
 
@@ -992,8 +992,11 @@ MainComponent::MainComponent(bool enableAudioDevice)
                                project->getAudioData().sampleRate, true);
       onPitchEdited();
       notifyProjectDataChanged();
+      restartRunningRender();
     }
   };
+  pianoRoll.onBeforeNotesChange = [this] { pianoRollView.dismissEditPopups(); };
+  pianoRoll.onNotesRestructured = [this] { restartRunningRender(); };
   pianoRoll.onHistoryActionApplied = [this](bool requiresResynthesis)
   { afterHistoryChange(requiresResynthesis); };
   pianoRoll.onPitchEditFinished = [this]()
@@ -1355,6 +1358,7 @@ MainComponent::exchangeProject(std::unique_ptr<Project> newProject)
   if (!isPluginMode() || editorController == nullptr)
     return newProject;
 
+  endTransientEdits();
   auto previousProject = editorController->takeProject();
   editorController->setProject(std::move(newProject));
 
@@ -1435,6 +1439,7 @@ bool MainComponent::isInferenceBusy() const
 
 MainComponent::~MainComponent()
 {
+  endTransientEdits();
   // Finish the network worker before JUCE tears down its networking state.
   stoppingUpdateCheck.store(true);
   if (updateRequest != nullptr)
@@ -1481,26 +1486,7 @@ juce::Point<int> MainComponent::getSavedWindowSize() const
 
 void MainComponent::paint(juce::Graphics &g)
 {
-  if (Skin::starsClique())
-    Skin::paintBackdrop(g, *this);
-  else
-    g.fillAll(APP_COLOR_BACKGROUND);
-}
-
-void MainComponent::paintOverChildren(juce::Graphics &g)
-{
-  if (settingsOverlay != nullptr && settingsOverlay->isVisible())
-    return;
-
-  constexpr int scrollBarWidth = 8;
-  const int y = toolbar.getBottom();
-  if (y >= getHeight())
-    return;
-
-  const int viewLeft = workspace.getX() + workspace.getMainViewX();
-  const int viewRight = workspace.getX() + workspace.getMainViewRight();
-  g.setColour(Skin::colour(0xFF3C3C3Cu));
-  g.fillRect(viewLeft, y, juce::jmax(0, viewRight - scrollBarWidth - viewLeft), 1);
+  Skin::paintBackdrop(g, *this);
 }
 
 void MainComponent::applyUiBrightness(double brightnessPercent)
@@ -1529,7 +1515,7 @@ void MainComponent::resized()
 #endif
 
   // Toolbar
-  toolbar.setBounds(bounds.removeFromTop(Skin::starsClique() ? 72 : 60));
+  toolbar.setBounds(bounds.removeFromTop(72));
 
   // Workspace takes remaining space (includes piano roll, panels, and sidebar)
   workspace.setBounds(bounds);
@@ -1695,15 +1681,37 @@ bool MainComponent::keyPressed(const juce::KeyPress &key,
   return false;
 }
 
-void MainComponent::saveProject(bool saveAs)
+void MainComponent::whenEditsAreSafe(std::function<void()> proceed)
+{
+  const auto step = undoManager != nullptr ? undoManager->currentStep() : 0;
+  if (isPluginMode() || getProject() == nullptr || step == savedStep)
+  {
+    proceed();
+    return;
+  }
+  juce::Component::SafePointer<MainComponent> safeThis(this);
+  juce::AlertWindow::showYesNoCancelBox(
+      juce::AlertWindow::QuestionIcon, TR("dialog.unsaved_title"), TR("dialog.unsaved_text"),
+      TR("dialog.save"), TR("dialog.dont_save"), TR("dialog.cancel"), this,
+      juce::ModalCallbackFunction::create([safeThis, proceed = std::move(proceed)](int answer)
+                                          {
+        if (safeThis == nullptr || answer == 0)
+          return;
+        if (answer == 1)
+          safeThis->saveProject(false, proceed);
+        else
+          proceed(); }));
+}
+
+void MainComponent::saveProject(bool saveAs, std::function<void()> then)
 {
   if (!juce::MessageManager::getInstance()->isThisTheMessageThread())
   {
     juce::Component::SafePointer<MainComponent> safeThis(this);
-    juce::MessageManager::callAsync([safeThis, saveAs]()
+    juce::MessageManager::callAsync([safeThis, saveAs, then]()
                                     {
       if (safeThis != nullptr)
-        safeThis->saveProject(saveAs); });
+        safeThis->saveProject(saveAs, then); });
     return;
   }
 
@@ -1714,11 +1722,30 @@ void MainComponent::saveProject(bool saveAs)
   project->uiWidth = getWidth();
   project->uiHeight = getHeight();
 
-  auto ensureAudioSha = [project]()
+  // The project is looked up again after the file dialog: an analysis or a new
+  // take can replace it while the dialog is open.
+  const auto save = [this, then](Project &toSave, const juce::File &file)
   {
-    auto audioFile = project->getFilePath();
+    auto audioFile = toSave.getFilePath();
     if (audioFile.existsAsFile())
-      project->setAudioSha256(SHA256Utils::fileSHA256(audioFile));
+      toSave.setAudioSha256(SHA256Utils::fileSHA256(audioFile));
+    const bool ok = ProjectSerializer::saveToFile(toSave, file);
+    if (ok)
+    {
+      toSave.setProjectFilePath(file);
+      savedStep = undoManager != nullptr ? undoManager->currentStep() : 0;
+      if (then)
+        juce::MessageManager::callAsync(then);
+    }
+    return ok;
+  };
+  juce::Component::SafePointer<MainComponent> safeThis(this);
+  const auto reportFailure = [safeThis](const juce::File &file)
+  {
+    if (safeThis != nullptr)
+      StyledMessageBox::show(safeThis.getComponent(), TR("dialog.save_failed"),
+                             TR("dialog.failed_write_project") + "\n" + file.getFullPathName(),
+                             StyledMessageBox::WarningIcon);
   };
 
   auto target = saveAs ? juce::File{} : project->getProjectFilePath();
@@ -1740,11 +1767,12 @@ void MainComponent::saveProject(bool saveAs)
 #if JUCE_WINDOWS && JUCE_MODAL_LOOPS_PERMITTED
     juce::FileChooser chooser(TR("dialog.save_project"), target, "*.pitchnet",
                               true, false, this);
-    if (!chooser.browseForFileToSave(true))
+    if (!chooser.browseForFileToSave(true) || safeThis == nullptr)
       return;
 
     auto file = chooser.getResult();
-    if (file == juce::File{})
+    project = getProject();
+    if (file == juce::File{} || project == nullptr)
       return;
 
     if (file.getFileExtension().isEmpty())
@@ -1752,13 +1780,10 @@ void MainComponent::saveProject(bool saveAs)
 
     toolbar.showProgress(TR("progress.saving"));
     toolbar.setProgress(-1.0f);
-
-    ensureAudioSha();
-    const bool ok = ProjectSerializer::saveToFile(*project, file);
-    if (ok)
-      project->setProjectFilePath(file);
-
+    const bool ok = save(*project, file);
     toolbar.hideProgress();
+    if (!ok)
+      reportFailure(file);
     return;
 #else
     fileChooser = std::make_unique<juce::FileChooser>(
@@ -1768,8 +1793,7 @@ void MainComponent::saveProject(bool saveAs)
                         juce::FileBrowserComponent::canSelectFiles |
                         juce::FileBrowserComponent::warnAboutOverwriting;
 
-    juce::Component::SafePointer<MainComponent> safeThis(this);
-    fileChooser->launchAsync(chooserFlags, [safeThis](
+    fileChooser->launchAsync(chooserFlags, [safeThis, save, reportFailure](
                                                const juce::FileChooser &fc)
                              {
       if (safeThis == nullptr)
@@ -1793,14 +1817,10 @@ void MainComponent::saveProject(bool saveAs)
         safeThis->toolbar.hideProgress();
         return;
       }
-      auto audioFile = project->getFilePath();
-      if (audioFile.existsAsFile())
-        project->setAudioSha256(SHA256Utils::fileSHA256(audioFile));
-      const bool ok = ProjectSerializer::saveToFile(*project, file);
-      if (ok)
-        project->setProjectFilePath(file);
-
-      safeThis->toolbar.hideProgress(); });
+      const bool ok = save(*project, file);
+      safeThis->toolbar.hideProgress();
+      if (!ok)
+        reportFailure(file); });
 
     return;
 #endif
@@ -1809,11 +1829,10 @@ void MainComponent::saveProject(bool saveAs)
   toolbar.showProgress(TR("progress.saving"));
   toolbar.setProgress(-1.0f);
 
-  ensureAudioSha();
-  const bool ok = ProjectSerializer::saveToFile(*project, target);
-  juce::ignoreUnused(ok);
-
+  const bool ok = save(*project, target);
   toolbar.hideProgress();
+  if (!ok)
+    reportFailure(target);
 }
 
 void MainComponent::openFile()
@@ -1849,11 +1868,14 @@ void MainComponent::openFile()
         auto file = fc.getResult();
         safeThis->fileChooser.reset(); // Allow next dialog to open
         if (file.existsAsFile()) {
-          safeThis->addRecentFile(file);
-          if (file.hasFileExtension("pitchnet") || file.hasFileExtension(".pitchnet"))
-            safeThis->openProjectFile(file);
-          else
-            safeThis->loadAudioFile(file);
+          safeThis->whenEditsAreSafe([safeThis, file] {
+            if (safeThis == nullptr)
+              return;
+            if (file.hasFileExtension("pitchnet"))
+              safeThis->openProjectFile(file);
+            else
+              safeThis->loadAudioFile(file);
+          });
         } });
 }
 
@@ -1930,10 +1952,15 @@ void MainComponent::openRecentFile(const juce::File &file)
     return;
   }
 
-  if (file.hasFileExtension("pitchnet") || file.hasFileExtension(".pitchnet"))
-    openProjectFile(file);
-  else
-    loadAudioFile(file);
+  juce::Component::SafePointer<MainComponent> safeThis(this);
+  whenEditsAreSafe([safeThis, file] {
+    if (safeThis == nullptr)
+      return;
+    if (file.hasFileExtension("pitchnet"))
+      safeThis->openProjectFile(file);
+    else
+      safeThis->loadAudioFile(file);
+  });
 }
 
 // openProjectFile and loadAudioFile implementations are in Main/MainComponent_ProjectIO.cpp
@@ -2089,12 +2116,9 @@ void MainComponent::exportFile()
                   ExportHelper::convertChannels(sourceBuffer, settings.channels);
               exportBuffer = ExportHelper::resampleAudio(exportBuffer, sourceRate, settings.sampleRate);
 
-              if (file.existsAsFile() && !file.deleteFile()) {
-                error = TR("dialog.failed_delete") + "\n" + file.getFullPathName();
-                break;
-              }
-
-              auto fileStream = std::make_unique<juce::FileOutputStream>(file);
+              // The file that is there stays until the new one is complete.
+              juce::TemporaryFile unfinished(file);
+              auto fileStream = std::make_unique<juce::FileOutputStream>(unfinished.getFile());
               if (!fileStream || !fileStream->openedOk()) {
                 error = TR("dialog.failed_open") + "\n" + file.getFullPathName();
                 break;
@@ -2135,6 +2159,9 @@ void MainComponent::exportFile()
                 error = TR("dialog.failed_write") + "\n" + file.getFullPathName();
                 break;
               }
+              success = unfinished.overwriteTargetFileWithTemporary();
+              if (!success)
+                error = TR("dialog.failed_delete") + "\n" + file.getFullPathName();
             } while (false);
 
             juce::MessageManager::callAsync([safeThis, success, error]() {
@@ -2249,11 +2276,14 @@ void MainComponent::exportMidiFile()
 #if JUCE_WINDOWS && JUCE_MODAL_LOOPS_PERMITTED
   juce::FileChooser chooser(TR("dialog.export_midi"), defaultFile,
                             "*.mid;*.midi", true, false, this);
-  if (!chooser.browseForFileToSave(true))
+  juce::Component::SafePointer<MainComponent> safeThis(this);
+  if (!chooser.browseForFileToSave(true) || safeThis == nullptr)
     return;
 
   auto file = chooser.getResult();
-  if (file == juce::File{})
+  // Another take may have arrived while the dialog was open.
+  project = getProject();
+  if (file == juce::File{} || project == nullptr || project->getNotes().empty())
     return;
 
   // Ensure .mid extension
@@ -2898,13 +2928,28 @@ void MainComponent::notifyProjectDataChanged()
     onProjectDataChanged();
 }
 
+void MainComponent::restartRunningRender()
+{
+  if (!toolGroupEnabled)
+    resynthesizeIncremental();
+}
+
+void MainComponent::endTransientEdits()
+{
+  QuantizePitchDialog::dismissPopup(this);
+  MacroDialog::dismissPopup(this);
+  pianoRoll.cancelTransientEdits();
+}
+
 void MainComponent::undo()
 {
+  if (pianoRoll.isGestureActive())
+    return;
   // While a pitch drawing is open, undo takes back its last point.
   if (pianoRoll.removeLastPitchDrawingPoint())
     return;
-  // Restore any transient anchor preview before changing history.
-  pianoRoll.cancelPitchDrawingPreview();
+  // Restore any transient preview before changing history.
+  endTransientEdits();
 
   if (undoManager && undoManager->canUndo())
   {
@@ -2915,8 +2960,10 @@ void MainComponent::undo()
 
 void MainComponent::redo()
 {
-  // Restore any transient anchor preview before changing history.
-  pianoRoll.cancelPitchDrawingPreview();
+  if (pianoRoll.isGestureActive())
+    return;
+  // Restore any transient preview before changing history.
+  endTransientEdits();
 
   if (undoManager && undoManager->canRedo())
   {
@@ -2927,6 +2974,7 @@ void MainComponent::redo()
 
 void MainComponent::afterHistoryChange(bool requiresResynthesis)
 {
+  pianoRoll.notesReplaced();
   parameterPanel.updateFromNote();
   pianoRoll.invalidateBasePitchCache(); // Refresh cache after note split etc.
   pianoRoll.repaint();
@@ -2938,6 +2986,14 @@ void MainComponent::afterHistoryChange(bool requiresResynthesis)
     // and set any F0 dirty range. This avoids synthesizing the entire project.
     resynthesizeIncremental();
   }
+  else if (getProject())
+  {
+    // Gain edits changed the audio in place; the step may come from a window
+    // that is closed by now, so nobody else tells the host.
+    pianoRoll.invalidateWaveformCache();
+    notifyProjectDataChanged();
+    restartRunningRender();
+  }
 
   // Update command states (undo/redo availability changed)
   if (commandManager)
@@ -2947,7 +3003,7 @@ void MainComponent::afterHistoryChange(bool requiresResynthesis)
 void MainComponent::setEditMode(EditMode mode)
 {
   pianoRoll.setEditMode(mode);
-  toolbar.setEditMode(mode);
+  toolbar.setEditMode(pianoRoll.getEditMode());
 
   // Update command states (draw mode toggle state changed)
   if (commandManager)
@@ -3003,7 +3059,7 @@ void MainComponent::segmentIntoNotes(Project &targetProject)
 
 void MainComponent::showAnalysisProgress(double progress)
 {
-  pianoRollView.dismissPitchCenterPopup();
+  endTransientEdits();
   analysisProgressPopup.setProgress(progress);
   if (!analysisBackdrop.isVisible())
     analysisBackdrop.setVisible(true);
@@ -3174,7 +3230,7 @@ bool MainComponent::isInterestedInFileDrag(const juce::StringArray &files)
     if (file.endsWithIgnoreCase(".pitchnet") || file.endsWithIgnoreCase(".wav") ||
         file.endsWithIgnoreCase(".mp3") ||
         file.endsWithIgnoreCase(".flac") || file.endsWithIgnoreCase(".aiff") ||
-        file.endsWithIgnoreCase(".ogg") || file.endsWithIgnoreCase(".m4a"))
+        file.endsWithIgnoreCase(".ogg"))
       return true;
   }
   return false;
@@ -3207,10 +3263,15 @@ void MainComponent::openFileFromPath(const juce::File &file)
     return;
   }
 
-  if (file.hasFileExtension("pitchnet") || file.hasFileExtension(".pitchnet"))
-    openProjectFile(file);
-  else
-    loadAudioFile(file);
+  juce::Component::SafePointer<MainComponent> safeThis(this);
+  whenEditsAreSafe([safeThis, file] {
+    if (safeThis == nullptr)
+      return;
+    if (file.hasFileExtension("pitchnet"))
+      safeThis->openProjectFile(file);
+    else
+      safeThis->loadAudioFile(file);
+  });
 }
 
 void MainComponent::prepareVocoderForEngine()
@@ -3548,6 +3609,7 @@ bool MainComponent::restoreProjectJson(const juce::String &jsonString)
     auto json = juce::JSON::parse(jsonString);
     if (json.isObject())
     {
+      endTransientEdits();
       if (!ProjectSerializer::fromJson(*project, json))
         return false;
 
@@ -3576,6 +3638,7 @@ bool MainComponent::restoreProjectSnapshot(const Project &snapshot)
   {
     const auto macroParameters =
         isPluginMode() ? project->getMacroParameters() : nullptr;
+    endTransientEdits();
     *project = snapshot;
     if (project->getAudioData().deferredMel)
         ProjectSerializer::restoreMel(project->getAudioData());
@@ -3653,12 +3716,30 @@ void MainComponent::refreshSharedKey() {
   if (auto *project = getProject()) {
     if (!project->getUseProjectKey())
       project->setUseProjectKey(true);
-    pianoRoll.setPitchReferenceHz(project->getPitchReferenceHz());
   }
+  refreshKeyViews();
+}
+
+void MainComponent::refreshKeyViews() {
+  if (auto *project = getProject())
+    pianoRoll.setPitchReferenceHz(project->getPitchReferenceHz());
   pianoRoll.refreshScaleFromProject();
   parameterPanel.updateGlobalSliders();
   toolbar.refreshScaleLabel();
   pianoRoll.repaint();
+}
+
+void MainComponent::sharedKeyArrived() {
+  // In Clip view a clip may have been given a key of its own. It keeps it, as
+  // the clips that are not on screen do.
+  if (auto *project = getProject();
+      project != nullptr && !project->getUseProjectKey() && !pianoRoll.isTrackViewMode())
+    refreshKeyViews();
+  else
+    refreshSharedKey();
+  if (auto *project = getProject())
+    project->setModified(true);
+  notifyProjectDataChanged();
 }
 
 void MainComponent::setTrackListAvailable(bool available) {
@@ -3795,19 +3876,23 @@ void MainComponent::getCommandInfo(juce::CommandID commandID,
   // File commands
   case CommandIDs::openFile:
     result.setInfo(TR("command.open_audio"), TR("command.open_audio.desp"), TR("menu.file"), 0);
-    result.addDefaultKeypress('o', primaryModifier);
+    // In a DAW these keys are the song's: Ctrl+S there must save the song.
+    if (!isPluginMode())
+      result.addDefaultKeypress('o', primaryModifier);
     break;
 
   case CommandIDs::saveProject:
     result.setInfo(TR("command.save_project"), TR("command.save_project.desp"), TR("menu.file"), 0);
-    result.addDefaultKeypress('s', primaryModifier);
+    if (!isPluginMode())
+      result.addDefaultKeypress('s', primaryModifier);
     result.setActive(project != nullptr);
     break;
 
   case CommandIDs::saveProjectAs:
     result.setInfo(TR("command.save_project_as"), TR("command.save_project_as.desp"),
                    TR("menu.file"), 0);
-    result.addDefaultKeypress('s', primaryModifier | juce::ModifierKeys::shiftModifier);
+    if (!isPluginMode())
+      result.addDefaultKeypress('s', primaryModifier | juce::ModifierKeys::shiftModifier);
     result.setActive(project != nullptr);
     break;
 

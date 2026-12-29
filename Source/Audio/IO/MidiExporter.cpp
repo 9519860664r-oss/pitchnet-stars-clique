@@ -1,6 +1,13 @@
 #include "MidiExporter.h"
 #include "../../Utils/Constants.h"
 
+namespace {
+// JUCE opens an existing file at its end; an export replaces it.
+bool startOver(juce::FileOutputStream& stream) {
+    return stream.openedOk() && stream.setPosition(0) && stream.truncate().wasOk();
+}
+}
+
 bool MidiExporter::exportToFile(const std::vector<Note>& notes,
                                 const juce::File& file,
                                 const ExportOptions& options) {
@@ -11,7 +18,7 @@ bool MidiExporter::exportToFile(const std::vector<Note>& notes,
 
     // Write to file
     juce::FileOutputStream outputStream(file);
-    if (!outputStream.openedOk())
+    if (!startOver(outputStream))
         return false;
 
     return midiFile.writeTo(outputStream);
@@ -139,9 +146,8 @@ bool MidiExporter::exportTracksToFile(const std::vector<MidiExportTrack>& tracks
     if (tracks.empty())
         return false;
     auto midiFile = createMultiTrackMidiFile(tracks, options);
-    file.deleteFile();
     juce::FileOutputStream outputStream(file);
-    if (!outputStream.openedOk())
+    if (!startOver(outputStream))
         return false;
     return midiFile.writeTo(outputStream, 1);
 }

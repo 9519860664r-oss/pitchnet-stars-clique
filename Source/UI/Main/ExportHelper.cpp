@@ -143,6 +143,9 @@ public:
       channelsBox.setSelectedId(savedSettings->channels, juce::dontSendNotification);
     }
 
+    formatBox.onChange = [this] { offerBitDepths(); };
+    offerBitDepths();
+
     addAndMakeVisible(cancelButton);
     addAndMakeVisible(exportButton);
     cancelButton.setButtonText(TR("dialog.cancel"));
@@ -220,6 +223,16 @@ private:
     label.setJustificationType(juce::Justification::centredLeft);
     box.addItemList(items, 1);
     box.setSelectedId(selectedId, juce::dontSendNotification);
+  }
+
+  /** FLAC and AIFF hold no more than 24 bits; OGG has no bit depth. */
+  void offerBitDepths() {
+    const int format = formatBox.getSelectedId();
+    const bool deep = format == 1;
+    bitDepthBox.setItemEnabled(3, deep);
+    if (!deep && bitDepthBox.getSelectedId() == 3)
+      bitDepthBox.setSelectedId(2, juce::dontSendNotification);
+    bitDepthBox.setEnabled(format != 4);
   }
 
   static void configureButton(juce::TextButton &button) {

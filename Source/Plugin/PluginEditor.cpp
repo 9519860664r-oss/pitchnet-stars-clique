@@ -1,6 +1,7 @@
 #include "PluginEditor.h"
 #include "../Audio/SynthesisEngineType.h"
 #include "UnisonCoordinator.h"
+#include "KeyReceiver.h"
 #include "../Utils/TimingAligner.h"
 #include "../Utils/LeadProjection.h"
 #include "../Utils/DoubleTuning.h"
@@ -263,8 +264,10 @@ PitchNetAudioProcessorEditor::PitchNetAudioProcessorEditor(
     size = {project->uiWidth, project->uiHeight};
   if (size.x <= 0 || size.y <= 0)
     size = getDefaultMainViewSize(this);
-  setSize(size.x, size.y);
   setResizable(true, true);
+  // Narrower, the toolbar has no room for its tools.
+  setResizeLimits(960, 600, 16384, 16384);
+  setSize(juce::jmax(960, size.x), juce::jmax(600, size.y));
 
   // Grab keyboard focus once the host has actually shown the editor.
   requestMainViewKeyboardFocusAsync();
@@ -309,9 +312,21 @@ PitchNetAudioProcessorEditor::~PitchNetAudioProcessorEditor() {
         // here: both are owned by the processor and must stay live so ARA
         // playback and project restore keep working headlessly after the editor
         // closes. The processor detaches them in its destructor.
+        // A running note preview replaces the track's sound; with this window
+        // gone nothing else would end it.
+        pitchDocController->stopPreview();
         if (pitchDocController->getMainComponent() == mainView.get()) {
           pitchDocController->releaseEditorProcessor(&audioProcessor);
           pitchDocController->setMainComponent(nullptr);
+          // Another open window of this song takes over the host's updates.
+          for (auto *other : editors) {
+            auto *view = other->getARAEditorView();
+            if (view == nullptr || view->getDocumentController() != araDocController)
+              continue;
+            pitchDocController->setMainComponent(other->mainView.get());
+            pitchDocController->setEditorProcessor(&other->audioProcessor);
+            break;
+          }
         }
       }
     }
@@ -326,6 +341,9 @@ PitchNetAudioProcessorEditor::~PitchNetAudioProcessorEditor() {
     target().getTransportController().clearCallbacks();
     target().setMainComponent(nullptr);
   }
+#if JucePlugin_Enable_ARA
+  audioProcessor.releaseTrackHistoryView();
+#endif
 
   // Destroy all components (and their retained Font/Typeface objects) before
   // releasing the final shared UI resources. This is especially important for
@@ -384,9 +402,15 @@ void PitchNetAudioProcessorEditor::setupARAMode() {
         auto* editor = safeEditorForHistory.getComponent();
         if (!editor) return std::unique_ptr<UndoableAction>{};
         Project* expected = editor->mainView->getProject();
-        auto prepare = [safeEditorForHistory, key, expected, trackKey] {
-          if (!safeEditorForHistory) return false;
-          auto* editor = safeEditorForHistory.getComponent();
+        // The history outlives this window: it applies to whichever window
+        // shows this instance when the step is undone.
+        auto prepare = [processor = &editor->audioProcessor, key, expected, trackKey] {
+          auto& open = openEditors();
+          const auto found = std::find_if(open.begin(), open.end(), [processor](auto* candidate) {
+            return &candidate->audioProcessor == processor;
+          });
+          if (found == open.end()) return false;
+          auto* editor = *found;
           for (auto* live : editor->collectAraPlaybackRegions()) {
             if (pitchnetRegionKey(*live) != key || araTrackKey(live->getRegionSequence()) != trackKey) continue;
             std::uint64_t revision = 0; bool canvas = false;
@@ -430,7 +454,7 @@ void PitchNetAudioProcessorEditor::setupARAMode() {
       auto* project = const_cast<Project*>(audioProcessor.getAraProjectForPreview(
           modification, revision, fromCanvas));
       if (project && audioProcessor.araRegionProjectNeedsSourceHydration(key)) {
-        pitchDocController->requestRegionCanvasAnalysis(region);
+        pitchDocController->requestRegionCanvasAnalysis(region, &audioProcessor);
         project = const_cast<Project*>(audioProcessor.getAraProjectForPreview(
             modification, revision, fromCanvas));
       }
@@ -465,9 +489,7 @@ void PitchNetAudioProcessorEditor::setupARAMode() {
             if (pitchnetRegionKey(*live) == key) {
               auto* mod = live->getAudioModification<PitchNetAudioModification>();
               if (render) {
-                juce::MemoryBlock archive;
-                if (editor->audioProcessor.serializeAraRegionProject(key, archive))
-                  mod->setProjectArchive(archive.getData(), archive.getSize());
+                editor->audioProcessor.persistAraRegionProject(*mod);
                 editor->audioProcessor.requestPluginProjectRender(*project, mod);
               }
               editor->regionPreviewCache.clear();
@@ -481,10 +503,8 @@ void PitchNetAudioProcessorEditor::setupARAMode() {
           auto* editor = safeEditor.getComponent();
           for (auto* live : editor->collectAraPlaybackRegions())
             if (pitchnetRegionKey(*live) == key) {
-              juce::MemoryBlock archive;
-              if (editor->audioProcessor.serializeAraRegionProject(key, archive))
-                live->getAudioModification<PitchNetAudioModification>()->setProjectArchive(
-                    archive.getData(), archive.getSize());
+              editor->audioProcessor.persistAraRegionProject(
+                  *live->getAudioModification<PitchNetAudioModification>());
               return;
             }
         };
@@ -882,13 +902,12 @@ void PitchNetAudioProcessorEditor::timerCallback() {
   // Hosts without ARA: Transfer state of every track header.
   if (instanceTracksEnabled)
     publishInstanceTracks();
-  // The skin is shared by every window too.
-  if (mainView != nullptr && Skin::active() != lastSkin) {
-    lastSkin = Skin::active();
-    if (auto *component = mainView->getComponent()) {
-      component->sendLookAndFeelChange();
-      component->repaint();
-    }
+  // A key from PitchNet Key. Without ARA the shared key below follows it too;
+  // with ARA nothing else would refresh this window or save the document.
+  if (mainView != nullptr) {
+    const int before = std::exchange(lastKeyArrival, KeyReceiver::revision());
+    if (!instanceTracksEnabled && before >= 0 && before != lastKeyArrival)
+      mainView->sharedKeyArrived();
   }
   // The key is shared by every track: follow a change made in any window.
   if (instanceTracksEnabled && mainView != nullptr) {
@@ -911,7 +930,11 @@ void PitchNetAudioProcessorEditor::timerCallback() {
       lastSharedKey = shared;
       if (hadKey) {
         mainView->refreshSharedKey();
-        target().refreshPersistentMacroMetadata();
+        // Every track saves the key, and the one loaded last wins, so tracks
+        // without a window have to store the change as well.
+        InstanceRegistry::get().visitOwners([](void *owner) {
+          static_cast<PitchNetAudioProcessor *>(owner)->refreshPersistentMacroMetadata();
+        });
       }
     }
   }
@@ -925,6 +948,7 @@ void PitchNetAudioProcessorEditor::timerCallback() {
         juce::jmax(1, (1000 / kRegionListRefreshHz) / interval);
     refreshAraRegionList();
     syncAraDoubles();
+    audioProcessor.reloadStaleAraCanvas();
   }
   flushAraPersist(false);
 #endif
@@ -1527,9 +1551,7 @@ void PitchNetAudioProcessorEditor::readAraGroups(
 void PitchNetAudioProcessorEditor::persistAraClip(const AraClip &clip) {
   if (clip.modification == nullptr)
     return;
-  juce::MemoryBlock archive;
-  if (audioProcessor.serializeAraRegionProject(clip.key, archive))
-    clip.modification->setProjectArchive(archive.getData(), archive.getSize());
+  audioProcessor.persistAraRegionProject(*clip.modification);
 }
 
 void PitchNetAudioProcessorEditor::setAraTrackGroup(const juce::String &trackKey,
@@ -1799,30 +1821,39 @@ void PitchNetAudioProcessorEditor::syncAraDoubles() {
       if (auto *pitchDocController = juce::ARADocumentControllerSpecialisation::
               getSpecialisedDocumentController<PitchNetDocumentController>(docController))
         if (!audioProcessor.isAraCanvasWorkerRunning()) {
-          bool requested = false;
+          bool requested = false, locked = false;
           for (const auto &[trackKey, clips] : tracks) {
             const auto group = araGroups.find(trackKey);
             const bool grouped = group != araGroups.end() && group->second.id.isNotEmpty();
             if (requested || (!grouped && araCoEditTrackKeys.count(trackKey) == 0))
               continue;
             for (const auto &clip : clips)
-              if (clip.project == nullptr && clip.region != nullptr) {
+              if (clip.project != nullptr)
+                araAnalysisTries.erase(clip.key);
+              else if (clip.region != nullptr) {
                 // REAPER lets a plug-in read a track's audio only once the
                 // song has played; until then nothing can be analysed.
                 auto *source = clip.region->getAudioModification() != nullptr
                                    ? clip.region->getAudioModification()->getAudioSource()
                                    : nullptr;
                 if (source != nullptr && !source->isSampleAccessEnabled()) {
-                  mainView->setStatusMessage(
-                      "Press Play once: the DAW lets PitchNet read the other tracks after playback.");
-                } else {
+                  locked = true;
+                  continue; // the next one may be readable already
+                }
+                // A clip that cannot be analysed must not hold up the rest.
+                if (++araAnalysisTries[clip.key] > 3)
+                  continue;
+                {
                   mainView->setStatusMessage("Analysing the other tracks...");
-                  pitchDocController->requestRegionCanvasAnalysis(clip.region);
+                  pitchDocController->requestRegionCanvasAnalysis(clip.region, &audioProcessor);
                 }
                 requested = true;
                 break;
               }
           }
+          if (locked && !requested)
+            mainView->setStatusMessage(
+                "Press Play once: the DAW lets PitchNet read the other tracks after playback.");
         }
 
   auto hasFollowingNotes = [](const Project &project) {

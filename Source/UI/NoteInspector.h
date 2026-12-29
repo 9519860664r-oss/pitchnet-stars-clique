@@ -35,22 +35,16 @@ public:
     void lookAndFeelChanged() override;
     void resized() override;
 
-    static constexpr int preferredHeight = 30;
+    static constexpr int preferredHeight = 48;
     // 48 px capsule in Stars Clique, as in the design.
-    static int preferredHeightForSkin() { return Skin::starsClique() ? 48 : preferredHeight; }
 
 private:
-    // Text button in Classic; a round icon button in Stars Clique.
+    // A round icon button.
     struct NoteOffButton : juce::TextButton
     {
         bool muted = false;
         void paintButton(juce::Graphics& g, bool hover, bool down) override
         {
-            if (!Skin::starsClique())
-            {
-                juce::TextButton::paintButton(g, hover, down);
-                return;
-            }
             const auto r = getLocalBounds().toFloat();
             g.setColour(juce::Colours::white.withAlpha(muted ? 0.30f : (hover || down) ? 0.18f : 0.12f));
             g.fillEllipse(r);
@@ -73,6 +67,7 @@ private:
                     std::function<void(const juce::String&)> onCommit);
     void showValue(Field& field, std::optional<float> value, int decimals);
     juce::String selectionSignature() const;
+    float referenceOffset() const;
 
     PianoRollComponent& pianoRoll;
     Field pitch, modulation, drift, formant, amplitude, slopeLeft, slopeRight;
@@ -82,7 +77,6 @@ private:
     }
     juce::Label hz;
     NoteOffButton noteOff;
-    juce::Label empty;
     // Never equal to a real signature, so the first refresh lays out the strip.
     juce::String lastSignature{"<none>"};
 };

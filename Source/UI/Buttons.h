@@ -29,7 +29,7 @@ public:
     void setEnabled (bool shouldBeEnabled);
     void setImage(juce::Image img);
     void setTextPosition(int x, int y);
-    // Stars Clique: draw this vector icon (see SkinIcons.h) instead of the sprite.
+    // Draw this vector icon (see SkinIcons.h) instead of the sprite.
     void setSkinIcon(const juce::String& id, SkinButtonStyle style, float size = 17.0f);
 private:
     juce::Image image;
@@ -47,7 +47,7 @@ public:
     void paintButton (juce::Graphics &g, bool shouldDrawButtonAsHighlighted, bool shouldDrawButtonAsDown) override;
     void setEnabled (bool shouldBeEnabled);
     void setImage(juce::Image img);
-    // Stars Clique: vector icons for off and on (empty = same as off).
+    // Vector icons for off and on (empty = same as off).
     void setSkinIcon(const juce::String& offId, SkinButtonStyle style,
                      float size = 17.0f, const juce::String& onId = {});
     // Plain style only: false keeps the capsule clear when switched on

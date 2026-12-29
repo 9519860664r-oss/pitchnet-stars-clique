@@ -398,7 +398,9 @@ void EditorController::setHostAudioAsync(
   auto &pool = getAnalysisPool();
   pool.removeAllJobs(false, 0);
   projectAnalysisPending = false;
-  ++projectRevision;
+  // With a result callback the open project stays, and so does its render.
+  if (!onResult)
+    ++projectRevision;
   cancelLoadingFlag.store(false);
 
   pool.addJob([this, buffer = std::move(buffer), sampleRate,

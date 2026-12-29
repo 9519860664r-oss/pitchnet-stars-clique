@@ -1,5 +1,6 @@
 #pragma once
 
+#include <utility>
 #include <vector>
 #include <cmath>
 
@@ -24,12 +25,16 @@ struct Span
  * note stretches; a previous note that ended where this one started (a
  * connected note) follows with its end. Starts never pass the note's end or
  * the previous note's start.
+ *
+ * `leads`: how far before its start (its first vowel) each note really
+ * begins, for notes that open with a sibilant. A connected note ends there.
  */
 std::vector<Span> quantizeStarts(const std::vector<Span>& notes, double gridFrames,
                                  double originFrame, double intensity,
                                  const std::vector<int>& references = {},
                                  int maxReachFrames = 0,
-                                 const std::vector<bool>& movable = {});
+                                 const std::vector<bool>& movable = {},
+                                 const std::vector<int>& leads = {});
 
 /**
  * The value a macro popup opens with, from the values the notes remember
@@ -84,14 +89,19 @@ std::vector<AlignedNote> alignToReference(const std::vector<Span>& notes,
                                           const AlignOptions& options);
 
 /**
- * Leveling: moves note levels (dB) toward the mean level of the
- * selection. `raiseQuiet` (0..1) lifts notes below the mean, `lowerLoud`
- * (0..1) lowers notes above it; neither crosses the mean. Notes shorter than
- * `minFramesForQuiet` and quieter than the mean are treated as noise and
- * left alone. Returns the gain change in dB for each note.
+ * Leveling: brings note levels (dB) into a range. Notes above `ceilingDb` are
+ * lowered to it, notes below `floorDb` raised to it; with the two equal, every
+ * note ends at that level. Left alone: notes with nothing in them (50 dB below
+ * the loudest), and quiet notes shorter than `minFramesForQuiet`, which are
+ * mostly noise. Returns the gain change in dB for each note.
  */
-std::vector<float> levelingGains(const std::vector<float>& levelsDb,
-                                 const std::vector<int>& lengthsFrames,
-                                 double raiseQuiet, double lowerLoud,
-                                 int minFramesForQuiet = 6);
+std::vector<float> rangeGains(const std::vector<float>& levelsDb,
+                              const std::vector<int>& lengthsFrames,
+                              float floorDb, float ceilingDb,
+                              int minFramesForQuiet = 6);
+
+/** The quietest and the loudest of the notes that rangeGains can move. */
+std::pair<float, float> levelRange(const std::vector<float>& levelsDb,
+                                   const std::vector<int>& lengthsFrames,
+                                   int minFramesForQuiet = 6);
 } // namespace NoteMacros

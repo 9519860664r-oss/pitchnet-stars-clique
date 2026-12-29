@@ -778,10 +778,10 @@ void SettingsComponent::updateDeviceList()
   if (shouldUseDefaultDevice && currentDevice == "CPU")
   {
 #if defined(_WIN32) && defined(USE_DIRECTML)
-    // On Windows, prefer DirectML when the runtime exposes the provider.
+    // The device that is in use until the user picks one.
     for (int i = 0; i < devices.size(); ++i)
     {
-      if (devices[i] == "DirectML")
+      if (devices[i] == "DirectML" && SettingsManager::defaultDevice() == "DirectML")
       {
         selectedIndex = i;
         currentDevice = devices[i];
@@ -816,7 +816,9 @@ void SettingsComponent::updateDeviceList()
                                       juce::dontSendNotification);
 
   // Update info for initially selected device
+  fillingDevices = true;
   comboBoxChanged(&deviceComboBox);
+  fillingDevices = false;
 }
 
 void SettingsComponent::updateGPUDeviceList(const juce::String &deviceType)
@@ -1015,7 +1017,7 @@ void SettingsComponent::loadSettings()
 void SettingsComponent::saveSettings()
 {
   // Nothing is worth writing before the stored values have been read back.
-  if (!hasLoadedSettings)
+  if (!hasLoadedSettings || fillingDevices)
     return;
 
   // The language itself is chosen in the parameter panel; this dialog only

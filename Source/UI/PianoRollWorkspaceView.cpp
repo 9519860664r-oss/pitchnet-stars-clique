@@ -6,6 +6,7 @@
 #include "../Utils/Localization.h"
 #include "BinaryData.h"
 #include "Dialogs/QuantizePitchDialog.h"
+#include "Dialogs/LevelRange.h"
 #include "Dialogs/MacroDialog.h"
 #include "../Utils/NoteMacros.h"
 #include "../Utils/NoteAmplitude.h"
@@ -24,87 +25,16 @@
 #include <limits>
 #include <memory>
 
-void PianoRollWorkspaceView::FloatingZoomSliderLookAndFeel::drawLinearSlider(
-    juce::Graphics &g,
-    int x,
-    int y,
-    int width,
-    int height,
-    float sliderPos,
-    float minSliderPos,
-    float maxSliderPos,
-    const juce::Slider::SliderStyle style,
-    juce::Slider &slider)
-{
-  juce::ignoreUnused(minSliderPos, maxSliderPos, slider);
-
-  const auto bounds = juce::Rectangle<float>(static_cast<float>(x),
-                                             static_cast<float>(y),
-                                             static_cast<float>(width),
-                                             static_cast<float>(height));
-  const auto thumbRadius = 4.5f;
-  const auto trackHeight = 2.0f;
-
-  if (style == juce::Slider::LinearVertical)
-  {
-    const auto track = juce::Rectangle<float>(
-        bounds.getCentreX() - trackHeight * 0.5f,
-        bounds.getY(),
-        trackHeight,
-        juce::jmax(0.0f, bounds.getHeight()));
-
-    g.setColour(Skin::colour(0xFF494949u));
-    g.fillRoundedRectangle(track, trackHeight * 0.5f);
-
-    const auto clampedSliderPos = juce::jlimit(track.getY() + thumbRadius,
-                                               track.getBottom() - thumbRadius,
-                                               sliderPos);
-    g.setColour(Skin::colour(0xFF9B9B9Bu));
-    g.fillEllipse(bounds.getCentreX() - thumbRadius,
-                  clampedSliderPos - thumbRadius,
-                  thumbRadius * 2.0f,
-                  thumbRadius * 2.0f);
-    return;
-  }
-
-  const auto track = juce::Rectangle<float>(bounds.getX(),
-                                           bounds.getCentreY() - trackHeight * 0.5f,
-                                           juce::jmax(0.0f, bounds.getWidth()),
-                                           trackHeight);
-
-  g.setColour(Skin::colour(0xFF494949u));
-  g.fillRoundedRectangle(track, trackHeight * 0.5f);
-
-  const auto clampedSliderPos = juce::jlimit(track.getX() + thumbRadius,
-                                             track.getRight() - thumbRadius,
-                                             sliderPos);
-  g.setColour(Skin::colour(0xFF9B9B9Bu));
-  g.fillEllipse(clampedSliderPos - thumbRadius,
-                bounds.getCentreY() - thumbRadius,
-                thumbRadius * 2.0f,
-                thumbRadius * 2.0f);
-}
-
-void PianoRollWorkspaceView::FloatingControlBackground::paint(juce::Graphics &g)
-{
-  g.setColour(Skin::colour(0xFF0D0B0Bu));
-  g.fillRoundedRectangle(getLocalBounds().toFloat(), 5.0f);
-}
-
 PianoRollWorkspaceView::PianoRollWorkspaceView(PianoRollComponent &piano)
     : pianoRoll(piano)
 {
   pianoRoll.onMacroRequested = [this](int which) { showMacro(which); };
   addAndMakeVisible(noteInspector);
   pianoCard.setPadding(0);
-  pianoCard.setCornerRadius(0.0f);
-  pianoCard.setBorderColour(juce::Colours::transparentBlack);
   pianoCard.setContentComponent(&pianoRoll);
 
   overviewCard.setPadding(0);
-  overviewCard.setCornerRadius(0.0f);
-  overviewCard.setBackgroundColour(Skin::colour(0xFF191717u));
-  overviewCard.setBorderColour(Skin::colour(0xFF0D0B0Bu));
+  overviewCard.setZone();
   overviewCard.setContentComponent(&overviewPanel);
   overviewPanel.setDrawBackground(false);
 
@@ -148,44 +78,10 @@ PianoRollWorkspaceView::PianoRollWorkspaceView(PianoRollComponent &piano)
     if (pianoRoll.onZoomChanged)
       pianoRoll.onZoomChanged(pianoRoll.getPixelsPerSecond());
   };
-  zoomXSlider.setSliderStyle(juce::Slider::LinearHorizontal);
-  zoomXSlider.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
-  zoomXSlider.setLookAndFeel(&floatingZoomSliderLookAndFeel);
-  zoomXSlider.setRange(MIN_PIXELS_PER_SECOND, MAX_PIXELS_PER_SECOND, 0.1);
-  // Even steps across a wide range: the middle of the slider is the default.
-  zoomXSlider.setSkewFactorFromMidPoint(DEFAULT_PIXELS_PER_SECOND);
-  zoomXSlider.setValue(pianoRoll.getPixelsPerSecond(),
-                       juce::dontSendNotification);
-  zoomXSlider.onValueChange = [this]()
-  {
-    pianoRoll.setPixelsPerSecond(static_cast<float>(zoomXSlider.getValue()),
-                                 true);
-    if (pianoRoll.onZoomChanged)
-      pianoRoll.onZoomChanged(pianoRoll.getPixelsPerSecond());
-  };
-
-  zoomYSlider.setSliderStyle(juce::Slider::LinearVertical);
-  zoomYSlider.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
-  zoomYSlider.setLookAndFeel(&floatingZoomSliderLookAndFeel);
-  zoomYSlider.setRange(MIN_PIXELS_PER_SEMITONE, MAX_PIXELS_PER_SEMITONE, 0.1);
-  zoomYSlider.setSkewFactorFromMidPoint(DEFAULT_PIXELS_PER_SEMITONE);
-  zoomYSlider.setValue(pianoRoll.getPixelsPerSemitone(),
-                       juce::dontSendNotification);
-  zoomYSlider.onValueChange = [this]()
-  {
-    pianoRoll.setPixelsPerSemitone(static_cast<float>(zoomYSlider.getValue()),
-                                   static_cast<float>(pianoRoll.getVisibleContentHeight()) *
-                                       0.5f);
-  };
-
-  autoZoomButton.setImage(juce::ImageFileFormat::loadFrom(
-      BinaryData::autozoom_png, static_cast<size_t>(BinaryData::autozoom_pngSize)));
-  autoZoomButton.setTooltip(TR("tooltip.vertical_auto_zoom"));
-  autoZoomButton.onClick = [this]()
-  {
-    if (onAutoZoomRequested)
-      onAutoZoomRequested();
-  };
+  zoomPad.setTooltip(TR("tooltip.zoom_pad"));
+  zoomPad.onZoom = [this](float time, float pitch) { pianoRoll.zoomAroundFocus(time, pitch); };
+  zoomPad.onPan = [this](float dx, float dy) { pianoRoll.panBy(dx, dy); };
+  zoomPad.onShowAll = [this] { pianoRoll.toggleShowAll(); };
 
   overviewToggleButton.setImage(juce::ImageFileFormat::loadFrom(
       BinaryData::thumbnail_png, static_cast<size_t>(BinaryData::thumbnail_pngSize)));
@@ -202,12 +98,9 @@ PianoRollWorkspaceView::PianoRollWorkspaceView(PianoRollComponent &piano)
 
   addAndMakeVisible(pianoCard);
   addAndMakeVisible(overviewCard);
-  addAndMakeVisible(zoomXBackground);
-  addAndMakeVisible(zoomYBackground);
-  addAndMakeVisible(autoZoomButton);
   addAndMakeVisible(overviewToggleButton);
-  addAndMakeVisible(zoomXSlider);
-  addAndMakeVisible(zoomYSlider);
+  addAndMakeVisible(zoomPad);
+  addChildComponent(loudness);
 
   overviewCard.setVisible(false);
   overviewPanel.setVisible(false);
@@ -217,8 +110,6 @@ PianoRollWorkspaceView::PianoRollWorkspaceView(PianoRollComponent &piano)
 
 PianoRollWorkspaceView::~PianoRollWorkspaceView()
 {
-  zoomXSlider.setLookAndFeel(nullptr);
-  zoomYSlider.setLookAndFeel(nullptr);
 }
 
 void PianoRollWorkspaceView::paint(juce::Graphics &g)
@@ -245,8 +136,9 @@ void PianoRollWorkspaceView::resized()
         fullBounds.getX(),
         fullBounds.getBottom() - animatedOverviewHeight,
         fullBounds.getWidth(), overviewHeight);
-    overviewBounds.removeFromLeft(thumbnailOuterHorizontalPadding);
-    overviewBounds.removeFromRight(thumbnailOuterHorizontalPadding);
+    const int side = 6;
+    overviewBounds.removeFromLeft(side);
+    overviewBounds.removeFromRight(side);
     overviewBounds.removeFromBottom(thumbnailOuterBottomPadding);
     overviewCard.setBounds(overviewBounds);
   }
@@ -255,56 +147,28 @@ void PianoRollWorkspaceView::resized()
     overviewCard.setBounds({});
   }
 
-  // Stars Clique: the inspector and the editor float with room around them.
-  if (Skin::starsClique())
-    bounds = bounds.withTrimmedLeft(6).withTrimmedRight(8).withTrimmedBottom(8).withTrimmedTop(4);
+  // The same 8 px between every two zones, 6 px to the window's edge.
+  const int besidePanel = getParentComponent() != nullptr ? getParentComponent()->getX() : 0;
+  bounds = bounds.withTrimmedLeft(juce::jlimit(2, 6, 6 - besidePanel)).withTrimmedRight(6).withTrimmedBottom(6).withTrimmedTop(3);
   // Note Inspector, above the editor.
   {
-    auto strip = bounds.removeFromTop(NoteInspector::preferredHeightForSkin());
-    strip.removeFromLeft(thumbnailOuterHorizontalPadding);
-    strip.removeFromRight(thumbnailOuterHorizontalPadding);
+    auto strip = bounds.removeFromTop(NoteInspector::preferredHeight);
     noteInspector.setBounds(strip);
-    bounds.removeFromTop(Skin::starsClique() ? 12 : 2);
+    bounds.removeFromTop(8);
   }
   pianoCard.setBounds(bounds);
 
   auto overlay = pianoCard.getBounds();
-  const int sliderBottom = overlay.getBottom() - floatingControlInset - 3;
-  const int sliderRight = overlay.getRight() - floatingControlInset;
-  const int zoomXHeight = floatingSliderThickness;
-  const int zoomXTop = sliderBottom - zoomXHeight;
-  const int zoomYLeft = sliderRight - zoomSliderWidth - 5;
-  const int controlColumnCentreX = zoomYLeft + zoomSliderWidth / 2;
-  const int thumbnailButtonX = controlColumnCentreX - thumbnailButtonSize / 2;
-
-  auto zoomXRect = juce::Rectangle<int>(
-      thumbnailButtonX - overlayControlGap - zoomSliderLength, zoomXTop,
-      zoomSliderLength, zoomXHeight);
-
-  overviewToggleButton.setBounds(
-      thumbnailButtonX,
-      zoomXRect.getY() + (zoomXHeight - thumbnailButtonSize) / 2,
-      thumbnailButtonSize, thumbnailButtonSize);
-
-  autoZoomButton.setBounds(
-      controlColumnCentreX - autoZoomButtonSize / 2,
-      overviewToggleButton.getY() - autoZoomButtonSize - overlayVerticalGap,
-      autoZoomButtonSize, autoZoomButtonSize);
-
-  auto zoomYRect = juce::Rectangle<int>(
-      zoomYLeft,
-      autoZoomButton.getY() - overlayVerticalGap - zoomSliderHeight,
-      zoomSliderWidth, zoomSliderHeight);
-
-  zoomXSlider.setBounds(zoomXRect);
-  zoomYSlider.setBounds(zoomYRect);
-
-  zoomXBg = zoomXRect.toFloat();
-  zoomYBg = zoomYRect.toFloat();
-  toggleBg = overviewToggleButton.getBounds().toFloat();
-
-  zoomXBackground.setBounds(zoomXBg.toNearestInt());
-  zoomYBackground.setBounds(zoomYBg.toNearestInt());
+  // The bottom corners: zoom pad and overview button right, loudness left.
+  auto corner = overlay.reduced(floatingControlInset).removeFromBottom(ZoomPad::size);
+  corner.removeFromRight(4); // clear of the scroll bar
+  zoomPad.setBounds(corner.removeFromRight(ZoomPad::size));
+  corner.removeFromRight(overlayControlGap);
+  overviewToggleButton.setBounds(corner.removeFromRight(thumbnailButtonSize)
+                                     .withSizeKeepingCentre(thumbnailButtonSize, thumbnailButtonSize));
+  corner.removeFromLeft(PianoRollComponent::pianoKeysWidth);
+  loudness.setBounds(corner.removeFromLeft(LoudnessReadout::width)
+                         .withSizeKeepingCentre(LoudnessReadout::width, LoudnessReadout::height));
 }
 
 void PianoRollWorkspaceView::setTrackViewModeAvailable(bool available)
@@ -325,15 +189,16 @@ void PianoRollWorkspaceView::setTrackViewMode(bool track)
 
 void PianoRollWorkspaceView::setProject(Project *project)
 {
-  dismissPitchCenterPopup();
+  dismissEditPopups();
   overviewPanel.setProject(project);
   if (project != nullptr)
     setOverviewVisible(project->thumbnailVisible);
 }
 
-void PianoRollWorkspaceView::dismissPitchCenterPopup()
+void PianoRollWorkspaceView::dismissEditPopups()
 {
-  QuantizePitchDialog::dismissPopup();
+  QuantizePitchDialog::dismissPopup(this);
+  MacroDialog::dismissPopup(this);
 }
 
 namespace
@@ -472,7 +337,7 @@ struct PitchCenterEdit
 
 void PianoRollWorkspaceView::showPitchCenterPopup()
 {
-  dismissPitchCenterPopup();
+  dismissEditPopups();
   auto* activeProject = pianoRoll.getProject();
   if (!activeProject) return;
   const bool track = pianoRoll.multiTrackEditing() && bool(getTrackPitchMacroTargets);
@@ -590,6 +455,7 @@ void PianoRollWorkspaceView::showPitchCenterPopup()
     juce::String getName() const override { return "Pitch Macro"; }
     bool requiresAudioResynthesis() const override { return false; }
     bool ownsProjectContext() const override { return trackWide; }
+    bool releaseView() override { return false; }
   private:
     std::function<void(bool)> apply;
     bool trackWide;
@@ -772,13 +638,7 @@ void PianoRollWorkspaceView::timerCallback()
   updateOverviewAnimation();
   noteInspector.refresh();
 
-  const float pps = pianoRoll.getPixelsPerSecond();
-  if (std::abs(zoomXSlider.getValue() - pps) > 0.05)
-    zoomXSlider.setValue(pps, juce::dontSendNotification);
-
-  const float ppsY = pianoRoll.getPixelsPerSemitone();
-  if (std::abs(zoomYSlider.getValue() - ppsY) > 0.05)
-    zoomYSlider.setValue(ppsY, juce::dontSendNotification);
+  zoomPad.follow(pianoRoll.getZoomLevels());
 
   // Relative to the timeline start, like the thumbnail's view state.
   const double cursorTime =
@@ -793,7 +653,7 @@ void PianoRollWorkspaceView::timerCallback()
 
 void PianoRollWorkspaceView::refreshLocalisedText()
 {
-  autoZoomButton.setTooltip(TR("tooltip.vertical_auto_zoom"));
+  zoomPad.setTooltip(TR("tooltip.zoom_pad"));
 }
 
 // ---------------------------------------------------------------------------
@@ -880,6 +740,16 @@ int sibilantTrail(const Note &note) {
                     std::max(0, note.getDurationFrames() - 1 - sibilantLead(note)));
 }
 
+// A macro popup is not modal. True while the notes it was opened for are
+// still the ones on the canvas.
+std::function<bool()> notesUnchanged(juce::Component::SafePointer<PianoRollWorkspaceView> view,
+                                     Project *project) {
+  return [view, project, data = project->getNotes().data(), size = project->getNotes().size()] {
+    return view && view->getPianoRoll().getProject() == project &&
+           project->getNotes().size() == size && project->getNotes().data() == data;
+  };
+}
+
 void restoreTiming(const std::vector<NoteTimingState> &states) {
   for (const auto &state : states)
     if (state.note) {
@@ -897,22 +767,55 @@ void PianoRollWorkspaceView::showMacro(int which) {
   else if (which == 3) showRandomDeviationsPopup();
 }
 
+namespace {
+/** One macro, one step back: the pitch first, then the timing. */
+class PitchAndTimingAction final : public UndoableAction {
+public:
+  PitchAndTimingAction(std::unique_ptr<UndoableAction> pitch, std::unique_ptr<UndoableAction> timing)
+      : pitch(std::move(pitch)), timing(std::move(timing)) {}
+  void undo() override { timing->undo(); pitch->undo(); }
+  void redo() override { pitch->redo(); timing->redo(); }
+  juce::String getName() const override { return timing->getName(); }
+  bool releaseView() override {
+    const bool first = pitch->releaseView(), second = timing->releaseView();
+    return first && second;
+  }
+
+private:
+  std::unique_ptr<UndoableAction> pitch, timing;
+};
+} // namespace
+
 void PianoRollWorkspaceView::commitTiming(Project &project,
                                           const std::vector<NoteTimingState> &before,
                                           const std::vector<NoteTimingState> &after,
-                                          const juce::String &name) {
+                                          const juce::String &name,
+                                          std::unique_ptr<UndoableAction> pitch) {
   // As the Timing Tool commits: restore, apply, record, render.
   restoreTiming(before);
   if (after.empty()) return;
+  std::vector<int> starts;
+  for (const auto &note : project.getNotes()) starts.push_back(note.getStartFrame());
   applyNoteTimingStates(project, after);
+  // Not moved by hand: the next macro may move these again.
+  auto &placed = project.getNotes();
+  for (size_t i = 0; i < placed.size() && i < starts.size(); ++i)
+    if (placed[i].getStartFrame() != starts[i])
+      placed[i].setMacroStartFrame(placed[i].getStartFrame());
   pianoRoll.invalidateBasePitchCache();
-  if (auto *undo = pianoRoll.getUndoManager())
-    undo->addAction(std::make_unique<TimingAction>(project, before, after, name));
+  if (auto *undo = pianoRoll.getUndoManager()) {
+    auto step = std::make_unique<TimingAction>(project, before, after, name);
+    if (pitch)
+      undo->addAction(std::make_unique<PitchAndTimingAction>(std::move(pitch), std::move(step)));
+    else
+      undo->addAction(std::move(step));
+  }
   if (pianoRoll.onPitchEditFinished) pianoRoll.onPitchEditFinished();
   pianoRoll.repaint();
 }
 
 void PianoRollWorkspaceView::showQuantizeTimePopup() {
+  dismissEditPopups();
   auto *project = pianoRoll.getProject();
   if (!project) return;
   const auto notes = macroNotes(*project);
@@ -941,7 +844,10 @@ void PianoRollWorkspaceView::showQuantizeTimePopup() {
     f.label = "Include hand-timed"; f.value = 0; fields.push_back(f);
   }
 
-  const auto compute = [project, notes, before, references](const MacroDialog::Values &v) {
+  // The lines on the canvas count from the song's first bar, not from the
+  // start of the recording.
+  const double origin = pianoRoll.timelineToProject(0.0) * SAMPLE_RATE / HOP_SIZE;
+  const auto compute = [project, notes, before, references, origin](const MacroDialog::Values &v) {
     restoreTiming(*before);
     const int grid = static_cast<int>(v.at("grid"));
     const double beat = framesPerBeat(*project);
@@ -962,12 +868,12 @@ void PianoRollWorkspaceView::showQuantizeTimePopup() {
       leads.push_back(sibilantLead(note));
       spans.push_back({note.getStartFrame() + leads.back(), note.getEndFrame()});
       const bool chosen = std::find(notes.begin(), notes.end(), &note) != notes.end();
-      const bool handTimed = note.getStartFrame() != note.getSrcStartFrame();
+      const bool handTimed = note.isHandTimed();
       movable.push_back(chosen && !note.isRest() && (includeManual || !handTimed));
     }
     const auto result = NoteMacros::quantizeStarts(
-        spans, useReference ? 0.0 : beat * fractions[std::clamp(grid, 0, 9)], 0.0,
-        v.at("intensity") / 100.0, refStarts, static_cast<int>(beat), movable);
+        spans, useReference ? 0.0 : beat * fractions[std::clamp(grid, 0, 9)], origin,
+        v.at("intensity") / 100.0, refStarts, static_cast<int>(beat), movable, leads);
     std::vector<NoteTimingState> after;
     for (size_t i = 0; i < order.size(); ++i)
       if (result[i].start != spans[i].start || result[i].end != spans[i].end)
@@ -976,17 +882,18 @@ void PianoRollWorkspaceView::showQuantizeTimePopup() {
   };
 
   auto safe = juce::Component::SafePointer<PianoRollWorkspaceView>(this);
+  const auto valid = notesUnchanged(safe, project);
   MacroDialog::showPopup(
       this, juce::Rectangle<int>(pianoCard.getRight(), pianoCard.getY(), 0, 0),
       "Quantize Time", fields,
-      [safe, compute](const MacroDialog::Values &v, bool) {
-        if (!safe) return;
+      [safe, compute, valid](const MacroDialog::Values &v, bool) {
+        if (!valid()) return;
         restoreTiming(compute(v)); // writes the previewed spans
         safe->pianoRoll.invalidateBasePitchCache();
         safe->pianoRoll.repaint();
       },
-      [safe, project, before, compute](bool accepted, const MacroDialog::Values &v) {
-        if (!safe) return;
+      [safe, project, before, compute, valid](bool accepted, const MacroDialog::Values &v) {
+        if (!valid()) return;
         const auto after = accepted ? compute(v) : std::vector<NoteTimingState>{};
         safe->commitTiming(*project, *before, after, "Quantize Time");
         safe->pianoRoll.invalidateBasePitchCache();
@@ -995,6 +902,7 @@ void PianoRollWorkspaceView::showQuantizeTimePopup() {
 }
 
 void PianoRollWorkspaceView::showAlignPopup() {
+  dismissEditPopups();
   auto *project = pianoRoll.getProject();
   if (!project) return;
   const auto notes = macroNotes(*project);
@@ -1088,10 +996,7 @@ void PianoRollWorkspaceView::showAlignPopup() {
   };
 
   auto safe = juce::Component::SafePointer<PianoRollWorkspaceView>(this);
-  const auto valid = [safe, project, before, data = project->getNotes().data()] {
-    return safe && safe->pianoRoll.getProject() == project &&
-           project->getNotes().size() == before->size() && project->getNotes().data() == data;
-  };
+  const auto valid = notesUnchanged(safe, project);
   MacroDialog::showPopup(
       this, juce::Rectangle<int>(pianoCard.getRight(), pianoCard.getY(), 0, 0),
       "Align to Reference", fields,
@@ -1144,9 +1049,15 @@ void PianoRollWorkspaceView::showAlignPopup() {
 }
 
 void PianoRollWorkspaceView::showLevelingPopup() {
+  dismissEditPopups();
   auto *project = pianoRoll.getProject();
   if (!project) return;
-  const auto notes = macroNotes(*project);
+  auto notes = macroNotes(*project);
+  if (notes.size() < 2) { // one note has nothing to be levelled against
+    notes.clear();
+    for (auto &note : project->getNotes())
+      if (!note.isRest()) notes.push_back(&note);
+  }
   if (notes.size() < 2) return;
 
   std::vector<float> levels, original;
@@ -1159,19 +1070,29 @@ void PianoRollWorkspaceView::showLevelingPopup() {
     original.push_back(note->getVolumeDb());
   }
 
+  // The whole recording's loudness follows the notes while they are moved.
+  const auto &audio = project->getAudioData();
+  const auto sampleAt = [&audio](int frame) {
+    return static_cast<int>(static_cast<double>(frame) * HOP_SIZE * audio.sampleRate / SAMPLE_RATE);
+  };
+  std::vector<Loudness::Region> regions;
+  for (auto *note : notes)
+    regions.push_back({sampleAt(note->getStartFrame()), sampleAt(note->getEndFrame())});
   std::vector<MacroDialog::Field> fields;
   {
-    MacroDialog::Field f; f.id = "quiet"; f.label = "Quiet notes up";
-    f.value = 0; f.suffix = " %"; fields.push_back(f);
-  }
-  {
-    MacroDialog::Field f; f.id = "loud"; f.label = "Loud notes down";
-    f.value = 0; f.suffix = " %"; fields.push_back(f);
+    MacroDialog::Field f; f.kind = MacroDialog::Field::Kind::Custom; f.id = "range";
+    f.custom = std::make_shared<LevelRange>(
+        levels, lengths,
+        audio.waveform.getNumChannels() > 0
+            ? Loudness(audio.waveform.getReadPointer(0), audio.waveform.getNumSamples(),
+                       audio.sampleRate, regions)
+            : Loudness());
+    fields.push_back(f);
   }
 
   const auto targets = [notes, levels, lengths, original](const MacroDialog::Values &v) {
-    const auto gains = NoteMacros::levelingGains(levels, lengths, v.at("quiet") / 100.0,
-                                                 v.at("loud") / 100.0);
+    const auto gains = NoteMacros::rangeGains(levels, lengths, static_cast<float>(v.at("floor")),
+                                              static_cast<float>(v.at("ceiling")));
     std::vector<float> result;
     for (size_t i = 0; i < notes.size(); ++i)
       result.push_back(original[i] <= NoteGainCurve::kDeletedNoteDb
@@ -1181,25 +1102,25 @@ void PianoRollWorkspaceView::showLevelingPopup() {
   };
 
   auto safe = juce::Component::SafePointer<PianoRollWorkspaceView>(this);
+  const auto valid = notesUnchanged(safe, project);
   MacroDialog::showPopup(
       this, juce::Rectangle<int>(pianoCard.getRight(), pianoCard.getY(), 0, 0),
       "Leveling", fields,
-      [safe, notes, targets](const MacroDialog::Values &v, bool) {
-        if (!safe) return;
+      [safe, notes, original, targets, valid](const MacroDialog::Values &v, bool) {
+        if (!valid()) return;
         const auto values = targets(v);
         for (size_t i = 0; i < notes.size(); ++i) notes[i]->setVolumeDb(values[i]);
-        safe->pianoRoll.repaint();
+        safe->pianoRoll.previewAmplitudes(notes, original);
       },
-      [safe, project, notes, original, targets](bool accepted, const MacroDialog::Values &v) {
+      [safe, project, notes, original, targets, valid](bool accepted, const MacroDialog::Values &v) {
         if (!safe) return;
+        safe->pianoRoll.previewAmplitudes({}, {});
+        if (!valid()) return;
         for (size_t i = 0; i < notes.size(); ++i) notes[i]->setVolumeDb(original[i]);
-        if (accepted) {
+        if (const auto after = targets(v); accepted && after != original) {
           // Through the amplitude path, as the amplitude handle commits.
           auto action = std::make_unique<AmplitudeAction>(
-              *project, notes, original, targets(v),
-              [safe] {
-                if (safe && safe->pianoRoll.onPitchEdited) safe->pianoRoll.onPitchEdited();
-              },
+              *project, notes, original, after, safe->pianoRoll.amplitudeCommitted(),
               "Leveling");
           action->redo();
           if (auto *undo = safe->pianoRoll.getUndoManager())
@@ -1210,6 +1131,7 @@ void PianoRollWorkspaceView::showLevelingPopup() {
 }
 
 void PianoRollWorkspaceView::showRandomDeviationsPopup() {
+  dismissEditPopups();
   // "Add Random Deviations": humanise pitch and/or timing of the
   // selected notes, light / medium / strong.
   auto *project = pianoRoll.getProject();
@@ -1261,18 +1183,23 @@ void PianoRollWorkspaceView::showRandomDeviationsPopup() {
     for (size_t i = 0; i < notes.size(); ++i) {
       const int shift = static_cast<int>(std::lround(timeDraw[i] * msFor[step] * framesPerMs));
       const int start = notes[i]->getStartFrame(), end = notes[i]->getEndFrame();
-      const int newStart = juce::jlimit(0, std::max(0, end - 1), start + shift);
+      const bool joined = i > 0 && notes[i - 1]->getEndFrame() == start;
+      const int earliest = joined ? spans[i - 1].start + 1 : 0;
+      const int newStart = juce::jlimit(earliest, std::max(earliest, end - 1), start + shift);
+      if (joined)
+        spans[i - 1].end = newStart; // legato stays legato
       spans.push_back({newStart, end});
     }
     return spansWithNeighbours(*project, notes, spans);
   };
 
   auto safe = juce::Component::SafePointer<PianoRollWorkspaceView>(this);
+  const auto valid = notesUnchanged(safe, project);
   MacroDialog::showPopup(
       this, juce::Rectangle<int>(pianoCard.getRight(), pianoCard.getY(), 0, 0),
       "Add Random Deviations", fields,
-      [safe, notes, pitchTargets, timeTargets](const MacroDialog::Values &v, bool) {
-        if (!safe) return;
+      [safe, notes, pitchTargets, timeTargets, valid](const MacroDialog::Values &v, bool) {
+        if (!valid()) return;
         const auto pitch = pitchTargets(v);
         for (size_t i = 0; i < notes.size(); ++i) {
           notes[i]->setMidiNoteFromPitchCorrection(pitch[i]);
@@ -1283,9 +1210,9 @@ void PianoRollWorkspaceView::showRandomDeviationsPopup() {
         safe->pianoRoll.invalidateBasePitchCache();
         safe->pianoRoll.repaint();
       },
-      [safe, project, notes, midis, offsets, before, pitchTargets, timeTargets](
+      [safe, project, notes, midis, offsets, before, pitchTargets, timeTargets, valid](
           bool accepted, const MacroDialog::Values &v) {
-        if (!safe) return;
+        if (!valid()) return;
         const auto pitch = pitchTargets(v);
         const auto timing = accepted ? timeTargets(v) : std::vector<NoteTimingState>{};
         for (size_t i = 0; i < notes.size(); ++i) {
@@ -1302,6 +1229,7 @@ void PianoRollWorkspaceView::showRandomDeviationsPopup() {
               oldOffset.push_back(offsets[i]);
               newMidi.push_back(pitch[i]);
             }
+          std::unique_ptr<UndoableAction> pitchStep;
           if (!changed.empty()) {
             auto rebuild = [project](const std::vector<Note *> &edited) {
               PitchCurveProcessor::rebuildBaseFromNotes(*project);
@@ -1314,11 +1242,14 @@ void PianoRollWorkspaceView::showRandomDeviationsPopup() {
               if (last >= first) project->markNoteEditDirtyRange(first, last);
             };
             auto action = std::make_unique<MultiNoteSnapToSemitoneAction>(
-                changed, oldMidi, oldOffset, newMidi, rebuild);
+                *project, changed, oldMidi, oldOffset, newMidi, rebuild);
             action->redo();
-            if (auto *undo = safe->pianoRoll.getUndoManager()) undo->addAction(std::move(action));
+            if (!timing.empty())
+              pitchStep = std::move(action);
+            else if (auto *undo = safe->pianoRoll.getUndoManager())
+              undo->addAction(std::move(action));
           }
-          safe->commitTiming(*project, *before, timing, "Add Random Deviations");
+          safe->commitTiming(*project, *before, timing, "Add Random Deviations", std::move(pitchStep));
           if (!changed.empty() && timing.empty()) {
             safe->pianoRoll.invalidateBasePitchCache();
             if (safe->pianoRoll.onPitchEdited) safe->pianoRoll.onPitchEdited();

@@ -106,6 +106,9 @@ public:
   virtual Vocoder *getVocoder() const = 0;
   virtual void bindBackendController(EditorController *controller) = 0;
   virtual void bindUndoManager(PitchUndoManager *manager) = 0;
+  /** Closes edit popups and takes back previews and drags, while the project
+      they belong to is still in place. */
+  virtual void endTransientEdits() = 0;
   virtual MainViewViewportState getViewportState() const = 0;
   virtual void restoreViewportState(const MainViewViewportState &state) = 0;
   virtual bool hasAnalyzedProject() const = 0;
@@ -179,6 +182,10 @@ public:
   /** The key, A4, custom scale or key changes (shared by every track)
       changed, maybe in another window: re-read and redraw. */
   virtual void refreshSharedKey() {}
+
+  /** The shared key was set from outside this window (PitchNet Key): show it
+      and have the host save it. */
+  virtual void sharedKeyArrived() {}
   /** The window's own track switched on or off for editing (Edit). */
   virtual void setOwnTrackEditable(bool) {}
   /** Editing Mix Fader (hosts without ARA): show it, and hear about moves. */

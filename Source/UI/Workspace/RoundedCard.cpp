@@ -1,4 +1,5 @@
 #include "RoundedCard.h"
+#include "../../Utils/UI/Skin.h"
 
 RoundedCard::RoundedCard()
 {
@@ -7,23 +8,8 @@ RoundedCard::RoundedCard()
 
 void RoundedCard::paint(juce::Graphics& g)
 {
-    auto bounds = getLocalBounds().toFloat();
-
-    // Flat background fill (no gradient — modern, clean)
-    g.setColour(backgroundColour);
-    g.fillRoundedRectangle(bounds, cornerRadius);
-
-    // Single clean border
-    g.setColour(borderColour.withAlpha(0.55f));
-    g.drawRoundedRectangle(bounds.reduced(0.5f), cornerRadius, 1.0f);
-}
-
-void RoundedCard::paintOverChildren(juce::Graphics& g)
-{
-    // Clean border on top for consistent rounded edge clipping
-    auto bounds = getLocalBounds().toFloat();
-    g.setColour(borderColour.withAlpha(0.55f));
-    g.drawRoundedRectangle(bounds.reduced(0.5f), cornerRadius, 1.0f);
+    if (zone)
+        Skin::paintZone(g, getLocalBounds());
 }
 
 void RoundedCard::resized()

@@ -48,6 +48,8 @@ AudioFileManager::AudioFileManager() {
           formatManager.createReaderFor(task.file));
       if (reader == nullptr || (task.cancelFlag && task.cancelFlag->load()) ||
           isShuttingDown.load()) {
+        if (task.onFailed && !isShuttingDown.load())
+          juce::MessageManager::callAsync(task.onFailed);
         finishTask();
         continue;
       }
@@ -230,13 +232,14 @@ void AudioFileManager::showExportDialog(
 
 void AudioFileManager::loadAudioFileAsync(const juce::File &file,
                                           ProgressCallback onProgress,
-                                          LoadCompleteCallback onComplete) {
+                                          LoadCompleteCallback onComplete,
+                                          std::function<void()> onFailed) {
   auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
 
   {
     std::lock_guard<std::mutex> lock(queueMutex);
     loadQueue.push_back(LoadTask{file, std::move(onProgress),
-                                 std::move(onComplete), cancelFlag});
+                                 std::move(onComplete), std::move(onFailed), cancelFlag});
   }
   queueCv.notify_one();
 }

@@ -1,5 +1,6 @@
 // Quantize Time, align-to-reference and leveling arithmetic.
 
+#include "../Source/Utils/Loudness.h"
 #include "../Source/Utils/NoteMacros.h"
 #include "../Source/Utils/DoubleTuning.h"
 #include "TestAssert.h"
@@ -32,6 +33,15 @@ int main() {
     CHECK(m[0].start == 0 && m[0].end == 20 && m[1].start == 20);
     CHECK(m[2].start == 40);
     // Never past the note's own end.
+    // Two notes on one grid line: the second stays behind the first.
+    std::vector<Span> close{{8, 14}, {14, 40}};
+    const auto k = quantizeStarts(close, 20.0, 0.0, 1.0);
+    CHECK(k[0].start < k[1].start && k[1].start < k[1].end && k[0].end <= k[1].start);
+    // A note with a sibilant in front: its vowel goes to the line, and the
+    // joined note before it still ends where the sibilant begins.
+    std::vector<Span> sung{{0, 19}, {23, 40}};
+    const auto l = quantizeStarts(sung, 10.0, 0.0, 1.0, {}, 0, {}, {0, 4});
+    CHECK(l[1].start == 20 && l[0].end == 16);
     std::vector<Span> tiny{{18, 19}};
     CHECK(quantizeStarts(tiny, 10.0, 0.0, 1.0)[0].start == 18);
   }
@@ -76,18 +86,56 @@ int main() {
     CHECK(f[0].reference == -1 && f[0].span.start == 300);
   }
 
-  // Leveling toward the mean; short quiet notes are left alone.
+  // Leveling into a range.
   {
-    std::vector<float> levels{-20.0f, -10.0f, -30.0f};
-    std::vector<int> lengths{10, 10, 2};
-    const auto g = levelingGains(levels, lengths, 1.0, 1.0);
-    // Mean of -20,-10,-30 weighted 10,10,2 = (-200-100-60)/22 = -16.36
-    CHECK(std::abs(g[0] - 3.636f) < 0.01f);  // raised to the mean
-    CHECK(std::abs(g[1] + 6.364f) < 0.01f);  // lowered to the mean
-    CHECK(g[2] == 0.0f);                       // short and quiet
-    const auto half = levelingGains(levels, lengths, 0.5, 0.0);
-    CHECK(std::abs(half[0] - 1.818f) < 0.01f && half[1] == 0.0f);
-    CHECK(levelingGains({-12.0f}, {10}, 1.0, 1.0)[0] == 0.0f);
+    const std::vector<float> levels{-20.0f, -10.0f, -30.0f, -28.0f, -120.0f};
+    const std::vector<int> lengths{10, 10, 2, 10, 30};
+    const auto range = levelRange(levels, lengths);
+    CHECK(range.first == -28.0f && range.second == -10.0f); // without the short and the empty one
+    const auto none = rangeGains(levels, lengths, range.first, range.second);
+    for (const float g : none) CHECK(g == 0.0f);
+    const auto some = rangeGains(levels, lengths, -24.0f, -14.0f);
+    CHECK(some[0] == 0.0f && some[1] == -4.0f && some[2] == 0.0f && some[3] == 4.0f && some[4] == 0.0f);
+    const auto even = rangeGains(levels, lengths, -18.0f, -18.0f); // the lines meet
+    for (size_t i : {0, 1, 3}) CHECK(levels[i] + even[i] == -18.0f);
+    CHECK(even[2] == 0.0f && even[4] == 0.0f);
+    CHECK(rangeGains({}, {}, 0.0f, 0.0f).empty());
+  }
+
+  // LUFS, RMS and peak: BS.1770's own reference tone, and note gains.
+  for (const int rate : {44100, 48000})
+  {
+    std::vector<float> tone(static_cast<size_t>(rate * 10));
+    for (size_t i = 0; i < tone.size(); ++i)
+      tone[i] = static_cast<float>(std::pow(10.0, -23.0 / 20.0) * std::sin(2.0 * 3.14159265358979 * 997.0 * static_cast<double>(i) / rate));
+    const Loudness meter(tone.data(), static_cast<int>(tone.size()), rate, {{0, rate * 5}, {rate * 5, rate * 10}});
+    const auto plain = meter.measure({});
+    CHECK(std::abs(plain.lufs + 23.0) < 0.05);
+    CHECK(std::abs(plain.rms + 26.01) < 0.05 && std::abs(plain.peak + 23.0) < 0.05);
+    CHECK(std::abs(meter.measure({6.0f, 6.0f}).lufs + 17.0) < 0.05);
+    CHECK(std::abs(meter.measure({-60.0f, 0.0f}).lufs + 23.0) < 0.3); // the silenced half is gated out
+    CHECK(std::abs(meter.measure({3.0f, 0.0f}).peak + 20.0) < 0.05);
+  }
+  CHECK(Loudness().measure({}).lufs == Loudness::kNone);
+  {
+    // Following an edited recording gives the same as reading it anew.
+    std::vector<float> sound(44100 * 12 + 300);
+    for (size_t i = 0; i < sound.size(); ++i)
+      sound[i] = static_cast<float>(0.3 * std::sin(static_cast<double>(i) * 0.06) * std::sin(static_cast<double>(i) * 0.0002));
+    const auto same = [&](const Loudness &followed) {
+      const auto a = followed.measure({}), b = Loudness(sound.data(), static_cast<int>(sound.size()), 44100, {}).measure({});
+      return std::abs(a.lufs - b.lufs) < 1e-6 && std::abs(a.rms - b.rms) < 1e-6 && a.peak == b.peak;
+    };
+    Loudness meter;
+    const auto update = [&](int budget) { return meter.update(sound.data(), static_cast<int>(sound.size()), 44100, budget); };
+    CHECK(update(5) && !same(meter) && update(5) && update(5) && !update(5) && same(meter));
+    for (size_t i = 100000; i < 108000; ++i) sound[i] *= 2.5f;
+    CHECK(update(5) && same(meter) && !update(5));
+    sound.resize(44100 * 7 + 10); // a shorter take
+    while (update(5)) {}
+    CHECK(same(meter));
+    sound.clear();
+    CHECK(update(5) && meter.measure({}).lufs == Loudness::kNone && !update(5));
   }
 
   // Correct Pitch popup value: what the notes keep, or 0.

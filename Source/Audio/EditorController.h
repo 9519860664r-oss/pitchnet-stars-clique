@@ -72,6 +72,7 @@ public:
   bool isSelectedPitchDetectorLoaded() const;
   bool isInferenceBusy() const;
   bool isLoading() const { return isLoadingAudio.load(); }
+  bool isLoadCancelled() const { return cancelLoadingFlag.load(); }
 
   using ProgressCallback =
       std::function<void(double, const juce::String &)>;

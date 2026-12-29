@@ -272,8 +272,9 @@ bool RealtimePitchProcessor::renderBlock(
     for (int ch = 0; ch < channelsToCopy; ++ch) {
       output.copyFrom(ch, 0, processedBuffer, ch, static_cast<int>(posSamples),
                       toCopy);
-      if (toCopy < numSamples)
-        output.clear(ch, toCopy, numSamples - toCopy);
+      // Past the end of the take the track goes on as it came in.
+      if (toCopy < numSamples && &input != &output)
+        output.copyFrom(ch, toCopy, input, ch, toCopy, numSamples - toCopy);
     }
 
     for (int ch = channelsToCopy; ch < numChannels; ++ch)

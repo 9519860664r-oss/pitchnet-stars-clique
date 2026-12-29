@@ -23,7 +23,9 @@ void showPopup(juce::Component *parent,
                std::function<void()> onRefreshPreview);
 
 // Cancels the active preview, if any, and removes its popup.
-void dismissPopup();
+// `within`: only a popup shown inside that component, so one window never
+// closes the popup of another.
+void dismissPopup(const juce::Component* within = nullptr);
 
 // Test scripts: set the open popup's values and press OK.
 void setAndAccept(float pitchCenter, bool snapToScale);

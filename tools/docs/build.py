@@ -70,7 +70,7 @@ def render(page, out, mode, size=None):
         src = os.path.join(tmpdir, 'page.html')
         with open(src, 'w', encoding='utf-8') as f:
             f.write(html)
-        args = [edge(), '--headless=new', '--disable-gpu', '--no-first-run',
+        args = [edge(), '--headless', '--disable-extensions', '--no-first-run',
                 '--user-data-dir=' + os.path.join(tmpdir, 'profile'),
                 '--hide-scrollbars', '--run-all-compositor-stages-before-draw',
                 '--virtual-time-budget=4000']

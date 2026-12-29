@@ -15,22 +15,6 @@ constexpr float inactiveBorderAlpha = 0.3f;
 
 const juce::Colour activeFill{0xFF353535u};
 const juce::Colour inactiveText{0xFF9A9A9Au};
-const juce::Colour referenceGrey{0xFFB4B4B4u};
-const juce::Colour transferRed{0xFFE5484Du};
-
-// A small horizontal note blob, the icon for Edit / Reference.
-void drawBlob(juce::Graphics& g, juce::Rectangle<float> slot, juce::Colour colour,
-              bool filled, bool hovered)
-{
-    const auto blob = slot.withSizeKeepingCentre(16.0f, 9.0f);
-    if (filled)
-    {
-        g.setColour(colour);
-        g.fillRoundedRectangle(blob, 4.5f);
-    }
-    g.setColour(colour.withAlpha(filled ? 1.0f : (hovered ? 0.9f : 0.55f)));
-    g.drawRoundedRectangle(blob.reduced(0.5f), 4.5f, 1.3f);
-}
 
 void drawStar(juce::Graphics& g, juce::Point<float> centre, float radius,
               juce::Colour colour)
@@ -97,6 +81,29 @@ public:
 };
 } // namespace
 
+void TrackListPanel::GlowSlider::paint(juce::Graphics& g)
+{
+    const auto area = getLocalBounds().toFloat();
+    const float x = getPositionOfValue(getValue()), y = area.getCentreY();
+    const auto line = area.reduced(5.0f, 0.0f).withSizeKeepingCentre(area.getWidth() - 10.0f, 6.0f);
+    const auto light = [&](float alpha) { return Skin::blue.withAlpha(alpha); };
+
+    g.setColour(juce::Colour(0xFF120A20u));
+    g.fillRoundedRectangle(line, 3.0f);
+
+    // The point's light, inside the line only, fading out to both ends.
+    juce::ColourGradient along(light(0.0f), line.getX() - 1.0f, y, light(0.0f), line.getRight() + 1.0f, y, false);
+    const float at = juce::jlimit(0.02f, 0.98f, (x - line.getX() + 1.0f) / (line.getWidth() + 2.0f));
+    along.addColour(at * 0.5f, light(0.10f));
+    along.addColour(at, light(0.42f));
+    along.addColour(at + (1.0f - at) * 0.5f, light(0.10f));
+    g.setGradientFill(along);
+    g.fillRoundedRectangle(line, 3.0f);
+
+    g.setColour(Skin::blue);
+    g.fillEllipse(juce::Rectangle<float>(12.0f, 12.0f).withCentre({x, y}));
+}
+
 TrackListPanel::TrackListPanel()
 {
     setOpaque(false);
@@ -150,9 +157,7 @@ juce::Rectangle<int> TrackListPanel::spreadRowBounds() const
 
 juce::Rectangle<int> TrackListPanel::mixRowBounds() const
 {
-    if (Skin::starsClique())
-        return {0, spreadRowBounds().getBottom() + 8, getWidth(), editingMixAvailable ? 84 : 0};
-    return {0, spreadRowBounds().getBottom() + 4, getWidth(), editingMixAvailable ? 46 : 0};
+    return {0, spreadRowBounds().getBottom() + 8, getWidth(), editingMixAvailable ? 84 : 0};
 }
 
 void TrackListPanel::refreshLocalisedText()
@@ -186,7 +191,7 @@ juce::Colour TrackListPanel::colourFor(const MainViewTrackEntry& track) const
 
 int TrackListPanel::rowH()
 {
-    return Skin::starsClique() ? 52 : rowHeight;
+    return 52;
 }
 
 int TrackListPanel::rowsHeight() const
@@ -201,7 +206,7 @@ int TrackListPanel::rowsHeight() const
 
 juce::Rectangle<int> TrackListPanel::switchRowBounds() const
 {
-    return {0, rowsHeight() + groupsHeight() + (Skin::starsClique() ? 16 : switchGap), getWidth(),
+    return {0, rowsHeight() + groupsHeight() + 16, getWidth(),
             switchRowHeight};
 }
 
@@ -435,7 +440,7 @@ juce::Rectangle<int> TrackListPanel::roleMarkBounds(int row) const
     const auto& track = tracks[static_cast<size_t>(row)];
     if (track.groupId.isEmpty() || track.role == 0)
         return {};
-    int x = Skin::starsClique() ? 12 : 6;
+    int x = 12;
     if (track.ownWindow)
         x += 12 + 6;
     return {x - 3, row * (rowH() + rowGap), 14 + 6, rowH()};
@@ -445,9 +450,8 @@ void TrackListPanel::paintGroups(juce::Graphics& g)
 {
     if (!groupsAvailable())
         return;
-    const bool sc = Skin::starsClique();
-    const auto text = sc ? juce::Colour(0xFFF1E6FFu) : APP_COLOR_TEXT_PRIMARY;
-    const auto muted = sc ? juce::Colour(0xFFB9A6DCu) : APP_COLOR_TEXT_MUTED;
+    const auto text = juce::Colour(0xFFF1E6FFu);
+    const auto muted = juce::Colour(0xFFB9A6DCu);
     const int top = rowsHeight() + groupGap;
     g.setColour(text);
     g.setFont(AppFont::getFont(13.0f).boldened());
@@ -467,8 +471,8 @@ void TrackListPanel::paintGroups(juce::Graphics& g)
         const auto& group = groups[i];
         const auto box = groupBounds(static_cast<int>(i));
         const auto colour = groupColour(group.id);
-        g.setColour(sc ? juce::Colours::black.withAlpha(0.16f) : Skin::colour(0xFF1E1E1Eu));
-        g.fillRoundedRectangle(box.toFloat(), sc ? 14.0f : 6.0f);
+        g.setColour(juce::Colours::black.withAlpha(0.16f));
+        g.fillRoundedRectangle(box.toFloat(), 14.0f);
         g.setColour(colour);
         g.fillRoundedRectangle(box.toFloat().withWidth(4.0f).reduced(0.0f, 8.0f), 2.0f);
         auto line = box.reduced(12, 6).removeFromTop(22);
@@ -514,7 +518,9 @@ void TrackListPanel::showRowMenu(int row)
     menu.addItem(1, others.empty() ? "Make lead" : "Make lead, selected tracks as its doubles");
     juce::PopupMenu addTo;
     for (size_t i = 0; i < groups.size(); ++i)
-        addTo.addItem(100 + static_cast<int>(i), groups[i].leadName);
+        // A lead cannot double itself.
+        if (groups[i].id != tracks[static_cast<size_t>(row)].groupId || tracks[static_cast<size_t>(row)].role != 1)
+            addTo.addItem(100 + static_cast<int>(i), groups[i].leadName);
     menu.addSubMenu("Add as double to", addTo, !groups.empty());
     menu.addItem(2, "Remove from group", tracks[static_cast<size_t>(row)].groupId.isNotEmpty());
     menu.addSeparator();
@@ -538,8 +544,23 @@ void TrackListPanel::showRowMenu(int row)
                                {
                                    std::vector<juce::String> keys = others;
                                    keys.push_back(key);
+                                   // The callbacks can rebuild the lists.
+                                   const auto id = safe->groups[index].id;
+                                   const auto before = safe->tracks;
                                    for (const auto& k : keys)
-                                       cb.addToGroup(k, safe->groups[index].id);
+                                   {
+                                       const auto track = std::find_if(before.begin(), before.end(),
+                                           [&k](const auto& t) { return t.key == k; });
+                                       if (track != before.end() && track->role == 1 && track->groupId.isNotEmpty())
+                                       {
+                                           if (track->groupId == id)
+                                               continue;
+                                           if (cb.removeFromGroup)
+                                               cb.removeFromGroup(k);
+                                       }
+                                       if (safe != nullptr)
+                                           cb.addToGroup(k, id);
+                                   }
                                }
                            }
                        });
@@ -547,9 +568,7 @@ void TrackListPanel::showRowMenu(int row)
 
 juce::Rectangle<int> TrackListPanel::switchLabelBounds() const
 {
-    if (Skin::starsClique()) // label left, switch right
-        return switchRowBounds().withTrimmedLeft(4).withTrimmedRight(switchWidth + 4);
-    return switchRowBounds().withTrimmedLeft(switchLabelX);
+    return switchRowBounds().withTrimmedLeft(4).withTrimmedRight(switchWidth + 4);
 }
 
 juce::Rectangle<int> TrackListPanel::slotBounds(int row, Element element) const
@@ -569,31 +588,13 @@ juce::Rectangle<int> TrackListPanel::slotBounds(int row, Element element) const
     }
     if (index < 0)
         return {};
-    if (Skin::starsClique())
-    {
-        // Design: 28 x 16 pills and a 14 px ring, 9 px apart, 12 px inset.
-        int right = getWidth() - 12;
-        const int widths[] = {hasTransfer ? 14 : 28, 28, 28};
-        for (int k = 0; k < index; ++k)
-            right -= widths[k] + 9;
-        const int w = (element == Element::Transfer) ? 14 : 28;
-        return {right - w - 4, rowY, w + 8, rowH()};
-    }
-    const int right = getWidth() - slotsRightInset - index * slotWidth;
-    return {right - slotWidth, rowY, slotWidth, rowHeight};
-}
-
-void TrackListPanel::lookAndFeelChanged()
-{
-    const bool sc = Skin::starsClique();
-    editingMix.setColour(juce::Slider::trackColourId, sc ? juce::Colour(0xFFC084FCu) : APP_COLOR_PRIMARY);
-    editingMix.setColour(juce::Slider::thumbColourId, sc ? juce::Colour(0xFFF3E8FFu) : APP_COLOR_PRIMARY);
-    editingMix.setColour(juce::Slider::backgroundColourId,
-                         sc ? juce::Colours::white.withAlpha(0.14f) : APP_COLOR_SURFACE_ALT);
-    resized();
-    if (onPreferredHeightChanged)
-        onPreferredHeightChanged();
-    repaint();
+    // Design: 28 x 16 pills and a 14 px ring, 9 px apart, 12 px inset.
+    int right = getWidth() - 12;
+    const int widths[] = {hasTransfer ? 14 : 28, 28, 28};
+    for (int k = 0; k < index; ++k)
+        right -= widths[k] + 9;
+    const int w = (element == Element::Transfer) ? 14 : 28;
+    return {right - w - 4, rowY, w + 8, rowH()};
 }
 
 void TrackListPanel::resized()
@@ -621,27 +622,13 @@ void TrackListPanel::resized()
             timingSliders[i]->setBounds(timingRow.withTrimmedLeft(72).withTrimmedRight(40));
         }
     }
-    if (Skin::starsClique())
-    {
-        auto onRight = [this](juce::Rectangle<int> r) {
-            return r.removeFromRight(switchWidth).withSizeKeepingCentre(switchWidth, 24);
-        };
-        useDawColourToggle.setBounds(onRight(switchRowBounds()));
-        spreadToggle.setBounds(onRight(spreadRowBounds()));
-        // Inside the dark box: title, slider, captions.
-        editingMix.setBounds(mixRowBounds().reduced(10, 0).withTrimmedTop(30).withHeight(22));
-        return;
-    }
-    const auto row = switchRowBounds();
-    // Nudged 3px left of the content edge; the switch is drawn 4px inside
-    // the toggle's bounds, so nothing is clipped.
-    useDawColourToggle.setBounds(row.withWidth(switchWidth)
-                                     .withSizeKeepingCentre(switchWidth, 24)
-                                     .translated(-3, 0));
-    spreadToggle.setBounds(spreadRowBounds().withWidth(switchWidth)
-                               .withSizeKeepingCentre(switchWidth, 24)
-                               .translated(-3, 0));
-    editingMix.setBounds(mixRowBounds().withTrimmedTop(20).reduced(2, 0));
+    auto onRight = [this](juce::Rectangle<int> r) {
+        return r.removeFromRight(switchWidth).withSizeKeepingCentre(switchWidth, 24);
+    };
+    useDawColourToggle.setBounds(onRight(switchRowBounds()));
+    spreadToggle.setBounds(onRight(spreadRowBounds()));
+    // Title, slider, captions.
+    editingMix.setBounds(mixRowBounds().reduced(8, 0).withTrimmedTop(30).withHeight(22));
 }
 
 int TrackListPanel::rowAt(juce::Point<int> position) const
@@ -929,9 +916,6 @@ int TrackListPanel::getPreferredHeight() const
     return mixRowBounds().getBottom() + 4;
 }
 
-// Edit switch colour, the same on every track.
-static const juce::Colour editBlue{0xFF4FC3F7};
-
 void TrackListPanel::paintStarsCliqueSettings(juce::Graphics& g)
 {
     const auto text = juce::Colour(0xFFF1E6FFu);
@@ -944,16 +928,17 @@ void TrackListPanel::paintStarsCliqueSettings(juce::Graphics& g)
                      juce::Justification::centredLeft, 2, 1.0f);
     if (!editingMixAvailable)
         return;
-    const auto box = mixRowBounds().toFloat();
-    g.setColour(juce::Colours::black.withAlpha(0.16f));
-    g.fillRoundedRectangle(box, 18.0f);
-    auto inner = mixRowBounds().reduced(14, 12);
-    g.setFont(AppFont::getFont(12.0f).boldened());
-    g.setColour(juce::Colour(0xFFE2C8FFu));
+    // A darker violet plate, deeper at the top.
+    const auto plate = mixRowBounds().toFloat();
+    g.setGradientFill(juce::ColourGradient::vertical(juce::Colour(0x8C12071Fu), plate.getY(),
+                                                     juce::Colour(0x4D2A1250u), plate.getBottom()));
+    g.fillRoundedRectangle(plate, 12.0f);
+    g.setColour(text);
+    auto inner = mixRowBounds().reduced(14, 10);
     g.drawText("Editing Mix", inner.removeFromTop(16), juce::Justification::centredLeft);
     const auto captions = inner.removeFromBottom(14);
-    g.setFont(AppFont::getFont(11.0f));
-    g.setColour(juce::Colour(0xFFD2BFF0u));
+    g.setFont(AppFont::getFont(12.0f));
+    g.setColour(juce::Colour(0xFFA99BC4u));
     g.drawText("Edited", captions, juce::Justification::centredLeft);
     g.drawText("+ Ref", captions, juce::Justification::centred);
     g.drawText("All", captions, juce::Justification::centredRight);
@@ -962,31 +947,7 @@ void TrackListPanel::paintStarsCliqueSettings(juce::Graphics& g)
 void TrackListPanel::paint(juce::Graphics& g)
 {
     paintGroups(g);
-    if (Skin::starsClique())
-        paintStarsCliqueSettings(g);
-    else
-    {
-    // Switch label, wrapped to two lines if the panel is too narrow for one.
-    // Same 14px as the switch labels DarkLookAndFeel draws in the right panel.
-    g.setFont(AppFont::getFont(14.0f));
-    g.setColour(APP_COLOR_TEXT_PRIMARY);
-    g.drawFittedText(TR("panel.use_daw_track_color"), switchLabelBounds(),
-                     juce::Justification::centredLeft, 2, 1.0f);
-    g.drawFittedText("Spread unison tracks", spreadRowBounds().withTrimmedLeft(switchLabelX),
-                     juce::Justification::centredLeft, 2, 1.0f);
-    if (editingMixAvailable)
-    {
-        const auto mix = mixRowBounds();
-        g.setFont(AppFont::getFont(12.0f));
-        g.setColour(APP_COLOR_TEXT_MUTED);
-        const auto labels = mix.withHeight(18);
-        g.drawText("Edited", labels, juce::Justification::centredLeft);
-        g.drawText("+ Ref", labels, juce::Justification::centred);
-        g.drawText("All", labels, juce::Justification::centredRight);
-        g.setFont(AppFont::getFont(14.0f));
-        g.setColour(APP_COLOR_TEXT_PRIMARY);
-    }
-    }
+    paintStarsCliqueSettings(g);
 
     const auto font = AppFont::getFont(13.0f);
     g.setFont(font);
@@ -1009,45 +970,15 @@ void TrackListPanel::paint(juce::Graphics& g)
         const auto row = juce::Rectangle<int>(0, i * (rowH() + rowGap), getWidth(), rowH());
         const auto rowF = row.toFloat().reduced(borderThickness * 0.5f);
 
-        const bool sc = Skin::starsClique();
-        if (sc)
-        {
-            // Glass rows: the window's own track lighter, with a soft
-            // lavender edge.
-            const float corner = 18.0f;
-            const bool hover = i == hoverRow && hoverElement == Element::Row;
-            if (isSelected)
-            {
-                g.setColour(juce::Colour(0xFFC084FCu).withAlpha(0.20f * Skin::glowLevel));
-                g.fillRoundedRectangle(rowF.expanded(2.0f), corner + 2.0f);
-            }
-            g.setColour(Skin::glass(isSelected ? 0.13f : hover ? 0.08f : 0.05f));
-            g.fillRoundedRectangle(rowF, corner);
-            g.setColour(isSelected ? juce::Colour(0xFFE9D5FFu).withAlpha(0.55f * Skin::glassLevel) : Skin::glass(0.11f));
-            g.drawRoundedRectangle(rowF, corner, 1.0f);
-        }
-        else
-        {
-            if (isSelected)
-            {
-                g.setColour(activeFill);
-                g.fillRoundedRectangle(rowF, rowCorner);
-            }
-            else if (i == hoverRow && hoverElement == Element::Row)
-            {
-                g.setColour(activeFill.withAlpha(0.5f));
-                g.fillRoundedRectangle(rowF, rowCorner);
-            }
-
-            g.setColour(isSelected ? colour : colour.withAlpha(inactiveBorderAlpha));
-            g.drawRoundedRectangle(rowF, rowCorner, borderThickness);
-        }
+        const bool hover = i == hoverRow && hoverElement == Element::Row;
+        g.setColour(juce::Colours::white.withAlpha(isSelected || isActive ? 0.09f : hover ? 0.05f : 0.0f));
+        g.fillRoundedRectangle(rowF, 12.0f);
 
         // Marks before the name: a window for this window's own track, a
         // star for a group's lead, "D" for a double; a stripe in the group's
         // colour down the row's left edge.
-        const auto markColour = sc ? juce::Colours::white : isActive ? colour : inactiveText;
-        int markX = row.getX() + (sc ? 12 : 6);
+        const auto markColour = juce::Colours::white;
+        int markX = row.getX() + 12;
         const auto markArea = [&](int width) {
             const auto area = juce::Rectangle<float>(static_cast<float>(markX), rowF.getY(),
                                                      static_cast<float>(width), rowF.getHeight());
@@ -1062,7 +993,7 @@ void TrackListPanel::paint(juce::Graphics& g)
         {
             g.setColour(groupColour(track.groupId));
             g.fillRoundedRectangle(rowF.withWidth(3.5f).reduced(0.0f, rowF.getHeight() * 0.22f)
-                                       .translated(sc ? 3.0f : 1.5f, 0.0f), 1.75f);
+                                       .translated(3.0f, 0.0f), 1.75f);
         }
         if (track.ownWindow)
             drawWindowMark(g, markArea(12), markColour);
@@ -1079,101 +1010,55 @@ void TrackListPanel::paint(juce::Graphics& g)
             g.setFont(AppFont::getFont(10.0f).boldened());
             g.drawText("D", area.toNearestInt(), juce::Justification::centred);
         }
-        int textLeft = juce::jmax(markX - row.getX(), sc ? 33 : textInsetX);
+        int textLeft = juce::jmax(markX - row.getX(), 33);
 
         // Name, up to the first button.
         const auto firstSlot = slotBounds(i, Element::Edit);
-        if (sc)
-        {
-            g.setColour(isSelected || isActive ? juce::Colours::white : juce::Colour(0xFFE6D8FAu));
-            g.setFont(AppFont::getFont(14.0f).boldened());
-        }
-        else
-            g.setColour(isActive ? colour : inactiveText);
+        g.setColour(isSelected || isActive ? juce::Colours::white : juce::Colour(0xFFE6D8FAu));
+        g.setFont(AppFont::getFont(14.0f).boldened());
         g.drawText(track.name,
                    row.withTrimmedLeft(textLeft).withRight(firstSlot.getX() - 2),
                    juce::Justification::centredLeft, true);
 
-        if (sc)
-        {
-            // Design: Edit = blue pill, Ghost = white pill, Transfer = pink ring.
-            const bool editOn = onTrackEditAdded ? track.coEdited : (isActive || track.coEdited);
-            const auto blue = juce::Colour(0xFF67D4FFu);
-            auto pill = [&](Element element, juce::Colour c, bool on, float onAlpha, float offAlpha) {
-                const auto r = slotBounds(i, element).toFloat().withSizeKeepingCentre(28.0f, 16.0f);
-                const bool hv = i == hoverRow && hoverElement == element;
-                if (on)
-                {
-                    if (c == blue)
-                    {
-                        g.setColour(blue.withAlpha(0.30f * Skin::glowLevel));
-                        g.fillRoundedRectangle(r.expanded(2.0f), 10.0f);
-                    }
-                    g.setColour(c.withAlpha(onAlpha));
-                    g.fillRoundedRectangle(r, 8.0f);
-                }
-                else
-                {
-                    g.setColour(c.withAlpha(hv ? juce::jmin(1.0f, offAlpha + 0.3f) : offAlpha));
-                    g.drawRoundedRectangle(r.reduced(1.0f), 7.0f, 2.0f);
-                }
-            };
-            pill(Element::Edit, blue, editOn, 1.0f, 1.0f);
-            pill(Element::Reference, juce::Colours::white, track.pinned, 0.72f, 0.40f);
-            if (track.transferAvailable)
-            {
-                const auto pink = juce::Colour(0xFFFF6B9Au);
-                const auto dot = slotBounds(i, Element::Transfer).toFloat().withSizeKeepingCentre(14.0f, 14.0f);
-                if (track.transferActive)
-                {
-                    g.setColour(pink.withAlpha(0.35f));
-                    g.fillEllipse(dot.expanded(3.0f));
-                }
-                g.setColour(pink);
-                if (track.transferArmed)
-                    g.fillEllipse(dot);
-                else
-                    g.drawEllipse(dot.reduced(1.0f), 2.0f);
-            }
-            g.setFont(font);
-            continue;
-        }
-
-        const auto hovered = [&](Element element) {
-            return i == hoverRow && hoverElement == element;
-        };
-
-        // Edit: light blue, filled on every track being edited (this
-        // window's own track included, which can be switched off too).
+        // Design: Edit = blue pill, Ghost = white pill, Transfer = pink ring.
         const bool editOn = onTrackEditAdded ? track.coEdited : (isActive || track.coEdited);
-        drawBlob(g, firstSlot.toFloat(), editBlue, editOn, hovered(Element::Edit));
-
-        // Reference (ghost): grey, filled when on.
-        drawBlob(g, slotBounds(i, Element::Reference).toFloat(), referenceGrey,
-                 track.pinned, hovered(Element::Reference));
-        g.setFont(font);
-
-        // Transfer: a record dot; outlined when off, filled when armed,
-        // with a halo while audio is actually being recorded.
-        if (track.transferAvailable)
-        {
-            const auto slot = slotBounds(i, Element::Transfer).toFloat();
-            const auto dot = slot.withSizeKeepingCentre(10.0f, 10.0f);
-            if (track.transferActive)
+        const auto blue = Skin::blue;
+        auto pill = [&](Element element, juce::Colour c, bool on, float onAlpha, float offAlpha) {
+            const auto r = slotBounds(i, element).toFloat().withSizeKeepingCentre(28.0f, 16.0f);
+            const bool hv = i == hoverRow && hoverElement == element;
+            if (on)
             {
-                g.setColour(transferRed.withAlpha(0.35f));
-                g.fillEllipse(dot.expanded(3.0f));
-            }
-            if (track.transferArmed)
-            {
-                g.setColour(transferRed);
-                g.fillEllipse(dot);
+                if (c == blue)
+                {
+                    g.setColour(blue.withAlpha(0.30f * Skin::glowLevel));
+                    g.fillRoundedRectangle(r.expanded(2.0f), 10.0f);
+                }
+                g.setColour(c.withAlpha(onAlpha));
+                g.fillRoundedRectangle(r, 8.0f);
             }
             else
             {
-                g.setColour(transferRed.withAlpha(hovered(Element::Transfer) ? 0.95f : 0.6f));
-                g.drawEllipse(dot.reduced(0.6f), 1.3f);
+                g.setColour(c.withAlpha(hv ? juce::jmin(1.0f, offAlpha + 0.3f) : offAlpha));
+                g.drawRoundedRectangle(r.reduced(1.0f), 7.0f, 2.0f);
             }
+        };
+        pill(Element::Edit, blue, editOn, 1.0f, 1.0f);
+        pill(Element::Reference, juce::Colours::white, track.pinned, 0.72f, 0.40f);
+        if (track.transferAvailable)
+        {
+            const auto pink = juce::Colour(0xFFFF6B9Au);
+            const auto dot = slotBounds(i, Element::Transfer).toFloat().withSizeKeepingCentre(14.0f, 14.0f);
+            if (track.transferActive)
+            {
+                g.setColour(pink.withAlpha(0.35f));
+                g.fillEllipse(dot.expanded(3.0f));
+            }
+            g.setColour(pink);
+            if (track.transferArmed)
+                g.fillEllipse(dot);
+            else
+                g.drawEllipse(dot.reduced(1.0f), 2.0f);
         }
+        g.setFont(font);
     }
 }

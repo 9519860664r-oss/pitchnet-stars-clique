@@ -123,15 +123,15 @@ Button::Button(juce::Image img)
 
 void Button::paintButton (juce::Graphics &g, bool shouldDrawButtonAsHighlighted, bool shouldDrawButtonAsDown)
 {
-    if (skinIcon.isNotEmpty() && Skin::starsClique())
+    if (skinIcon.isNotEmpty())
     {
         paintSkinned(g, *this, skinIcon, skinStyle, skinIconSize, false,
                      shouldDrawButtonAsHighlighted, shouldDrawButtonAsDown, true);
         return;
     }
-    if (image.isValid() && Skin::starsClique() && getComponentID() != "skin-keep-colours")
+    if (image.isValid() && getComponentID() != "skin-keep-colours")
     {
-        // Stars Clique: the icon's shape in light lavender (white on hover).
+        // The icon's shape in light lavender (white on hover).
         if (shouldDrawButtonAsHighlighted && isEnabled())
         {
             g.setColour(juce::Colours::white.withAlpha(0.10f));
@@ -202,7 +202,7 @@ void ToggleButton::setImage(juce::Image img)
 
 void ToggleButton::paintButton (juce::Graphics &g, bool shouldDrawButtonAsHighlighted, bool shouldDrawButtonAsDown)
 {
-    if (skinIcon.isNotEmpty() && Skin::starsClique())
+    if (skinIcon.isNotEmpty())
     {
         setAlpha(isEnabled() ? 1.f : 0.45f);
         const bool on = getToggleState();
@@ -212,9 +212,9 @@ void ToggleButton::paintButton (juce::Graphics &g, bool shouldDrawButtonAsHighli
         return;
     }
     setAlpha(isEnabled() ? 1.f : 0.3f);
-    if (image.isValid() && Skin::starsClique())
+    if (image.isValid())
     {
-        // Stars Clique: a switched-on tool sits on a light capsule with a deep
+        // A switched-on tool sits on a light capsule with a deep
         // violet icon; otherwise the icon is light lavender.
         const auto area = getLocalBounds().toFloat().reduced(1.0f);
         const float corner = juce::jmin(area.getWidth(), area.getHeight()) * 0.5f;

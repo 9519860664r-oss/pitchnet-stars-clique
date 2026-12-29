@@ -228,7 +228,7 @@ int ScaleSelectionControl::getPreferredWidth() const
     constexpr int minimumWidth = 92;
     constexpr int horizontalPadding = 20;
     const int textWidth = juce::GlyphArrangement::getStringWidthInt(
-        AppFont::getFont(13.0f), getButtonText());
+        AppFont::getFont(16.0f), getButtonText());
     return juce::jmax(minimumWidth, textWidth + horizontalPadding);
 }
 

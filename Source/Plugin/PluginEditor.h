@@ -174,6 +174,7 @@ private:
     void syncAraDoubles();
     std::map<juce::String, juce::String> araLeadSeen;     // lead track -> its state last tick
     std::map<juce::String, juce::String> araDoubleApplied; // clip -> state applied
+    std::map<juce::String, int> araAnalysisTries; // clip -> times it was asked for
 #endif
     bool lunaSoftwareRendererApplied = false;
 
@@ -212,7 +213,7 @@ private:
     static void releaseLiveView(const IMainView* view);
     std::vector<std::uint64_t> pendingCoEditReopen;
     std::optional<MacroParameters> lastSharedKey;
-    Skin::Id lastSkin = Skin::active();
+    int lastKeyArrival = -1; // KeyReceiver::revision() shown here
     // The track this window belongs to, switched on for editing (Edit).
     bool ownTrackEditable = true;
     void setOwnTrackEditable(bool editable);

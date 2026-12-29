@@ -141,6 +141,41 @@ int main() {
     shared.customScale = {};
   }
 
+  // The key of a take, from its notes.
+  {
+    const auto keyOf = [](std::vector<std::pair<float, int>> sung) {
+      Project project;
+      int at = 0;
+      for (const auto& [midi, frames] : sung) {
+        project.addNote(Note(at, at + frames, midi));
+        at += frames;
+      }
+      int root = -1;
+      ScaleMode mode = ScaleMode::None;
+      CHECK(ScaleUtils::detectMajorOrRelativeMinor(project, root, mode));
+      return std::pair(root, mode);
+    };
+    // A minor up and down, home at the end; the same in C# minor.
+    const std::vector<std::pair<float, int>> tune{{69, 40}, {71, 20}, {72, 40}, {74, 20}, {76, 60}, {74, 20}, {72, 30}, {71, 20}, {69, 80}};
+    CHECK((keyOf(tune) == std::pair(9, ScaleMode::Minor)));
+    auto up = tune;
+    for (auto& note : up) note.first += 4.0f;
+    CHECK((keyOf(up) == std::pair(1, ScaleMode::Minor)));
+    // C major.
+    CHECK((keyOf({{60, 60}, {64, 40}, {67, 60}, {65, 20}, {64, 40}, {62, 20}, {60, 80}}) == std::pair(0, ScaleMode::Major)));
+    CHECK((keyOf({{60, 20}, {62, 20}, {64, 20}, {65, 20}, {67, 20}, {69, 20}, {71, 20}, {72, 60}}) == std::pair(0, ScaleMode::Major)));
+    // A note half-way between two semitones does not decide it by a cent.
+    auto off = tune;
+    off[3].first = 73.49f;
+    const auto lower = keyOf(off);
+    off[3].first = 73.51f;
+    CHECK(keyOf(off) == lower);
+    Project silent;
+    int root = 0;
+    ScaleMode mode = ScaleMode::Major;
+    CHECK(!ScaleUtils::detectMajorOrRelativeMinor(silent, root, mode));
+  }
+
   std::printf("TuningTests passed\n");
   return 0;
 }

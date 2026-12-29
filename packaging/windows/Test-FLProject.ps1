@@ -45,7 +45,7 @@ function New-SlotBytes([int]$slot, [bool]$smart, [bool]$allow, [string]$variant)
     $flags[12] = if ($allow) { 0xb4 } else { 0x94 }
     $cid = ([guid]'ABCDEF01-9182-FAEB-534C-505350545343').ToByteArray()
     if ($variant -eq 'foreign-id') { $cid[15] = 0 }
-    $name = if ($variant -eq 'foreign-name') { 'PitchNet' } else { 'PitchNet (Stars Clique ver)' }
+    $name = switch ($variant) { 'foreign-name' { 'PitchNet' } 'old-name' { 'PitchNet (Stars Clique ver)' } default { 'PitchNet (by Stars Clique)' } }
     New-EventBytes 201 ([Text.Encoding]::Unicode.GetBytes("Fruity Wrapper" + [char]0))
     New-EventBytes 212 $wrapper
     [byte[]]$payload = @(
@@ -146,6 +146,13 @@ Assert-ExitCode 10 @('--check', $allow)
 Assert-ExitCode 0 @('--copy', $allow, "$allow.copy.flp")
 Assert-Contents $allow $eligible
 Assert-Contents "$allow.copy.flp" $after
+
+# Projects saved before the product was renamed.
+$old = Join-Path $dir 'old-name.flp'
+[IO.File]::WriteAllBytes($old, [byte[]](New-ProjectBytes 'old-name'))
+Assert-ExitCode 10 @('--check', $old)
+Assert-ExitCode 0 @('--copy', $old, "$old.copy.flp")
+Assert-ExitCode 0 @('--check', "$old.copy.flp")
 
 foreach ($case in 'unrelated','duplicate','duplicate-slot','overrun','bad-length','truncated','version') {
     $file = Join-Path $dir "$case.flp"

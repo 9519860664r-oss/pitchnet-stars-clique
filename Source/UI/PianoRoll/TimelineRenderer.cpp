@@ -8,31 +8,21 @@ void TimelineRenderer::drawTimeline(juce::Graphics &g, const TimelineParams &par
   if (!coordMapper)
     return;
 
-  const bool sc = Skin::starsClique();
-  const auto markerColour = sc ? juce::Colour(0x1FFFFFFFu) : Skin::colour(0xFF0D0B0Bu);
-  const auto markerTextColour = sc ? juce::Colour(0xFFB4A2D8u) : Skin::colour(0xFF9B9B9Bu);
-  constexpr int scrollBarSize = 8;
+  const auto markerColour = juce::Colour(0x1FFFFFFFu);
+  const auto markerTextColour = juce::Colour(0xFFB4A2D8u);
   const int pianoKeysWidth = CoordinateMapper::pianoKeysWidth;
   const int timelineHeight = CoordinateMapper::timelineHeight;
   const float pixelsPerSecond = coordMapper->getPixelsPerSecond();
   const int scrollX = static_cast<int>(coordMapper->getScrollX());
 
   auto timelineArea = juce::Rectangle<int>(
-      pianoKeysWidth, 0, params.componentWidth - pianoKeysWidth - scrollBarSize,
+      pianoKeysWidth, 0, params.componentWidth - pianoKeysWidth,
       timelineHeight);
 
   juce::Graphics::ScopedSaveState savedState(g);
   g.reduceClipRegion(timelineArea);
 
-  // Background (Stars Clique: a faint glass band over the canvas)
-  g.setColour(sc ? juce::Colour(0x0AFFFFFFu) : Skin::colour(0xFF232323u));
-  g.fillRect(timelineArea);
-
-  // Bottom border
-  g.setColour(sc ? juce::Colour(0x0DFFFFFFu) : Skin::colour(0xFF0D0B0Bu));
-  g.drawHorizontalLine(timelineHeight - 1, static_cast<float>(pianoKeysWidth),
-                       static_cast<float>(params.componentWidth - scrollBarSize));
-
+  // The whole header is one tone, painted by the editor.
   float duration = project ? project->getAudioData().getDuration()
                            : DEFAULT_EMPTY_PROJECT_DURATION_SECONDS;
   if (duration <= 0.0f)
@@ -164,9 +154,7 @@ void TimelineRenderer::drawLoopTimeline(juce::Graphics &g, const LoopParams &par
   if (!coordMapper)
     return;
 
-  constexpr int scrollBarSize = 8;
-  const bool sc = Skin::starsClique();
-  const auto markerColour = sc ? juce::Colour(0x0DFFFFFFu) : Skin::colour(0xFF0D0B0Bu);
+  const auto markerColour = juce::Colour(0x0DFFFFFFu);
   const int pianoKeysWidth = CoordinateMapper::pianoKeysWidth;
   const int timelineHeight = CoordinateMapper::timelineHeight;
   const int loopTimelineHeight = CoordinateMapper::loopTimelineHeight;
@@ -175,26 +163,18 @@ void TimelineRenderer::drawLoopTimeline(juce::Graphics &g, const LoopParams &par
   const int scrollX = static_cast<int>(coordMapper->getScrollX());
 
   auto loopClipArea = juce::Rectangle<int>(
-      0, timelineHeight, params.componentWidth - scrollBarSize,
+      0, timelineHeight, params.componentWidth,
       loopTimelineHeight);
   auto loopArea = juce::Rectangle<int>(
       pianoKeysWidth, timelineHeight,
-      params.componentWidth - pianoKeysWidth - scrollBarSize, loopTimelineHeight);
+      params.componentWidth - pianoKeysWidth, loopTimelineHeight);
 
   juce::Graphics::ScopedSaveState savedState(g);
   g.reduceClipRegion(loopClipArea);
 
-  g.setColour(sc ? juce::Colour(0x2E000000u) : Skin::colour(0xFF232323u));
-  g.fillRect(loopArea);
-
-  g.setColour(markerColour);
-  g.drawHorizontalLine(headerHeight - 1,
-                       0.0f,
-                       static_cast<float>(params.componentWidth - scrollBarSize));
-
-  const auto baseColor = sc ? juce::Colour(0xFFC4A0FFu) : Skin::colour(0xFF888888u);
+  const auto baseColor = juce::Colour(0xFFC4A0FFu);
   const auto edgeColor =
-      params.loopEnabled ? baseColor : (sc ? juce::Colour(0x66C4A0FFu) : Skin::colour(0xFF3E3E3Eu));
+      params.loopEnabled ? baseColor : juce::Colour(0x66C4A0FFu);
   double loopStartSeconds = params.loopStartSeconds;
   double loopEndSeconds = params.loopEndSeconds;
   if (loopStartSeconds > loopEndSeconds)

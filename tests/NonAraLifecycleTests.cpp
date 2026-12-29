@@ -468,14 +468,15 @@ void playbackHandlesShortSlicesAndMissingChannels() {
       CHECK(dry.getSample(ch, 0) == (copied ? -0.25f : 1.0f));
       CHECK(dry.getSample(ch, 16) == 1.0f);
       for (int i = 0; i < 16; ++i) {
-        const float wet = ch == 0 && sample + i < 44100 ? 0.5f : 0.0f;
+        // Past the end of the take the track goes on as it came in.
+        const float wet = ch > 0 ? 0.0f : sample + i < 44100 ? 0.5f : -0.25f;
         CHECK(block.getSample(ch, i) == (played ? wet : -0.25f));
       }
     }
   };
   check(1, 100, false, true);   // Whole-track replacement without a mask.
   check(2, 116, true, true);    // Mono source, stereo destination.
-  check(1, 44092, true, true);  // Last eight frames are zero-padded.
+  check(1, 44092, true, true);  // Last eight frames are the live input.
   check(1, 44108, false, false);
   check(1, -4, false, false);
 }

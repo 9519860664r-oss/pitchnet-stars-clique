@@ -10,20 +10,20 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/tag/2026.12.28-credits"><img alt="Version 1.0.0" src="https://img.shields.io/badge/Version-1.0.0-9B74E4?style=flat-square"></a>
+  <a href="https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/tag/1.1.0"><img alt="Version 1.1.0" src="https://img.shields.io/badge/Version-1.1.0-9B74E4?style=flat-square"></a>
   <img alt="Windows x64 VST3" src="https://img.shields.io/badge/Windows%20x64-VST3-C084FC?style=flat-square">
   <a href="LICENSE"><img alt="Code license AGPLv3" src="https://img.shields.io/badge/Code-AGPLv3-8098FF?style=flat-square"></a>
 </p>
 
 <p align="center">
-  <b>Credits &amp; Memory Update · 28 December 2026</b><br>
-  <sub>Plugin version 1.0.0 · Prerelease · FL Studio / REAPER</sub>
+  <b>PitchNet Key · 29 December 2026</b><br>
+  <sub>Version 1.1.0 · Prerelease · FL Studio / REAPER</sub>
 </p>
 
 <p align="center">
-  <a href="https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/download/2026.12.28-credits/PitchNet-Credits-2026.12.28-Setup.exe"><img alt="Download for Windows" src="https://img.shields.io/badge/Download%20for%20Windows-EXE-8B5CF6?style=for-the-badge&logo=windows&logoColor=white"></a><br>
-  <a href="https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/download/2026.12.28-credits/PitchNet-StarsClique-Manual-EN.pdf"><b>User Manual (EN)</b></a> ·
-  <a href="https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/download/2026.12.28-credits/PitchNet-StarsClique-Manual-RU.pdf"><b>Руководство (RU)</b></a> ·
+  <a href="https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/download/1.1.0/PitchNet-StarsClique-1.1.0-Setup.exe"><img alt="Download for Windows" src="https://img.shields.io/badge/Download%20for%20Windows-EXE-8B5CF6?style=for-the-badge&logo=windows&logoColor=white"></a><br>
+  <a href="https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/download/1.1.0/PitchNet-StarsClique-Manual-EN.pdf"><b>User Manual (EN)</b></a> ·
+  <a href="https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/download/1.1.0/PitchNet-StarsClique-Manual-RU.pdf"><b>Руководство (RU)</b></a> ·
   <a href="#system-requirements">System requirements</a>
 </p>
 
@@ -44,31 +44,26 @@
 - **Capture & edit.** Record straight from FL Studio, use ARA in REAPER, and adjust pitch, timing, formants, vibrato, drift and gain.
 - **Natural vocal detail.** Control pitch transitions, consonants, breaths and sibilants.
 - **Two processing modes.** Classic (PSOLA) on CPU or AI Resynthesis with the neural vocoder. No cloud processing.
-- **Custom scales & two skins.** Choose your key, create key changes, and switch between Stars Clique and Classic.
+- **PitchNet Key.** A second plug-in for the beat: finds its key, A4 tuning and off-pitch notes and sends them to PitchNet. **Several keys** marks where the key of a song changes.
+- **Custom scales.** Choose your key, make your own scale, and create key changes.
 
 <details>
-<summary>See both interface themes</summary>
+<summary>See the interface</summary>
 
-<table>
-  <tr>
-    <td width="50%"><img src="docs/images/stars-clique-main.png" alt="Stars Clique skin"></td>
-    <td width="50%"><img src="docs/images/classic-skin.png" alt="Classic skin"></td>
-  </tr>
-  <tr><td align="center">Stars Clique</td><td align="center">Classic</td></tr>
-</table>
+<img src="docs/images/stars-clique-main.png" alt="PitchNet editor">
 </details>
 
 ## Download & install
 
-**[PitchNet 1.0.0 — Credits & Memory Update (Windows x64)](https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/download/2026.12.28-credits/PitchNet-Credits-2026.12.28-Setup.exe)** · ~154 MB · includes VST3, optional standalone application, models and both PDF manuals.
+**[PitchNet (by Stars Clique) 1.1.0 (Windows x64)](https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/download/1.1.0/PitchNet-StarsClique-1.1.0-Setup.exe)** · ~154 MB · includes PitchNet and PitchNet Key (VST3), optional standalone application, models and both PDF manuals.
 
 1. Close your DAW after backing up your projects.
 2. Run the installer from your usual Windows account (administrator permission required).
-3. Rescan plug-ins in the DAW and select **PitchNet (Stars Clique ver)**.
+3. Rescan plug-ins in the DAW and select **PitchNet (by Stars Clique)**.
 
-The installer is unsigned. [Verify SHA-256](https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/download/2026.12.28-credits/SHA256SUMS.txt) · [Release notes](https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/tag/2026.12.28-credits) · [Installation and compatibility guide](docs/FL-STUDIO-PROJECT-COMPATIBILITY.md).
+The installer is unsigned. [Verify SHA-256](https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/download/1.1.0/SHA256SUMS.txt) · [Release notes](https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/tag/1.1.0) · [Installation and compatibility guide](docs/FL-STUDIO-PROJECT-COMPATIBILITY.md).
 
-> **Prerelease:** playback and package contents have been tested; a completely clean Windows-profile installation is not yet independently verified.
+> **Prerelease:** tested with automated tests and a test host, not yet in a live DAW session. Keep a copy of your projects. [What was tested](docs/QA-2026-12-29.md)
 
 ## System requirements
 
@@ -102,18 +97,20 @@ For silent playback from captured takes, the installer configures PitchNet's FL 
 
 | Language | Full illustrated manual | Quick start |
 |---|---|---|
-| English | [Read / download PDF](https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/download/2026.12.28-credits/PitchNet-StarsClique-Manual-EN.pdf) | [Quick start](docs/GUIDE.md) |
-| Русский | [Читать / скачать PDF](https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/download/2026.12.28-credits/PitchNet-StarsClique-Manual-RU.pdf) | [Быстрый старт](docs/GUIDE.ru.md) |
+| English | [Read / download PDF](https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/download/1.1.0/PitchNet-StarsClique-Manual-EN.pdf) | [Quick start](docs/GUIDE.md) |
+| Русский | [Читать / скачать PDF](https://github.com/9519860664r-oss/pitchnet-stars-clique/releases/download/1.1.0/PitchNet-StarsClique-Manual-RU.pdf) | [Быстрый старт](docs/GUIDE.ru.md) |
 
-Each manual has 27 pages covering installation, interface, capture, editing, lead and doubles, project compatibility and troubleshooting.
+Each manual has 28 pages covering installation, interface, capture, editing, lead and doubles, project compatibility and troubleshooting.
 
-## What's new in this build
+## What's new in 1.1.0
 
-- Compact lossless storage for captured vocals.
-- Reduced redundant memory copies and deferred spectral processing.
-- Improved restoration of rendered Unison targets after reopening.
+- **PitchNet Key**, a second plug-in that finds the key of the beat and sends it to PitchNet, with every key change of the song if you want.
+- **Leveling** in its own window, with LUFS, RMS and peak. A zoom square in the corner of the editor.
+- A new look, one for both plug-ins.
+- Playback with the window open takes much less of the processor.
+- Many fixes in undo, sound, saving, REAPER and settings.
 
-The December 28 build adds blue clickable resource names, Stars Clique first in Credits, and updated visual manuals. [December 28 QA](docs/QA-2026-12-28.md). The previous memory-update engine and model weights are unchanged. [Detailed changes](docs/RELEASE-2026-12-27-MEMORY.md) · [Technical QA report](docs/QA-2026-12-27.md).
+[All changes](CHANGELOG.md) · [What was tested](docs/QA-2026-12-29.md)
 
 ## Developers
 

@@ -213,6 +213,8 @@ void SettingsManager::loadConfig()
         else if (configObj->hasProperty("showSomeValuesDebug"))
           showGameValuesDebug =
               static_cast<bool>(configObj->getProperty("showSomeValuesDebug"));
+        if (configObj->hasProperty("showLoudness"))
+          showLoudness = static_cast<bool>(configObj->getProperty("showLoudness"));
         if (configObj->hasProperty("showNoteFramesDebug"))
           showNoteFramesDebug =
               static_cast<bool>(configObj->getProperty("showNoteFramesDebug"));
@@ -258,13 +260,38 @@ void SettingsManager::loadConfig()
               static_cast<bool>(configObj->getProperty("liveAuditionEnabled"));
       }
     }
+    known = makeConfig();
   }
 }
 
 void SettingsManager::saveConfig()
 {
-  auto configFile = getConfigFile();
+  // Another PitchNet window may have saved its own changes since: only what
+  // was changed here is written over the file.
+  const auto mine = makeConfig();
+  const auto configFile = getConfigFile();
+  auto stored = configFile.existsAsFile() ? juce::JSON::parse(configFile.loadFileAsString()) : juce::var();
+  if (!stored.isObject() || !known.isObject())
+    stored = mine;
+  else
+  {
+    auto &target = *stored.getDynamicObject();
+    const auto &before = *known.getDynamicObject();
+    const auto &now = *mine.getDynamicObject();
+    for (const auto &item : now.getProperties())
+      if (!before.hasProperty(item.name) ||
+          juce::JSON::toString(before.getProperty(item.name)) != juce::JSON::toString(item.value))
+        target.setProperty(item.name, item.value);
+    for (const auto &item : before.getProperties())
+      if (!now.hasProperty(item.name))
+        target.removeProperty(item.name);
+  }
+  known = mine;
+  configFile.replaceWithText(juce::JSON::toString(stored));
+}
 
+juce::var SettingsManager::makeConfig() const
+{
   juce::DynamicObject::Ptr config = new juce::DynamicObject();
 
   config->setProperty("device", device);
@@ -299,6 +326,7 @@ void SettingsManager::saveConfig()
   config->setProperty("showBasePitch", showBasePitch);
   config->setProperty("showSegmentsDebug", showSegmentsDebug);
   config->setProperty("showGameValuesDebug", showGameValuesDebug);
+  config->setProperty("showLoudness", showLoudness);
   config->setProperty("showNoteFramesDebug", showNoteFramesDebug);
   config->setProperty("showUvInterpolationDebug", showUvInterpolationDebug);
   config->setProperty("showActualF0Debug", showActualF0Debug);
@@ -321,6 +349,5 @@ void SettingsManager::saveConfig()
     config->setProperty("exportSettings", juce::var(savedExport.get()));
   }
 
-  juce::String jsonText = juce::JSON::toString(juce::var(config.get()));
-  configFile.replaceWithText(jsonText);
+  return juce::var(config.get());
 }

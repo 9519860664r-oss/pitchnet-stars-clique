@@ -264,6 +264,7 @@ bool FCPEPitchDetector::loadModel(const juce::File &modelPath,
       catch (const Ort::Exception &e)
       {
         LOG("FCPE DirectML provider setup failed: " + juce::String(e.what()));
+        sessionOptions = createCpuFallbackSessionOptions();
       }
     }
     else

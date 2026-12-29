@@ -10,8 +10,12 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_gui_extra/juce_gui_extra.h>
 
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <thread>
 #include <vector>
 
 #if JUCE_WINDOWS
@@ -329,11 +333,15 @@ int main(int argc, char **argv) {
 
 #if JUCE_WINDOWS
   // Optional clicks, in editor coordinates: argv[5] = "x,y;x,y;...".
+  // "x,y,x2,y2" drags, with ",r" at the end by the right button; "x,y,2" is
+  // a double-click. "x,y:DRE" then presses keys for a menu it opened: Down,
+  // Up, Left, Right, Enter.
   // The target child window is found inside our own window, whatever else
   // is on screen above it.
   if (argc > 5) {
     for (const auto &click : juce::StringArray::fromTokens(argv[5], ";", "")) {
-      const auto xy = juce::StringArray::fromTokens(click, ",", "");
+      const auto xy = juce::StringArray::fromTokens(click.upToFirstOccurrenceOf(":", false, false), ",", "");
+      const auto keys = click.fromFirstOccurrenceOf(":", false, false);
       auto top = static_cast<HWND>(window.getWindowHandle());
       auto editorPos = editor->getScreenPosition();
       POINT screenPt{editorPos.x + xy[0].getIntValue(),
@@ -353,9 +361,28 @@ int main(int argc, char **argv) {
       const LPARAM lp = MAKELPARAM(local.x, local.y);
       PostMessage(target, WM_MOUSEMOVE, 0, lp);
       pump(150);
-      PostMessage(target, WM_LBUTTONDOWN, MK_LBUTTON, lp);
-      pump(150);
-      PostMessage(target, WM_LBUTTONUP, 0, lp);
+      // The real cursor is elsewhere, so Windows soon reports that the mouse
+      // left. Press and release in one go, before it can cancel the click.
+      SendMessage(target, WM_MOUSEMOVE, 0, lp);
+      const bool right = xy.size() > 4;
+      const UINT press = right ? WM_RBUTTONDOWN : WM_LBUTTONDOWN, release = right ? WM_RBUTTONUP : WM_LBUTTONUP;
+      const WPARAM held = right ? MK_RBUTTON : MK_LBUTTON;
+      const auto moved = [&](int step) {
+        const auto along = [&](int i) { return xy.size() > 3 ? (xy[i + 2].getIntValue() - xy[i].getIntValue()) * step / 10 : 0; };
+        return MAKELPARAM(local.x + along(0), local.y + along(1));
+      };
+      for (int press_i = 0; press_i < (xy.size() == 3 ? 2 : 1); ++press_i) {
+        SendMessage(target, press, held, lp);
+        if (xy.size() > 3)
+          for (int step = 1; step <= 10; ++step)
+            SendMessage(target, WM_MOUSEMOVE, held, moved(step));
+        SendMessage(target, release, 0, xy.size() > 3 ? moved(10) : lp);
+      }
+      for (const auto key : keys) {
+        const WPARAM code = key == 'D' ? VK_DOWN : key == 'U' ? VK_UP : key == 'L' ? VK_LEFT : key == 'R' ? VK_RIGHT : VK_RETURN;
+        SendMessage(target, WM_KEYDOWN, code, 1);
+        SendMessage(target, WM_KEYUP, code, 1);
+      }
       pump(1500);
       static int clickIndex = 0;
       captureWindow(window.getWindowHandle(),
@@ -369,6 +396,54 @@ int main(int argc, char **argv) {
               captureWindow(window.getWindowHandle(), bmp) ? "saved" : "FAILED");
 #endif
 
+#if JUCE_WINDOWS
+  // PITCHNET_PROBE_PERF=<ms to wait first>: the processor time taken with the window open and
+  // nothing happening, then while the song plays in real time, and how long
+  // the audio blocks take.
+  if (juce::SystemStats::getEnvironmentVariable("PITCHNET_PROBE_PERF", {}).isNotEmpty()) {
+    const auto cpuMs = [] {
+      FILETIME made, ended, kernel, user;
+      GetProcessTimes(GetCurrentProcess(), &made, &ended, &kernel, &user);
+      const auto ms = [](const FILETIME &t) {
+        return static_cast<double>((static_cast<std::uint64_t>(t.dwHighDateTime) << 32) | t.dwLowDateTime) / 1.0e4;
+      };
+      return ms(kernel) + ms(user);
+    };
+    pump(std::max(1000, juce::SystemStats::getEnvironmentVariable("PITCHNET_PROBE_PERF", {}).getIntValue()));
+    double before = cpuMs();
+    pump(5000);
+    std::printf("idle: %.1f %% of one core\n", (cpuMs() - before) / 50.0);
+    std::vector<double> took;
+    std::atomic<bool> stop{false};
+    std::thread audio([&] {
+      SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+      juce::AudioBuffer<float> block(2, 512);
+      juce::MidiBuffer midi;
+      const double start = juce::Time::getMillisecondCounterHiRes(), step = 512000.0 / feedRate;
+      playHead.playing = true;
+      for (int n = 0; !stop; ++n) {
+        while (juce::Time::getMillisecondCounterHiRes() < start + n * step)
+          Sleep(1);
+        playHead.samples = static_cast<juce::int64>(n) * 512;
+        block.clear();
+        const double began = juce::Time::getMillisecondCounterHiRes();
+        for (auto &plugin : plugins)
+          plugin->processBlock(block, midi);
+        took.push_back(juce::Time::getMillisecondCounterHiRes() - began);
+      }
+      playHead.playing = false;
+    });
+    pump(500);
+    before = cpuMs();
+    pump(8000);
+    const double used = (cpuMs() - before) / 80.0;
+    stop = true;
+    audio.join();
+    std::sort(took.begin(), took.end());
+    std::printf("playing: %.1f %% of one core; block of %.1f ms: median %.3f, 99 %% %.3f, worst %.3f ms\n", used,
+                512000.0 / feedRate, took[took.size() / 2], took[took.size() * 99 / 100], took.back());
+  }
+#endif
   {
     StallWatch watch;
     pump(holdMs);

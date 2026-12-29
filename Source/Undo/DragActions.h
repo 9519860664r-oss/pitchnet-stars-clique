@@ -46,13 +46,15 @@ public:
     NotePitchDragAction(Project& project, Note *note,
                         float oldMidi, float newMidi,
                         std::vector<F0FrameEdit> f0Edits,
+                        float oldManual,
                         std::function<void(Note *)> onNoteChanged = nullptr)
-        : project(project), target(project, note), oldMidi(oldMidi), newMidi(newMidi),
+        : project(project), target(project, note), oldMidi(oldMidi), newMidi(newMidi), oldManual(oldManual),
           f0Edits(std::move(f0Edits)), onNoteChanged(onNoteChanged) {}
 
     void undo() override { apply(false); }
     void redo() override { apply(true); }
     juce::String getName() const override { return "Drag Note Pitch"; }
+    bool releaseView() override { onNoteChanged = nullptr; return !ownsProjectContext(); }
 
 private:
     void apply(bool redo)
@@ -60,6 +62,7 @@ private:
         auto* note = target.resolve(project);
         if (!note) return;
         target.apply(*note, redo ? newMidi : oldMidi);
+        if (!redo) note->setLastNonMacroMidiNote(target.rebase(*note, oldManual));
         auto& f0 = project.getAudioData().f0;
         for (const auto& e : f0Edits)
             if (e.idx >= 0 && e.idx < static_cast<int>(f0.size()))
@@ -71,6 +74,7 @@ private:
     PitchDragTarget target;
     float oldMidi;
     float newMidi;
+    float oldManual; // what Correct Pitch works from
     std::vector<F0FrameEdit> f0Edits;
     std::function<void(Note *)> onNoteChanged;
 };
@@ -84,8 +88,9 @@ public:
     MultiNotePitchDragAction(Project& project, const std::vector<Note *>& notes,
                              std::vector<float> oldMidis, float pitchDelta,
                              std::vector<F0FrameEdit> f0Edits,
+                             std::vector<float> oldManuals,
                              std::function<void(const std::vector<Note *> &)> onNotesChanged = nullptr)
-        : project(project), oldMidis(std::move(oldMidis)), pitchDelta(pitchDelta),
+        : project(project), oldMidis(std::move(oldMidis)), oldManuals(std::move(oldManuals)), pitchDelta(pitchDelta),
           f0Edits(std::move(f0Edits)), onNotesChanged(onNotesChanged)
     {
         targets.reserve(notes.size());
@@ -95,6 +100,7 @@ public:
     void undo() override { apply(false); }
     void redo() override { apply(true); }
     juce::String getName() const override { return "Drag Multiple Notes"; }
+    bool releaseView() override { onNotesChanged = nullptr; return !ownsProjectContext(); }
 
 private:
     void apply(bool redo)
@@ -111,7 +117,11 @@ private:
             notes.push_back(note);
         }
         for (size_t i = 0; i < notes.size(); ++i)
+        {
             targets[i].apply(*notes[i], oldMidis[i] + (redo ? pitchDelta : 0.0f));
+            if (!redo && i < oldManuals.size())
+                notes[i]->setLastNonMacroMidiNote(targets[i].rebase(*notes[i], oldManuals[i]));
+        }
         auto& f0 = project.getAudioData().f0;
         for (const auto& e : f0Edits)
             if (e.idx >= 0 && e.idx < static_cast<int>(f0.size()))
@@ -122,7 +132,7 @@ private:
 
     Project& project;
     std::vector<PitchDragTarget> targets;
-    std::vector<float> oldMidis;
+    std::vector<float> oldMidis, oldManuals;
     float pitchDelta;
     std::vector<F0FrameEdit> f0Edits;
     std::function<void(const std::vector<Note *> &)> onNotesChanged;
@@ -150,6 +160,7 @@ public:
     void undo() override { apply(false); }
     void redo() override { apply(true); }
     juce::String getName() const override { return "Nudge Note Pitch"; }
+    bool releaseView() override { onNotesChanged = nullptr; return !ownsProjectContext(); }
     bool valid() const { return !isValid || isValid(); }
 
     bool apply(bool forward)
@@ -210,6 +221,7 @@ public:
     void undo() override { apply(oldMidis, oldDrifts, oldPitchCenter); }
     void redo() override { apply(newMidis, newDrifts, newPitchCenter); }
     juce::String getName() const override { return "Pitch Macro"; }
+    bool releaseView() override { onChanged = nullptr; return !ownsProjectContext(); }
 
 private:
     void apply(const std::vector<float> &midis, const std::vector<float> &drifts, float pitchCenter)

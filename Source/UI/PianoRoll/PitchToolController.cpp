@@ -24,6 +24,9 @@ PitchToolController::PitchToolController()
 
 float PitchToolController::getAmplitudePreviewGain(const Note& note) const
 {
+  for (size_t i = 0; i < previewNotes.size(); ++i)
+    if (previewNotes[i] == &note)
+      return std::pow(10.0f, (note.getVolumeDb() - previewOriginalDb[i]) / 20.0f);
   if (!dragging || activeHandleType != PitchToolHandles::HandleType::Amplitude)
     return 1.0f;
   for (size_t i = 0; i < affectedNotes.size(); ++i)

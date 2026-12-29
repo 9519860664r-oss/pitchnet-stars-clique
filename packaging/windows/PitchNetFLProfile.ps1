@@ -2,7 +2,9 @@
 [CmdletBinding()]
 param([Parameter(Mandatory)][ValidateSet('Apply','Repair','Restore')][string]$Mode)
 $ErrorActionPreference = 'Stop'
-$name = 'PitchNet (Stars Clique ver)'
+$name = 'PitchNet (by Stars Clique)'
+# FL keeps the name it first saw for this CID. Profiles from before the rename have the old one.
+$names = @($name, 'PitchNet (Stars Clique ver)')
 $cid = 'ABCDEF019182FAEB534C505350545343'
 $key = 'Software\Image-Line\Shared\Plugins\Fruity Wrapper\Plugins\VST3\{ABCDEF01-9182-FAEB-534C-505350545343}'
 $receipt = 'Software\Stars Clique\PitchNet\FLWrapper-v1'
@@ -29,7 +31,7 @@ function Restore-Profile {
     # 'off' is only an upgrade marker. We never took ownership of this flag.
     $p = if ($before -ne 'off') { $hk.OpenSubKey($key,$true) }
     try {
-        if ($p -and $p.GetValue('Name') -ceq $name) {
+        if ($p -and $p.GetValue('Name') -cin $names) {
             $current = $p.GetValue($flag)
             if ($current -is [int] -and $current -eq 0) {
                 if ($before -eq 'on') { $p.SetValue($flag,1,'DWord') }
@@ -59,7 +61,7 @@ function Set-Profile {
     try {
         $before = 'new'
         if ($p) {
-            if ($p.GetValue('Name') -cne $name -or $p.GetValueKind('Name') -ne 'String') { throw 'Unexpected wrapper name' }
+            if ($p.GetValue('Name') -cnotin $names -or $p.GetValueKind('Name') -ne 'String') { throw 'Unexpected wrapper name' }
             $before = 'absent'
             if ($p.GetValueNames() -contains $flag) {
                 $value = $p.GetValue($flag)
@@ -95,7 +97,7 @@ function Set-Profile {
                 # receipt from the original install, and remove only our stub.
                 $stub = $hk.OpenSubKey($key,$true)
                 try {
-                    if ($stub -and $stub.GetValue('Name') -ceq $name -and $stub.ValueCount -eq 1 -and !$stub.SubKeyCount) {
+                    if ($stub -and $stub.GetValue('Name') -cin $names -and $stub.ValueCount -eq 1 -and !$stub.SubKeyCount) {
                         $stub.DeleteValue('Name')
                     }
                 } finally { if ($stub) { $stub.Close() } }

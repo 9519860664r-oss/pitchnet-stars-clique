@@ -8,7 +8,7 @@ if(CMAKE_HOST_APPLE AND NOT CMAKE_OSX_ARCHITECTURES)
         "macOS target architectures" FORCE)
 endif()
 
-project(PitchNet VERSION 1.0.0) # Stars Clique edition 1.0 (based on PitchNet 0.7.2)
+project(PitchNet VERSION 1.1.0) # Stars Clique edition 1.1 (based on PitchNet 0.7.2)
 
 # Fail fast on a 32-bit toolchain. Every ONNX Runtime package selected below is
 # x64/arm64 only, so a 32-bit build cannot link - it dies much later with a wall
@@ -245,7 +245,7 @@ if(PITCHNET_DEV_BUILD)
 else()
     # Stars Clique fork: its own name and plug-in code, so hosts list it beside
     # an installed upstream PitchNet instead of treating the two as one plug-in.
-    set(PITCHNET_PRODUCT_NAME "PitchNet (Stars Clique ver)")
+    set(PITCHNET_PRODUCT_NAME "PitchNet (by Stars Clique)")
     set(PITCHNET_BUNDLE_ID "com.starsclique.pitchnet")
     set(PITCHNET_PLUGIN_CODE PTSC)
 endif()
@@ -412,7 +412,9 @@ file(GLOB PLUGIN_SOURCES
     "Source/Plugin/ARADocumentController.cpp" "Source/Plugin/ARADocumentController.h"
     "Source/Plugin/NonAraCaptureController.cpp" "Source/Plugin/NonAraCaptureController.h"
     "Source/Plugin/HostCompatibility.cpp" "Source/Plugin/HostCompatibility.h"
-    "Source/Plugin/UnisonCoordinator.cpp" "Source/Plugin/UnisonCoordinator.h")
+    "Source/Plugin/UnisonCoordinator.cpp" "Source/Plugin/UnisonCoordinator.h"
+    "Source/Plugin/KeyReceiver.cpp" "Source/Plugin/KeyReceiver.h"
+    "Source/KeyLink/KeyLink.cpp" "Source/KeyLink/KeyLink.h")
 
 target_sources(PitchNet PRIVATE
     Source/Main.cpp
@@ -1041,6 +1043,41 @@ if(APPLE)
             COMMAND codesign --force --deep -s - "$<TARGET_BUNDLE_DIR:PitchNetPlugin_AAX>" 2>/dev/null || true
             COMMENT "Re-signing AAX bundle")
     endif()
+endif()
+
+# PitchNet Key: the key detector that sits on the beat and sends its key to
+# PitchNet. A plug-in of its own, shipped in the same installer; it shares only
+# the message format (Source/KeyLink) with PitchNet and needs no models.
+if(NOT PITCHNET_DEV_BUILD)
+    juce_add_binary_data(PitchNetKeyData HEADER_NAME BinaryData.h NAMESPACE BinaryData
+        SOURCES Resources/fonts/Montserrat-Medium.ttf)
+    juce_add_plugin(PitchNetKey
+        PRODUCT_NAME "PitchNet Key (by Stars Clique)"
+        COMPANY_NAME "Stars Clique"
+        BUNDLE_ID "com.starsclique.pitchnetkey"
+        PLUGIN_MANUFACTURER_CODE StCq
+        PLUGIN_CODE PnKy
+        FORMATS VST3
+        VST3_CATEGORIES Fx Analyzer
+        IS_SYNTH FALSE
+        NEEDS_MIDI_INPUT FALSE
+        NEEDS_MIDI_OUTPUT FALSE)
+    target_sources(PitchNetKey PRIVATE
+        Source/KeyLink/KeyLink.cpp
+        Source/KeyPlugin/KeyDetector.cpp
+        Source/KeyPlugin/KeyNet.cpp
+        Source/KeyPlugin/KeyNetWeights.cpp
+        Source/KeyPlugin/KeyProcessor.cpp
+        Source/KeyPlugin/KeyEditor.cpp)
+    target_compile_features(PitchNetKey PUBLIC cxx_std_17)
+    target_compile_definitions(PitchNetKey PUBLIC
+        JUCE_WEB_BROWSER=0
+        JUCE_USE_CURL=0
+        JUCE_VST3_CAN_REPLACE_VST2=0)
+    target_link_libraries(PitchNetKey
+        PRIVATE PitchNetKeyData juce::juce_audio_processors juce::juce_audio_formats
+                juce::juce_dsp juce::juce_gui_extra
+        PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
 endif()
 
 # Unit tests. Off by default so a normal build and CI are unaffected; enable

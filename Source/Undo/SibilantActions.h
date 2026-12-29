@@ -1,6 +1,7 @@
 #pragma once
 
 #include "UndoableAction.h"
+#include "PitchToolAction.h"
 #include "../Models/Project.h"
 #include "../Utils/Constants.h"
 #include "../Utils/NoteTimeMap.h"
@@ -40,7 +41,7 @@ class SibilantRangeAction : public UndoableAction
 public:
     SibilantRangeAction(Project &project, std::vector<Note *> notes, std::vector<SibilantState> before,
                         std::vector<SibilantState> after, juce::String name)
-        : project(project), notes(std::move(notes)), before(std::move(before)),
+        : project(project), targets(project, notes), before(std::move(before)),
           after(std::move(after)), name(std::move(name)) {}
 
     void undo() override { apply(before); }
@@ -50,6 +51,7 @@ public:
 private:
     void apply(const std::vector<SibilantState> &states)
     {
+        const auto notes = targets.resolve(project);
         int first = INT_MAX, last = -1;
         for (size_t i = 0; i < notes.size() && i < states.size(); ++i)
             if (auto *note = notes[i])
@@ -66,7 +68,7 @@ private:
     }
 
     Project &project;
-    std::vector<Note *> notes;
+    UndoNotes targets;
     std::vector<SibilantState> before, after;
     juce::String name;
 };
@@ -80,17 +82,19 @@ class SibilantBalanceAction : public UndoableAction
 public:
     SibilantBalanceAction(Project &project, std::vector<Note *> notes, std::vector<float> before,
                           std::vector<float> after, std::function<void()> changed)
-        : project(project), notes(std::move(notes)), before(std::move(before)),
+        : project(project), targets(project, notes), before(std::move(before)),
           after(std::move(after)), changed(std::move(changed)) {}
 
     void undo() override { apply(after, before); }
     void redo() override { apply(before, after); }
     bool requiresAudioResynthesis() const override { return false; }
     juce::String getName() const override { return "Sibilant Balance"; }
+    bool releaseView() override { changed = nullptr; return !ownsProjectContext(); }
 
 private:
     void apply(const std::vector<float> &from, const std::vector<float> &to)
     {
+        const auto notes = targets.resolve(project);
         auto &audio = project.getAudioData();
         const int total = audio.waveform.getNumSamples();
         const int hop = HOP_SIZE;
@@ -124,7 +128,7 @@ private:
     }
 
     Project &project;
-    std::vector<Note *> notes;
+    UndoNotes targets;
     std::vector<float> before, after;
     std::function<void()> changed;
 };

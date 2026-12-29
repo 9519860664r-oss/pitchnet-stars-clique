@@ -372,8 +372,8 @@ void PitchCurveRenderer::draw(juce::Graphics &g, const Params &params)
       }
     }
 
-    // Stars Clique: a thinner line, so it does not compete with the notes.
-    g.strokePath(path, juce::PathStrokeType(Skin::starsClique() ? strokeWidth * 0.8f : strokeWidth));
+    // A thinner line, so it does not compete with the notes.
+    g.strokePath(path, juce::PathStrokeType(strokeWidth * 0.8f));
   };
 
   if (params.showActualF0Debug)

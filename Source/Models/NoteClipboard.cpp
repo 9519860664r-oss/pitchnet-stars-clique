@@ -1,7 +1,12 @@
 #include "NoteClipboard.h"
 #include "../Utils/Constants.h"
+#include "../Utils/MelSpectrogram.h"
+#include "../Utils/NoteAmplitude.h"
+#include "../Utils/NoteCut.h"
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 
 namespace NoteClipboard
 {
@@ -77,12 +82,34 @@ void writeAudio(juce::AudioBuffer<float>& dest, const juce::AudioBuffer<float>& 
     }
 }
 
+// The same sound at another place: its consonants and pinned moments go along.
+void setSource(Note& note, int start, int end)
+{
+    const auto anchors = note.getWarpAnchors();
+    const bool known = note.hasSibilantInfo(), byHand = note.getSibilantsSetByHand();
+    const int head = note.getSibilantHead(), tail = note.getSibilantTail();
+    note.setSrcStartFrame(start);
+    note.setSrcEndFrame(end);
+    note.setWarpAnchors(anchors);
+    if (known)
+        note.setSibilants(head, tail, byHand);
+}
+
 void shiftNote(Note& note, int delta)
 {
     note.setStartFrame(note.getStartFrame() + delta);
     note.setEndFrame(note.getEndFrame() + delta);
-    note.setSrcStartFrame(note.getSrcStartFrame() + delta);
-    note.setSrcEndFrame(note.getSrcEndFrame() + delta);
+    setSource(note, note.getSrcStartFrame() + delta, note.getSrcEndFrame() + delta);
+    if (note.hasAlignSource())
+    {
+        const bool target = note.hasAlignTarget();
+        const int from = note.getAlignTargetStart(), to = note.getAlignTargetEnd();
+        const auto anchors = note.getAlignTargetAnchors();
+        note.setAlignSource(note.getAlignSourceStart() + delta, note.getAlignSourceEnd() + delta,
+                            note.getAlignSourceAnchors());
+        if (target)
+            note.setAlignTarget(from + delta, to + delta, anchors);
+    }
     note.setRenderedFrames(note.getRenderedStartFrame() + delta,
                            note.getRenderedEndFrame() + delta);
 }
@@ -90,6 +117,81 @@ void shiftNote(Note& note, int delta)
 int totalFrames(const Project& project)
 {
     return static_cast<int>(project.getAudioData().f0.size());
+}
+
+// What was heard becomes the note's own recording: for a note squeezed so
+// hard that its source does not fit into its place in the clip.
+void adoptRendered(Note& note, Clip& clip)
+{
+    const int start = note.getStartFrame(), length = note.getDurationFrames();
+    writeAudio(clip.original, sliceAudio(clip.rendered, start * HOP_SIZE, length * HOP_SIZE),
+               start * HOP_SIZE, false);
+    const auto& audio = clip.original;
+    if (audio.getNumChannels() > 0)
+    {
+        const auto mono = sliceAudio(audio, start * HOP_SIZE, length * HOP_SIZE);
+        MelSpectrogram analyser(SAMPLE_RATE, N_FFT, HOP_SIZE, NUM_MELS, FMIN, FMAX);
+        write(clip.mel, analyser.compute(mono.getReadPointer(0), mono.getNumSamples()), start, length);
+    }
+    const auto heard = slice(clip.f0, start, length);
+    for (auto* curve : {&clip.rawF0, &clip.cleanedF0, &clip.denseF0})
+        write(*curve, heard, start, length);
+    std::vector<bool> voiced;
+    for (const float f0 : heard)
+        voiced.push_back(f0 > 0.0f);
+    write(clip.voicedMask, voiced, start, length);
+
+    const float centre = note.getAdjustedMidiNote();
+    std::vector<float> delta;
+    for (const float f0 : heard)
+        delta.push_back(f0 > 0.0f ? freqToMidi(f0) - centre : 0.0f);
+    Note fresh(start, start + length, centre);
+    fresh.setSrcStartFrame(start);
+    fresh.setSrcEndFrame(start + length);
+    fresh.setOriginalMidiNote(centre);
+    fresh.setOriginalDeltaPitch(delta);
+    fresh.setDeltaPitch(delta);
+    fresh.setF0Values(heard);
+    fresh.setLyric(note.getLyric());
+    fresh.setPhoneme(note.getPhoneme());
+    fresh.setSourceAmplitude(note.getSourceAmplitude());
+    note = std::move(fresh);
+}
+
+// A retimed note reads its sound from another place of the take. When that
+// place is outside the copied span, bring the sound under the note itself.
+void bringSources(const AudioData& audio, Clip& clip, int first)
+{
+    const auto retimed = [](const Note& note) {
+        return note.getSrcStartFrame() != note.getStartFrame() ||
+               note.getSrcEndFrame() != note.getEndFrame();
+    };
+    if (std::none_of(clip.notes.begin(), clip.notes.end(), [&](const Note& note) {
+            return retimed(note) && (note.getSrcStartFrame() < 0 ||
+                                     note.getSrcEndFrame() > clip.lengthFrames);
+        }))
+        return;
+    for (auto& note : clip.notes)
+    {
+        if (!retimed(note))
+            continue;
+        const int at = note.getStartFrame(), length = note.getSrcDurationFrames();
+        const int from = note.getSrcStartFrame() + first;
+        if (length > note.getDurationFrames())
+        {
+            adoptRendered(note, clip);
+            continue;
+        }
+        write(clip.mel, slice(audio.melSpectrogram, from, length), at, length);
+        write(clip.rawF0, slice(audio.rawF0, from, length), at, length);
+        write(clip.cleanedF0, slice(audio.cleanedF0, from, length), at, length);
+        write(clip.denseF0, slice(audio.denseF0, from, length), at, length);
+        write(clip.voicedMask, slice(audio.voicedMask, from, length), at, length);
+        write(clip.vadMask, slice(audio.vadMask, from, length), at, length);
+        writeAudio(clip.original, sliceAudio(audio.originalWaveform, from * HOP_SIZE, length * HOP_SIZE),
+                   at * HOP_SIZE, false);
+        setSource(note, at, at + length);
+    }
 }
 } // namespace
 
@@ -131,6 +233,7 @@ std::shared_ptr<Clip> copySelection(const Project& project, const juce::String& 
     clip->mel = slice(audio.melSpectrogram, first, L);
     clip->original = sliceAudio(audio.originalWaveform, first * HOP_SIZE, L * HOP_SIZE);
     clip->rendered = sliceAudio(audio.waveform, first * HOP_SIZE, L * HOP_SIZE);
+    bringSources(audio, *clip, first);
     return clip;
 }
 
@@ -186,27 +289,26 @@ Slice paste(Project& project, const Clip& clip, int destStartFrame)
             notes.push_back(note);
             continue;
         }
+        // What is left keeps its own sound and speed; a note longer than the
+        // paste stays on both sides of it.
+        const auto keep = [&](Note part) {
+            if (!part.isRest())
+                NoteAmplitude::update(part, audio);
+            part.markDirty();
+            part.markSynthDirty();
+            notes.push_back(std::move(part));
+        };
         if (s < D)
-        {
-            note.setEndFrame(D);
-            note.markDirty();
-            note.markSynthDirty();
-            notes.push_back(note);
-        }
-        else if (e > D + L)
-        {
-            note.setStartFrame(D + L);
-            note.markDirty();
-            note.markSynthDirty();
-            notes.push_back(note);
-        }
+            keep(NoteCut::cut(note, D).first);
+        if (e > D + L)
+            keep(NoteCut::cut(note, D + L).second);
     }
     for (auto note : clip.notes)
     {
         if (note.getStartFrame() >= L)
             continue;
         if (note.getEndFrame() > L)
-            note.setEndFrame(L);
+            note = NoteCut::cut(note, L).first;
         shiftNote(note, D);
         note.setSelected(true);
         note.markDirty();

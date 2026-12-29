@@ -194,10 +194,11 @@ void setAndAccept(float pitchCenter, bool snapToScale)
     content->setAndAccept(pitchCenter, snapToScale);
 }
 
-void dismissPopup()
+void dismissPopup(const juce::Component *within)
 {
   if (auto *content = activePopup.getComponent())
-    content->cancel();
+    if (within == nullptr || within->isParentOf(content))
+      content->cancel();
 }
 
 void showPopup(juce::Component *parent, juce::Rectangle<int> anchorBounds,

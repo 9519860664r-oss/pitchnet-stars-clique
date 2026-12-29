@@ -1501,6 +1501,31 @@ void IncrementalSynthesizer::synthesizeRegion(ProgressCallback onProgress,
         if (a < b) std::copy_n(origWaveform.getReadPointer(
             std::min(ch, origWaveform.getNumChannels()-1), a), b-a, dest);
       });
+  // Without shared note splices the fade around the edited note would run over
+  // the pristine recording. A neighbour that already sounds edited must keep
+  // its current sound there, so remember it before leaving this thread.
+  std::vector<std::vector<float>> current;
+  std::vector<RenderTransaction::Range> keepCurrent;
+  if (!canonicalNoteSplices && !splices) {
+    if (hasGlobalFormant) {
+      keepCurrent.push_back({0, numSynthSamples});
+    } else {
+      for (const auto &n : *notesSnapshot)
+        if (!n.isRest() && !n.isSynthDirty() && !n.isDirty() && n.hasRenderedEdit() &&
+            n.getStartFrame() < endFrame && n.getEndFrame() > startFrame)
+          keepCurrent.push_back({(n.getStartFrame() - startFrame) * hopSize,
+                                 (n.getEndFrame() - startFrame) * hopSize});
+    }
+    keepCurrent = RenderTransaction::merge(std::move(keepCurrent), numSynthSamples);
+    if (!keepCurrent.empty()) {
+      const int available = std::max(0, std::min(numSynthSamples, outLength - startSample));
+      for (int ch = 0; ch < outChannels; ++ch) {
+        const float *live = audioData.waveform.getReadPointer(ch, startSample);
+        current.emplace_back(live, live + available);
+        current.back().resize(static_cast<size_t>(numSynthSamples), 0.0f);
+      }
+    }
+  }
   auto capturedProject = project;
 
 
@@ -1555,6 +1580,7 @@ void IncrementalSynthesizer::synthesizeRegion(ProgressCallback onProgress,
        canonicalNoteSplices, wetCommitRanges=std::move(wetCommitRanges), neutralFrames = std::move(neutralFrames),
        blendMask = std::move(blendMask),
        originalSegment = std::move(originalSegment),
+       current = std::move(current), keepCurrent = std::move(keepCurrent),
        audioMovePatches = std::move(audioMovePatches)](
           std::vector<float> synthesizedAudio) mutable {
         const std::lock_guard<std::mutex> lock(life->mutex);
@@ -1575,6 +1601,7 @@ void IncrementalSynthesizer::synthesizeRegion(ProgressCallback onProgress,
                      canonicalNoteSplices, wetCommitRanges=std::move(wetCommitRanges), neutralFrames = std::move(neutralFrames),
                      blendMask = std::move(blendMask),
                      originalSegment = std::move(originalSegment),
+                     current = std::move(current), keepCurrent = std::move(keepCurrent),
                      audioMovePatches = std::move(audioMovePatches),
                      formantShifts = std::move(formantShifts),
                      formantF0 = std::move(formantF0),
@@ -1928,8 +1955,31 @@ void IncrementalSynthesizer::synthesizeRegion(ProgressCallback onProgress,
           }
           support = RenderTransaction::merge(std::move(support), samplesToWrite);
           for (const auto r : support) stage->mark(startSample+r.first, startSample+r.last);
+          // Samples outside the rendered notes that belong to an edited neighbour.
+          std::vector<RenderTransaction::Range> kept;
+          for (const auto &k : keepCurrent) {
+            int from = k.first;
+            for (const auto &r : RenderTransaction::merge([&] {
+                   std::vector<RenderTransaction::Range> own;
+                   for (const auto &c : commitFrameRanges)
+                     own.push_back({(c.start - capturedStartFrame) * hopSize,
+                                    (c.end - capturedStartFrame) * hopSize});
+                   return own;
+                 }(), samplesToWrite)) {
+              if (r.last <= from) continue;
+              if (r.first >= k.last) break;
+              if (r.first > from) kept.push_back({from, r.first});
+              from = r.last;
+            }
+            if (from < std::min(k.last, samplesToWrite))
+              kept.push_back({from, std::min(k.last, samplesToWrite)});
+          }
           for (int channel = 0; channel < stage->numChannels(); ++channel) {
             auto *destination = stage->wet(channel, startSample, startSample+samplesToWrite);
+            if (channel < static_cast<int>(current.size()))
+              for (const auto r : kept)
+                std::copy(current[channel].begin() + r.first,
+                          current[channel].begin() + r.last, destination + r.first);
             const float *source = stage->dry(channel, startSample, startSample+samplesToWrite);
             if (splices) restoreEdges(destination, channel);
             const float gain = channel == outputReference ? 1.0f
@@ -1938,7 +1988,7 @@ void IncrementalSynthesizer::synthesizeRegion(ProgressCallback onProgress,
               const auto i = static_cast<size_t>(sample);
               const float rendered = channel == outputReference ? targetSegment[i]
                   : StereoRender::replaceSharedSignal(source[i], originalSegment[i], targetSegment[i], gain);
-              destination[i] = RenderTransaction::splice(splices ? destination[i] : source[i],rendered,commitMask[i]);
+              destination[i] = RenderTransaction::splice(splices || !kept.empty() ? destination[i] : source[i],rendered,commitMask[i]);
             }
           }
 

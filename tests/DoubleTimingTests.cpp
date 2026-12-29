@@ -138,7 +138,7 @@ void testLocalDoubleHistory()
     editedTime.startFrame += 3;
     editedTime.endFrame -= 4;
     TimingAction timing(p, {beforeTime}, {editedTime});
-    NotePitchDragAction drag(p, &n, 61.0f, 61.2f, {});
+    NotePitchDragAction drag(p, &n, 61.0f, 61.2f, {}, n.getLastNonMacroMidiNote());
     PitchDrawingNoteState before{&n, TransformParams::fromNote(n), automatic, n.getLastNonMacroMidiNote()};
     auto after = before;
     after.bakedDeltaPitch[50] = 0.4f;

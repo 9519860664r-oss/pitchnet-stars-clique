@@ -24,7 +24,7 @@ public:
     void setDragSnapMode(DragSnapMode mode) { dragSnapMode = mode; }
     void setPitchReferenceHz(int hz) { pitchReferenceHz = juce::jlimit(400, 480, hz); }
     float getSnappedDragOffset(float rawOffsetSemitones,
-                               float anchorMidiNote) const;
+                               float anchorMidiNote, int anchorFrame) const;
 
     // Note selection and dragging
     Note* findNoteAt(float x, float y);
@@ -39,6 +39,8 @@ public:
                             Note* hoveredNote);
     void updateMultiNoteDrag(float x, float y, bool invertSnap = false);
     void endMultiNoteDrag();
+    // Puts the dragged notes back, without history or a render.
+    void cancelMultiNoteDrag();
     bool isDraggingMultiNotes() const { return isMultiDragging; }
     const std::vector<Note*>& getDraggedNotes() const { return draggedNotes; }
     Note* getHoveredMultiDragNote() const { return hoveredMultiDragNote; }
@@ -83,6 +85,10 @@ private:
     std::vector<Note*> draggedNotes;
     Note* hoveredMultiDragNote = nullptr;
     float multiDragSnapAnchorMidi = 60.0f;
+    int multiDragSnapAnchorFrame = 0;
+    // What Correct Pitch works from, to give back on undo.
+    float originalManual = 0.0f;
+    std::vector<float> originalManuals;
     std::vector<float> originalMidiNotes;
     std::vector<std::vector<float>> originalF0ValuesMulti;
     bool snapToSemitoneDragEnabled = false;

@@ -377,6 +377,13 @@ ParameterPanel::ParameterPanel()
         uiBrightnessPercent = brightnessSlider.getValue();
         if (onUiBrightnessChanged)
             onUiBrightnessChanged(uiBrightnessPercent);
+        if (!brightnessSlider.isMouseButtonDown() && onUiBrightnessSettled)
+            onUiBrightnessSettled(); // typed or turned with the wheel
+    };
+    brightnessSlider.onDragEnd = [this]()
+    {
+        if (onUiBrightnessSettled)
+            onUiBrightnessSettled();
     };
     addAndMakeVisible(brightnessSlider);
 
@@ -799,6 +806,8 @@ void ParameterPanel::setProject(Project* proj)
 
 void ParameterPanel::refreshLocalisedText()
 {
+    // Another window may have switched the language.
+    selectedLanguageCode = Localization::getInstance().getPersistedLanguageCode();
     languageSectionLabel.setText(TR("panel.language"), juce::dontSendNotification);
     refreshLanguageButtonText();
 

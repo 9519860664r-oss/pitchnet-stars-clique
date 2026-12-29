@@ -278,8 +278,15 @@ public:
   }
   void zoomToNotes(Note *clicked);
   void restorePreviousZoom();
+  /** The zoom pad: zooms around the selected notes, else the playhead, else
+      the middle of what is on screen. */
+  void zoomAroundFocus(float timeFactor, float pitchFactor);
+  void panBy(float dx, float dy);
+  /** Every note on screen; asked again, back to the view before. */
+  void toggleShowAll();
+  /** The zoom from smallest (0) to largest (1): time, pitch. */
+  juce::Point<float> getZoomLevels() const;
   // Redraw everything cached (waveform, other tracks) in a new skin.
-  void refreshSkin() { inactiveLayer = {}; invalidateWaveformCache(); repaint(); }
   bool isOwnTrackEditable() const { return ownTrackEditable; }
   // Editor background: keyboard rows, or Pitch Lines.
   void setPitchLinesBackground(bool on) { pitchLinesBackground = on; repaint(); }
@@ -298,6 +305,18 @@ public:
 
   // Cancel any transient pitch edit before undo/redo changes project history.
   void cancelPitchDrawingPreview();
+  /** A note or handle is being dragged, or notes are being boxed, right now. */
+  bool isGestureActive() const;
+  /** Takes back an unfinished drawing or drag. Call before the notes are
+      replaced from outside: both write through the notes they started on. */
+  void cancelTransientEdits();
+  /** The note vector changed: drops everything that points into it. */
+  void notesReplaced();
+  /** Before the canvas changes notes itself, so popups that preview on the
+      old ones can close. */
+  std::function<void()> onBeforeNotesChange;
+  /** Notes were split or merged. */
+  std::function<void()> onNotesRestructured;
 
   // View settings
   void setShowDeltaPitch(bool show)
@@ -356,6 +375,11 @@ public:
   std::function<void()> onPitchEdited;
   std::function<void()> onPitchEditFinished; // Called when dragging ends
   std::function<void()> onAmplitudeEdited; // Gain commit, undo, or redo
+  // Note levels a macro shows before they are committed (see
+  // PitchToolController::previewAmplitudes), and what its commit calls so the
+  // sound follows, exactly as after the amplitude handle.
+  void previewAmplitudes(std::vector<Note *> notes, std::vector<float> originalDb);
+  std::function<void()> amplitudeCommitted() const;
   // Restore actions are applied here and then handed to the host exactly as
   // an undo/redo is: same UI refresh, same resynthesis trigger, nothing sent
   // to the plugin before the render lands. The argument mirrors
@@ -458,9 +482,9 @@ private:
   bool shouldSnapCycleToGrid() const;
   double snapTimeToTimelineGrid(double timeSeconds) const;
   bool isCanvasPoint(const juce::MouseEvent &e) const;
-  bool isModifierZoomDrag(const juce::MouseEvent &e) const;
+  static bool isModifierZoomDrag(const juce::ModifierKeys &mods);
   void applyModifierZoomDrag(const juce::MouseEvent &e);
-  bool isModifierPanDrag(const juce::MouseEvent &e) const;
+  static bool isModifierPanDrag(const juce::ModifierKeys &mods);
   void applyModifierPanDrag(const juce::MouseEvent &e);
   void updateMouseCursorForEditMode();
 
@@ -477,7 +501,8 @@ private:
   std::vector<Note *> getResetTargetNotes(Note &note) const;
   enum class NoteRestoreMode { Pitch, Formant, Amplitude, All };
   void resetNoteEdits(Note &note, NoteRestoreMode mode = NoteRestoreMode::Pitch);
-  std::unique_ptr<UndoableAction> createResetTimingAction(Note &note);
+  void resetNoteEdits(const std::vector<Note *> &targets, NoteRestoreMode mode);
+  std::unique_ptr<UndoableAction> createResetTimingAction(const std::vector<Note *> &targets);
   void resetNoteTiming(Note &note);
   // Runs a Restore action, records it, and reports it via
   // onHistoryActionApplied so it is processed like undo/redo.
@@ -543,14 +568,16 @@ private:
   double lastInactiveMacroUpdate = 0.0;
   struct TrackGestureNote {
     TrackGestureNote(Project& project, const Note& note)
-        : owner(&project), target(project, &note), midi(note.getMidiNote()), finalMidi(midi) {}
+        : owner(&project), target(project, &note), midi(note.getMidiNote()), finalMidi(midi),
+          manual(note.getLastNonMacroMidiNote()) {}
     Note* resolve() const { return target.resolve(*owner); }
     Project* owner;
     PitchDragTarget target;
-    float midi, finalMidi;
+    float midi, finalMidi, manual;
   };
   bool trackGestureActive = false, trackBoxSelecting = false;
   juce::Point<float> trackGestureStart, trackGestureEnd;
+  float trackGestureHitMidi = 60.0f; // the note that was grabbed
   std::vector<TrackPitchMacroTarget> trackGestureTargets;
   std::vector<TrackGestureNote> trackGestureNotes;
   std::vector<const Note*> trackBoxInitialSelection;
@@ -687,6 +714,7 @@ private:
   struct ZoomState { float pps; float ppsSemitone; double scrollX; double scrollY; };
   std::vector<ZoomState> zoomHistory;
   double lastZoomRememberMs = 0.0;
+  juce::Point<float> shownAllZoom; // what the last "show all" set
   void rememberZoom();
   void rememberZoomThrottled();
   void applyZoomState(float pps, float ppsSemitone, double newScrollX, double newScrollY);

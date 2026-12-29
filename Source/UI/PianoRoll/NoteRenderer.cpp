@@ -403,8 +403,7 @@ void NoteRenderer::draw(juce::Graphics &g, Pass pass, bool splitModeActive,
         noFill.emplace(g);
         g.reduceClipRegion(juce::Rectangle<int>());
       }
-      else if (Skin::starsClique())
-      {
+      else {
         // A soft shadow under the note, as if it floats over the grid.
         g.setColour(juce::Colour(0x1E0A0418u));
         g.fillRoundedRectangle(x + 2.0f, y + h * 0.35f, juce::jmax(2.0f, renderedWidth - 4.0f),

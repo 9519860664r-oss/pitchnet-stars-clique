@@ -184,7 +184,7 @@ ResampledLoopAudition::~ResampledLoopAudition()
     const std::lock_guard<std::mutex> lock(mutex);
     shuttingDown = true;
     hasPendingRequest = false;
-    ++requestId;
+    ++*released;
   }
   condition.notify_one();
   if (worker.joinable())
@@ -204,7 +204,6 @@ void ResampledLoopAudition::request(std::vector<float> source,
     pendingSemitoneShift = semitoneShift;
     pendingTargetMidiNote = targetMidiNote;
     hasPendingRequest = true;
-    ++requestId;
   }
   condition.notify_one();
 }
@@ -213,7 +212,7 @@ void ResampledLoopAudition::cancel()
 {
   const std::lock_guard<std::mutex> lock(mutex);
   hasPendingRequest = false;
-  ++requestId;
+  ++*released;
 }
 
 void ResampledLoopAudition::workerLoop()
@@ -233,7 +232,7 @@ void ResampledLoopAudition::workerLoop()
       source = std::move(pendingSource);
       semitoneShift = pendingSemitoneShift;
       targetMidiNote = pendingTargetMidiNote;
-      id = requestId;
+      id = *released;
       hasPendingRequest = false;
     }
 
@@ -242,13 +241,15 @@ void ResampledLoopAudition::workerLoop()
       const std::lock_guard<std::mutex> lock(mutex);
       if (shuttingDown)
         return;
+      if (id != *released)
+        continue; // that note has been let go
     }
 
     auto callback = onReady;
     juce::MessageManager::callAsync(
-        [callback = std::move(callback), result = std::move(result)]() mutable
+        [callback = std::move(callback), result = std::move(result), id, token = released]() mutable
         {
-          if (callback)
+          if (callback && id == *token)
             callback(std::move(result));
         });
   }

@@ -117,6 +117,7 @@ public:
   void setShowBasePitch(bool show) { showBasePitch = show; }
   void setShowSegmentsDebug(bool show) { showSegmentsDebug = show; }
   void setShowGameValuesDebug(bool show) { showGameValuesDebug = show; }
+  void setShowLoudness(bool show) { showLoudness = show; }
   void setShowNoteFramesDebug(bool show) { showNoteFramesDebug = show; }
   void setShowUvInterpolationDebug(bool show) { showUvInterpolationDebug = show; }
   void setShowActualF0Debug(bool show) { showActualF0Debug = show; }
@@ -126,6 +127,7 @@ public:
   bool getShowBasePitch() const { return showBasePitch; }
   bool getShowSegmentsDebug() const { return showSegmentsDebug; }
   bool getShowGameValuesDebug() const { return showGameValuesDebug; }
+  bool getShowLoudness() const { return showLoudness; }
   bool getShowNoteFramesDebug() const { return showNoteFramesDebug; }
   bool getShowUvInterpolationDebug() const { return showUvInterpolationDebug; }
   bool getShowActualF0Debug() const { return showActualF0Debug; }
@@ -157,6 +159,8 @@ private:
   std::optional<ExportHelper::ExportSettings> exportSettings;
   juce::File lastFilePath;
   juce::StringArray recentFiles;
+  juce::var makeConfig() const;
+  juce::var known; // as last read or written here
   int windowWidth = 1000;
   int windowHeight = 628;
   bool overviewVisible = false;
@@ -167,6 +171,7 @@ private:
   bool showBasePitch = false;
   bool showSegmentsDebug = false;
   bool showGameValuesDebug = false;
+  bool showLoudness = false; // LUFS and peak in the corner of the editor
   bool showNoteFramesDebug = false;
   bool showUvInterpolationDebug = false;
   bool showActualF0Debug = false;

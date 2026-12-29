@@ -55,6 +55,18 @@ public:
 
   bool isDragging() const { return dragging; }
   float getAmplitudePreviewGain(const Note& note) const;
+  // A macro previews note levels that are not in the waveform yet: the notes
+  // and the level the waveform still has. Empty ends the preview.
+  void previewAmplitudes(std::vector<Note*> notes, std::vector<float> originalDb)
+  {
+    previewNotes = std::move(notes);
+    previewOriginalDb = std::move(originalDb);
+  }
+  bool isPreviewingAmplitude() const
+  {
+    return !previewNotes.empty() ||
+           (dragging && activeHandleType == PitchToolHandles::HandleType::Amplitude);
+  }
   bool isDraggingVibrato() const
   {
     return dragging && activeHandleType == PitchToolHandles::HandleType::Vibrato;
@@ -80,7 +92,19 @@ public:
   /**
    * Set project reference (required for accessing audioData.deltaPitch).
    */
-  void setProject(Project* proj) { project = proj; }
+  void setProject(Project* proj)
+  {
+    if (proj != project)
+    {
+      dragging = hasPitchPreview = false;
+      activeHandleType = PitchToolHandles::HandleType::None;
+      activeHandleNote = nullptr;
+      affectedNotes.clear();
+      originalParams.clear();
+      previewAmplitudes({}, {});
+    }
+    project = proj;
+  }
 
   /**
    * Callback fired when pitch is edited (for triggering repaint).
@@ -98,6 +122,8 @@ private:
   Note* activeHandleNote = nullptr;
   std::vector<Note*> affectedNotes;
   std::vector<TransformParams> originalParams;
+  std::vector<Note*> previewNotes;
+  std::vector<float> previewOriginalDb;
   juce::Point<float> dragStartPos;
 
   // Captures the notes a control edits and their state before the edit.
